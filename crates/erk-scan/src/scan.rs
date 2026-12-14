@@ -1,0 +1,321 @@
+//! The entry point: run the detectors, merge their hits, redact, report.
+
+use crate::detect::{Detector, Hit, builtin};
+use crate::error::{Limits, ScanError};
+use crate::report::{Finding, Report};
+
+/// What one scan produced: the redacted input and the report of what was redacted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// The input with each finding's range replaced by its placeholder.
+    pub redacted: Vec<u8>,
+    pub report: Report,
+}
+
+/// A set of detectors and the limits they run under. Build one and reuse it; scanning takes `&self`.
+pub struct Scanner {
+    detectors: Vec<Box<dyn Detector>>,
+    limits: Limits,
+}
+
+impl Default for Scanner {
+    /// The [`builtin`] detectors under the default [`Limits`].
+    fn default() -> Self {
+        Self::new(builtin())
+    }
+}
+
+impl Scanner {
+    pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
+        Self { detectors, limits: Limits::default() }
+    }
+
+    #[must_use]
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Scans `input` and returns it redacted, with a report. Fails closed: on an error there is no
+    /// output (see the crate docs, "Errors and limits").
+    pub fn scan(&self, input: &[u8]) -> Result<Scan, ScanError> {
+        if input.len() > self.limits.max_input_bytes {
+            return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
+        }
+        let mut hits = Vec::new();
+        for detector in &self.detectors {
+            detector.detect(input, &mut hits);
+        }
+        for hit in &mut hits {
+            if hit.range.start >= hit.range.end || hit.range.end > input.len() {
+                return Err(ScanError::InvalidHit { kind: hit.kind, range: hit.range.clone(), input_len: input.len() });
+            }
+            hit.range = widen_to_chars(input, hit.range.clone());
+        }
+        let findings = merge(hits);
+        Ok(Scan { redacted: redact(input, &findings), report: Report::new(findings) })
+    }
+}
+
+/// Widens a valid range so neither end falls inside a UTF-8 character: a start on a continuation
+/// byte (`0b10xx_xxxx`) moves back to its lead byte, an end before one moves forward past it, at
+/// most three bytes each way (the longest tail of a character).
+fn widen_to_chars(input: &[u8], range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+    let continuation = |i: usize| input.get(i).is_some_and(|b| b & 0xC0 == 0x80);
+    let (mut start, mut end) = (range.start, range.end);
+    for _ in 0..3 {
+        match start.checked_sub(1) {
+            Some(prev) if continuation(start) => start = prev,
+            _ => break,
+        }
+    }
+    for _ in 0..3 {
+        match end.checked_add(1) {
+            Some(next) if continuation(end) => end = next,
+            _ => break,
+        }
+    }
+    start..end
+}
+
+/// Sorts hits by start (longest first on a tie) and folds each overlapping run into one finding
+/// with the first hit's kind. Touching hits (`a.end == b.start`) stay separate.
+fn merge(mut hits: Vec<Hit>) -> Vec<Finding> {
+    hits.sort_by(|a, b| a.range.start.cmp(&b.range.start).then(b.range.end.cmp(&a.range.end)));
+    let mut merged: Vec<Hit> = Vec::with_capacity(hits.len());
+    for hit in hits {
+        match merged.last_mut() {
+            Some(last) if hit.range.start < last.range.end => last.range.end = last.range.end.max(hit.range.end),
+            _ => merged.push(hit),
+        }
+    }
+    merged.into_iter().map(|hit| Finding::new(hit.kind, hit.range)).collect()
+}
+
+/// The input with each finding's range replaced by its placeholder. `findings` are sorted, disjoint
+/// and inside `input`.
+fn redact(input: &[u8], findings: &[Finding]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut at = 0;
+    for finding in findings {
+        let range = finding.range();
+        out.extend_from_slice(input.get(at..range.start).unwrap_or_default());
+        out.extend_from_slice(finding.placeholder().as_str().as_bytes());
+        at = range.end;
+    }
+    out.extend_from_slice(input.get(at..).unwrap_or_default());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::Kind;
+
+    const TEST_SECRET: Kind = Kind::new("test-secret");
+    const OTHER: Kind = Kind::new("other");
+
+    /// Finds every occurrence of a fixed needle.
+    struct Needle(&'static [u8], Kind);
+
+    impl Detector for Needle {
+        fn detect(&self, input: &[u8], hits: &mut Vec<Hit>) {
+            let n = self.0.len();
+            for start in 0..input.len().saturating_sub(n.saturating_sub(1)) {
+                if input.get(start..start.saturating_add(n)) == Some(self.0) {
+                    hits.push(Hit { kind: self.1, range: start..start.saturating_add(n) });
+                }
+            }
+        }
+    }
+
+    /// Returns the ranges it was given, whatever the input.
+    struct Fixed(Vec<Hit>);
+
+    impl Detector for Fixed {
+        fn detect(&self, _input: &[u8], hits: &mut Vec<Hit>) {
+            hits.extend(self.0.iter().cloned());
+        }
+    }
+
+    fn fixed(ranges: &[(Kind, std::ops::Range<usize>)]) -> Scanner {
+        Scanner::new(vec![Box::new(Fixed(ranges.iter().map(|(kind, range)| Hit { kind: *kind, range: range.clone() }).collect()))])
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    const SECRET: &[u8] = b"hunter2-Zq9xV7pL3mK8wR";
+
+    #[test]
+    fn the_report_never_contains_the_matched_text_or_any_part_of_it() {
+        let input = [b"token=".as_slice(), SECRET, b" and again ", SECRET, b"\n"].concat();
+        let scan = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).scan(&input).expect("scans");
+        assert_eq!(scan.report.findings().len(), 2);
+        let mut rendered = format!("{:?}", scan.report);
+        for finding in scan.report.findings() {
+            rendered.push_str(&format!("{} {} {:?}", finding.kind(), finding.placeholder(), finding.range()));
+        }
+        for window in SECRET.windows(4) {
+            assert!(!contains(rendered.as_bytes(), window), "report holds {:?}: {rendered}", String::from_utf8_lossy(window));
+        }
+    }
+
+    #[test]
+    fn the_output_never_contains_the_matched_text() {
+        let input = [b"a ".as_slice(), SECRET, SECRET, b" b ", SECRET].concat();
+        let scan = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).scan(&input).expect("scans");
+        assert!(!contains(&scan.redacted, SECRET));
+    }
+
+    #[test]
+    fn each_hit_is_replaced_by_its_placeholder_and_the_rest_is_kept() {
+        let input = [b"password=".as_slice(), SECRET, b"; user=me"].concat();
+        let scan = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).scan(&input).expect("scans");
+        assert_eq!(scan.redacted, b"password=[ERK:test-secret]; user=me");
+        let finding = &scan.report.findings()[0];
+        assert_eq!(finding.kind(), TEST_SECRET);
+        assert_eq!(finding.range(), 9..9 + SECRET.len());
+        assert_eq!(finding.placeholder().as_str(), "[ERK:test-secret]");
+    }
+
+    #[test]
+    fn findings_are_in_input_order() {
+        let scan = fixed(&[(OTHER, 6..8), (TEST_SECRET, 0..2)]).scan(b"ab cd ef gh").expect("scans");
+        let ranges: Vec<_> = scan.report.findings().iter().map(Finding::range).collect();
+        assert_eq!(ranges, [0..2, 6..8]);
+        assert_eq!(scan.redacted, b"[ERK:test-secret] cd [ERK:other] gh");
+    }
+
+    #[test]
+    fn overlapping_hits_become_one_finding_with_the_first_hits_kind() {
+        let scan = fixed(&[(OTHER, 4..9), (TEST_SECRET, 2..6), (OTHER, 2..3)]).scan(b"0123456789").expect("scans");
+        assert_eq!(scan.report.findings(), [Finding::new(TEST_SECRET, 2..9)]);
+        assert_eq!(scan.redacted, b"01[ERK:test-secret]9");
+    }
+
+    #[test]
+    fn touching_hits_stay_separate() {
+        let scan = fixed(&[(TEST_SECRET, 0..2), (OTHER, 2..4)]).scan(b"abcd").expect("scans");
+        assert_eq!(scan.report.findings().len(), 2);
+        assert_eq!(scan.redacted, b"[ERK:test-secret][ERK:other]");
+    }
+
+    #[test]
+    fn a_hit_inside_a_character_is_widened_to_the_whole_character() {
+        // "é" is two bytes (0xC3 0xA9); "€" is three. The hit starts and ends mid-character.
+        let input = "aé€b".as_bytes();
+        let scan = fixed(&[(TEST_SECRET, 2..4)]).scan(input).expect("scans");
+        assert_eq!(scan.report.findings()[0].range(), 1..6);
+        assert_eq!(String::from_utf8(scan.redacted).expect("still UTF-8"), "a[ERK:test-secret]b");
+    }
+
+    #[test]
+    fn input_over_the_limit_fails_with_no_output() {
+        let scanner = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).with_limits(Limits { max_input_bytes: 4 });
+        assert_eq!(scanner.scan(b"12345"), Err(ScanError::InputTooLarge { len: 5, limit: 4 }));
+        assert!(scanner.scan(b"1234").is_ok());
+    }
+
+    #[test]
+    fn a_range_outside_the_input_or_empty_fails_closed() {
+        for range in [3..6, 2..2, std::ops::Range { start: 4, end: 3 }, usize::MAX..usize::MAX] {
+            let err = fixed(&[(TEST_SECRET, range.clone())]).scan(b"abcde").expect_err("invalid hit");
+            assert_eq!(err, ScanError::InvalidHit { kind: TEST_SECRET, range, input_len: 5 }, "{err}");
+        }
+    }
+
+    #[test]
+    fn errors_do_not_quote_the_input() {
+        let err = fixed(&[(TEST_SECRET, 0..99)]).scan(SECRET).expect_err("invalid hit");
+        assert!(!contains(err.to_string().as_bytes(), &SECRET[..4]));
+    }
+
+    #[test]
+    fn nothing_found_leaves_the_input_unchanged() {
+        let input = b"nothing to see \xff\xfe here";
+        let scan = Scanner::default().scan(input).expect("scans");
+        assert_eq!(scan.redacted, input);
+        assert!(scan.report.is_empty());
+        assert_eq!(Scanner::default().scan(b"").expect("scans").redacted, b"");
+    }
+
+    #[test]
+    fn the_default_limit_is_64_mib() {
+        assert_eq!(Scanner::default().limits().max_input_bytes, 64 * 1024 * 1024);
+    }
+
+    mod props {
+        use super::*;
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        fn hits_gen() -> Gen<Vec<(usize, usize, bool)>> {
+            gens::vec(gens::tuple((gens::usize_range(0..=80), gens::usize_range(0..=80), gens::bool())), 0..=6)
+        }
+
+        fn scanner(hits: &[(usize, usize, bool)]) -> Scanner {
+            let hits: Vec<_> = hits.iter().map(|&(a, b, k)| (if k { TEST_SECRET } else { OTHER }, a..b)).collect();
+            fixed(&hits)
+        }
+
+        /// The report depends only on where the hits are, never on the bytes inside them: changing
+        /// every byte of the input leaves it the same.
+        #[test]
+        fn the_report_does_not_depend_on_the_secret_bytes() {
+            property((gens::bytes_len(0..=64), hits_gen()), |_cx, (input, hits): (Vec<u8>, Vec<(usize, usize, bool)>)| {
+                let scanner = scanner(&hits);
+                let flipped: Vec<u8> = input.iter().map(|b| !b).collect();
+                let (a, b) = (scanner.scan(&input), scanner.scan(&flipped));
+                if let (Ok(a), Ok(b)) = (&a, &b) {
+                    // Widening to character boundaries depends on the bytes; compare where both
+                    // inputs keep the hits as given.
+                    let same_ranges = a.report.findings().iter().map(Finding::range).eq(b.report.findings().iter().map(Finding::range));
+                    if same_ranges {
+                        prop_assert_eq!(&a.report, &b.report);
+                    }
+                } else {
+                    prop_assert_eq!(a.is_ok(), b.is_ok());
+                }
+            })
+            .check();
+        }
+
+        /// Any bytes and any hits: no panic; either an error or an output where every byte outside
+        /// a finding is the input's and every finding is replaced by its placeholder.
+        #[test]
+        fn any_bytes_and_hits_scan_or_fail_without_panicking() {
+            property((gens::bytes_len(0..=64), hits_gen()), |_cx, (input, hits): (Vec<u8>, Vec<(usize, usize, bool)>)| {
+                let Ok(scan) = scanner(&hits).scan(&input) else { return };
+                let mut expected = Vec::new();
+                let mut at = 0;
+                for finding in scan.report.findings() {
+                    let range = finding.range();
+                    prop_assert!(at <= range.start && range.start < range.end && range.end <= input.len());
+                    expected.extend_from_slice(&input[at..range.start]);
+                    expected.extend_from_slice(finding.placeholder().as_str().as_bytes());
+                    at = range.end;
+                }
+                expected.extend_from_slice(&input[at..]);
+                prop_assert_eq!(scan.redacted, expected);
+            })
+            .check();
+        }
+
+        /// Valid UTF-8 in, valid UTF-8 out, wherever the hits fall.
+        #[test]
+        fn utf8_input_gives_utf8_output() {
+            property((gens::string().max_len(24), hits_gen()), |_cx, (input, hits): (String, Vec<(usize, usize, bool)>)| {
+                if let Ok(scan) = scanner(&hits).scan(input.as_bytes()) {
+                    prop_assert!(String::from_utf8(scan.redacted).is_ok());
+                }
+            })
+            .check();
+        }
+    }
+}

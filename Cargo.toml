@@ -35,6 +35,7 @@ erk-client = { path = "crates/erk-client", version = "=0.1.0" }
 erk-telemetry = { path = "crates/erk-telemetry", version = "=0.1.0" }
 erk-db = { path = "crates/erk-db", version = "=0.1.0" }
 erk-jobs = { path = "crates/erk-jobs", version = "=0.1.0" }
+erk-scan = { path = "crates/erk-scan", version = "=0.1.0" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws", "matched-path"] }

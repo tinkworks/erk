@@ -47,6 +47,7 @@ filegroup(
         "//crates/erk-core:repo_files",
         "//crates/erk-db:repo_files",
         "//crates/erk-jobs:repo_files",
+        "//crates/erk-scan:repo_files",
         "//crates/erk-server:repo_files",
         "//crates/erk-telemetry:repo_files",
         "//crates/erk-testkit:repo_files",
