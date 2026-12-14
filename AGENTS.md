@@ -1,6 +1,42 @@
 # erk
 
-Rust port of golang-build: API server, CLI clients.
+Finds and removes secrets from text before it leaves your machine: transcripts, diffs, logs.
+
+A library and a CLI. waaagh (the agent orchestrator) and mek's clients and server link it. It must
+work on a stream. Status: nothing works yet; the repository is the template's build setup plus a plan
+(milestones in the issue tracker).
+
+## Purpose
+
+- Find secrets by provider key formats, entropy, context (`key=value`, headers, URLs, connection
+  strings), later tot classifiers, and matching the user's own known secrets by keyed hashes
+  (HMAC over windows of text), so erk never stores them in clear.
+- On a hit: redact with a stable placeholder and report where, never the secret. Clients hold an
+  upload for review; servers quarantine a reference to the source.
+- erk is a best effort, not a guarantee. Say so in every user-facing text.
+
+## Properties that must never break
+
+These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof:
+
+- The output never contains a matched secret.
+- A report never contains a secret, in whole or in part.
+- Redaction is idempotent: redacting redacted text changes nothing.
+- A placeholder for the same secret is the same every time.
+- A known secret split across stream chunks is still caught, whatever the chunk boundaries.
+- The store of known secrets holds only keyed hashes, never a secret in clear.
+- Scanning never panics and never reads past its input, on any bytes.
+
+## Next
+
+- Write the scanner and redaction core (milestone 1).
+- The template's server, database, jobs, telemetry, tokens, TLS, attest and client crates are still
+  here (`erk-server`, `erk-db`, `erk-jobs`, `erk-telemetry`, `erk-tokens`, `erk-tls`, `erk-attest`,
+  `erk-client`). The template cannot strip them with a script. A library and CLI mostly do not need
+  them: delete each by hand once nothing needs it, and let `cargo c` name what still uses it.
+- Trim the `Working rules` below about the API server, `METHODS` and Postgres as those crates go.
+- Clear the template's benchmark rows and measure erk's own (`docs/benchmarks.md`).
+- Add the repository secrets the `bazel` job needs so it can pass.
 
 ## Working rules
 
