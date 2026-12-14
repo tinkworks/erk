@@ -1226,7 +1226,6 @@ fn check_readme_links(readme: &str, ids: &[String], anchors: &[String]) -> usize
 #[test]
 fn benchmarks_doc_rows_are_complete_and_readme_quotes_only_its_rows() {
     let (ids, anchors) = benchmark_rows(&repo_file("docs/benchmarks.md"));
-    assert_ne!(ids, [] as [std::string::String; 0]);
     let readme = repo_file("README.md");
     // erk's README quotes no number yet; any row it does link must resolve.
     check_readme_links(&readme, &ids, &anchors);
@@ -1410,7 +1409,7 @@ fn publish_workspace_with_index(name: &str) -> (erk_testkit::Scratch, std::path:
 }
 
 // publish.sh's cases are separate tests, each on its own workspace, so nextest runs them in
-// parallel (benchmarks L5, #103).
+// parallel.
 
 #[test]
 #[cfg(unix)]

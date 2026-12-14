@@ -35,7 +35,7 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
   `erk-client`). The template cannot strip them with a script. A library and CLI mostly do not need
   them: delete each by hand once nothing needs it, and let `cargo c` name what still uses it.
 - Trim the `Working rules` below about the API server, `METHODS` and Postgres as those crates go.
-- Clear the template's benchmark rows and measure erk's own (`docs/benchmarks.md`).
+- Measure erk's own benchmark rows (`docs/benchmarks.md`; the template's rows are deleted).
 - Add the repository secrets the `bazel` job needs so it can pass.
 
 ## Working rules
@@ -170,6 +170,6 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 - `crates/erk-jobs` — background jobs: `Store` trait with `MemStore` (`mem.rs`) and `PgStore` (`pg.rs`, feature `postgres`), `Runner` (`runner.rs`), `/metrics` families (`metrics.rs`), the `Store` contract suite (`conformance.rs`, feature `conformance`; e2e runs it against Postgres).
 - `crates/erk-client` — `HttpClient` (custom TCP+TLS connector, ALPN h2), `ws`, `loadgen`.
 - `apps/erk` — CLI; one module per subcommand under `src/cmd/`.
-- `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and the `strip` workflow fails on a leftover (docs/strip.md).
+- `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).
 - `scripts/prepush.sh` — the pre-push gate: CI's commands for what changed (hook: `make hooks`).
 - `fuzz/` — cargo-fuzz targets for the network parsers: own workspace, pinned nightly (docs/fuzzing.md).
