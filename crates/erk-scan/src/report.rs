@@ -5,31 +5,49 @@ use std::ops::Range;
 
 /// The name of a family of secrets, such as `github-token` or `password-field`.
 ///
-/// Fixed at compile time, so it can never carry bytes of the input. Names use `a`–`z`, `0`–`9` and
-/// `-`, which keeps placeholders parseable.
+/// Names use `a`-`z`, `0`-`9` and `-`, which keeps placeholders parseable.
+///
+/// A `Kind` is made only by [`Kind::of`], from a type that implements [`KindName`]. The name is an
+/// associated `const`: a `const` initializer runs at compile time, with no access to the input,
+/// to a variable or to an allocation, so a `String` made at run time cannot become a name. (That
+/// is why `Kind` has no `new(&'static str)`: `Box::leak` would turn any string into one.) Nothing
+/// in a [`Report`], a placeholder or an error can therefore carry a byte of the input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Kind(&'static str);
 
+/// The compile-time name of a [`Kind`]. Implement it on a unit type, one per kind:
+///
+/// ```text
+/// struct GithubToken;
+/// impl KindName for GithubToken {
+///     const NAME: &'static str = "github-token";
+/// }
+/// let kind = Kind::of::<GithubToken>();
+/// ```
+pub trait KindName {
+    /// `a`-`z`, `0`-`9` and `-`, not empty; anything else fails the build where [`Kind::of`] is used.
+    const NAME: &'static str;
+}
+
+const fn check_name(name: &str) {
+    let bytes = name.as_bytes();
+    assert!(!bytes.is_empty(), "a kind needs a name");
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-', "a kind name is a-z, 0-9 and -");
+        i = match i.checked_add(1) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+}
+
 impl Kind {
-    /// Makes a kind. Call it in a `const` so a bad name fails the build:
-    /// `const GITHUB: Kind = Kind::new("github-token");`
-    ///
-    /// # Panics
-    ///
-    /// If `name` is empty or has a byte outside `a`–`z`, `0`–`9` and `-`.
-    pub const fn new(name: &'static str) -> Self {
-        let bytes = name.as_bytes();
-        assert!(!bytes.is_empty(), "a kind needs a name");
-        let mut i = 0;
-        while i < bytes.len() {
-            let b = bytes[i];
-            assert!(b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-', "a kind name is a-z, 0-9 and -");
-            i = match i.checked_add(1) {
-                Some(next) => next,
-                None => break,
-            };
-        }
-        Self(name)
+    /// The kind named by `K`. A bad name is a compile error, not a panic at run time.
+    pub const fn of<K: KindName>() -> Self {
+        const { check_name(K::NAME) };
+        Self(K::NAME)
     }
 
     pub const fn name(self) -> &'static str {

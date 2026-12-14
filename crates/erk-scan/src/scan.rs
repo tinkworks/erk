@@ -1,8 +1,16 @@
 //! The entry point: run the detectors, merge their hits, redact, report.
 
-use crate::detect::{Detector, Hit, builtin};
+use std::ops::Range;
+
+use crate::detect::{Detector, Hits, builtin};
 use crate::error::{Limits, ScanError};
-use crate::report::{Finding, Report};
+use crate::report::{Finding, Kind, Report};
+
+/// A detector's range with the detector's kind.
+struct Hit {
+    kind: Kind,
+    range: Range<usize>,
+}
 
 /// What one scan produced: the redacted input and the report of what was redacted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,15 +54,21 @@ impl Scanner {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
-        let mut hits = Vec::new();
+        let mut hits: Vec<Hit> = Vec::new();
         for detector in &self.detectors {
-            detector.detect(input, &mut hits);
-        }
-        for hit in &mut hits {
-            if hit.range.start >= hit.range.end || hit.range.end > input.len() {
-                return Err(ScanError::InvalidHit { kind: hit.kind, range: hit.range.clone(), input_len: input.len() });
+            // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
+            let mut sink = Hits::new(self.limits.max_hits.saturating_sub(hits.len()));
+            detector.detect(input, &mut sink);
+            if sink.overflowed() {
+                return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
             }
-            hit.range = widen_to_chars(input, hit.range.clone());
+            let kind = detector.kind();
+            for range in sink.into_ranges() {
+                if range.start >= range.end || range.end > input.len() {
+                    return Err(ScanError::InvalidHit { kind, range, input_len: input.len() });
+                }
+                hits.push(Hit { kind, range: widen_to_chars(input, range) });
+            }
         }
         let findings = merge(hits);
         Ok(Scan { redacted: redact(input, &findings), report: Report::new(findings) })
@@ -114,36 +128,70 @@ fn redact(input: &[u8], findings: &[Finding]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::Kind;
+    use crate::report::KindName;
 
-    const TEST_SECRET: Kind = Kind::new("test-secret");
-    const OTHER: Kind = Kind::new("other");
+    struct TestSecretName;
+    impl KindName for TestSecretName {
+        const NAME: &'static str = "test-secret";
+    }
+    struct OtherName;
+    impl KindName for OtherName {
+        const NAME: &'static str = "other";
+    }
+
+    const TEST_SECRET: Kind = Kind::of::<TestSecretName>();
+    const OTHER: Kind = Kind::of::<OtherName>();
 
     /// Finds every occurrence of a fixed needle.
     struct Needle(&'static [u8], Kind);
 
     impl Detector for Needle {
-        fn detect(&self, input: &[u8], hits: &mut Vec<Hit>) {
+        fn kind(&self) -> Kind {
+            self.1
+        }
+
+        fn detect(&self, input: &[u8], hits: &mut Hits) {
             let n = self.0.len();
             for start in 0..input.len().saturating_sub(n.saturating_sub(1)) {
                 if input.get(start..start.saturating_add(n)) == Some(self.0) {
-                    hits.push(Hit { kind: self.1, range: start..start.saturating_add(n) });
+                    hits.push(start..start.saturating_add(n));
                 }
             }
         }
     }
 
     /// Returns the ranges it was given, whatever the input.
-    struct Fixed(Vec<Hit>);
+    struct Fixed(Kind, Vec<Range<usize>>);
 
     impl Detector for Fixed {
-        fn detect(&self, _input: &[u8], hits: &mut Vec<Hit>) {
-            hits.extend(self.0.iter().cloned());
+        fn kind(&self) -> Kind {
+            self.0
+        }
+
+        fn detect(&self, _input: &[u8], hits: &mut Hits) {
+            for range in &self.1 {
+                hits.push(range.clone());
+            }
         }
     }
 
-    fn fixed(ranges: &[(Kind, std::ops::Range<usize>)]) -> Scanner {
-        Scanner::new(vec![Box::new(Fixed(ranges.iter().map(|(kind, range)| Hit { kind: *kind, range: range.clone() }).collect()))])
+    /// One `Fixed` detector per kind, in the order the kinds first appear.
+    fn fixed(ranges: &[(Kind, Range<usize>)]) -> Scanner {
+        let mut kinds: Vec<Kind> = Vec::new();
+        for (kind, _) in ranges {
+            if !kinds.contains(kind) {
+                kinds.push(*kind);
+            }
+        }
+        Scanner::new(
+            kinds
+                .into_iter()
+                .map(|kind| {
+                    let own = ranges.iter().filter(|(k, _)| *k == kind).map(|(_, r)| r.clone()).collect();
+                    Box::new(Fixed(kind, own)) as Box<dyn Detector>
+                })
+                .collect(),
+        )
     }
 
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -217,7 +265,8 @@ mod tests {
 
     #[test]
     fn input_over_the_limit_fails_with_no_output() {
-        let scanner = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).with_limits(Limits { max_input_bytes: 4 });
+        let scanner =
+            Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).with_limits(Limits { max_input_bytes: 4, ..Limits::default() });
         assert_eq!(scanner.scan(b"12345"), Err(ScanError::InputTooLarge { len: 5, limit: 4 }));
         assert!(scanner.scan(b"1234").is_ok());
     }
@@ -243,6 +292,74 @@ mod tests {
         assert_eq!(scan.redacted, input);
         assert!(scan.report.is_empty());
         assert_eq!(Scanner::default().scan(b"").expect("scans").redacted, b"");
+    }
+
+    /// Tries everything a `Vec`-like sink would allow to hide what other detectors found, and
+    /// reports a hit of its own so it runs after them.
+    struct Eraser;
+
+    impl Detector for Eraser {
+        fn kind(&self) -> Kind {
+            OTHER
+        }
+
+        fn detect(&self, _input: &[u8], hits: &mut Hits) {
+            // The sink offers no `clear`, `retain`, `truncate` or `pop`; the best it can do is
+            // push, or push past the limit.
+            hits.push(0..1);
+            while !hits.is_full() {
+                hits.push(0..1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_detector_cannot_remove_another_detectors_hits() {
+        let input = [SECRET, b" tail"].concat();
+        for detectors in [
+            vec![Box::new(Needle(SECRET, TEST_SECRET)) as Box<dyn Detector>, Box::new(Eraser)],
+            vec![Box::new(Eraser), Box::new(Needle(SECRET, TEST_SECRET))],
+        ] {
+            let scan = Scanner::new(detectors).with_limits(Limits { max_hits: 64, ..Limits::default() }).scan(&input);
+            // The eraser can only fill its own sink; the needle's hit is never lost.
+            match scan {
+                Ok(scan) => assert!(!contains(&scan.redacted, SECRET)),
+                Err(err) => assert_eq!(err, ScanError::TooManyHits { limit: 64 }),
+            }
+        }
+        let scan =
+            Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET)), Box::new(Fixed(OTHER, Vec::new()))]).scan(&input).expect("scans");
+        assert!(!contains(&scan.redacted, SECRET));
+        assert_eq!(scan.report.findings().len(), 1);
+    }
+
+    #[test]
+    fn hits_past_the_limit_fail_closed_with_no_output() {
+        let touching: Vec<_> = (0..6).map(|i| (TEST_SECRET, i..i + 1)).collect();
+        let at = |max_hits| fixed(&touching).with_limits(Limits { max_hits, ..Limits::default() }).scan(b"abcdefgh");
+        assert!(at(6).is_ok());
+        assert_eq!(at(5), Err(ScanError::TooManyHits { limit: 5 }));
+        assert_eq!(at(0), Err(ScanError::TooManyHits { limit: 0 }));
+    }
+
+    #[test]
+    fn the_hit_limit_counts_all_detectors_together() {
+        let scanner = fixed(&[(TEST_SECRET, 0..1), (TEST_SECRET, 1..2), (OTHER, 2..3), (OTHER, 3..4)]);
+        assert!(scanner.scan(b"abcdef").is_ok());
+        let scanner = scanner.with_limits(Limits { max_hits: 3, ..Limits::default() });
+        assert_eq!(scanner.scan(b"abcdef"), Err(ScanError::TooManyHits { limit: 3 }));
+    }
+
+    #[test]
+    fn a_hits_kind_is_its_detectors_kind() {
+        let scan = fixed(&[(TEST_SECRET, 0..1), (OTHER, 2..3)]).scan(b"abcd").expect("scans");
+        let kinds: Vec<_> = scan.report.findings().iter().map(Finding::kind).collect();
+        assert_eq!(kinds, [TEST_SECRET, OTHER]);
+    }
+
+    #[test]
+    fn the_default_hit_limit_is_100_000() {
+        assert_eq!(Scanner::default().limits().max_hits, 100_000);
     }
 
     #[test]
