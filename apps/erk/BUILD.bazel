@@ -22,7 +22,6 @@ rust_binary(
         "//crates/erk-telemetry",
         "//crates/erk-tls",
         "//crates/erk-tokens",
-        "//crates/erk-tunnel",  # strip:tunnel
     ],
 )
 
@@ -72,7 +71,6 @@ rust_test(
         "//crates/erk-telemetry",
         "//crates/erk-tls",
         "//crates/erk-tokens",
-        "//crates/erk-tunnel",  # strip:tunnel
         "//crates/erk-testkit",
     ],
 )

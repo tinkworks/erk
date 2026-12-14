@@ -271,7 +271,6 @@ mod tests {
 
     /// One `changes.sh` row: the expected `key=value` line, then the changed paths. The formal
     /// rows read the checkout: erk-core's quota.rs has loom tests.
-    // erk-tunnel has Kani harnesses. strip:tunnel
     fn check(want: &str, paths: &[&str]) {
         let got = classify(&root(), paths.iter().copied()).unwrap_or_else(|e| panic!("{e}")).render();
         let key = want.split_once('=').expect("key=value").0;
@@ -284,8 +283,6 @@ mod tests {
         check("rust=false", &["docs/ci.md"]);
         check("rust=false", &["CHANGELOG.md", "LICENSE-MIT"]);
         check("rust=true", &["CONTRIBUTING.md"]);
-        check("rust=false", &["web/src/main.tsx"]); // strip:web
-        check("rust=false", &[".github/workflows/web.yml"]); // strip:web
         check("rust=false", &[".github/workflows/audit.yml", ".github/workflows/new.yml"]);
         check("rust=true", &[".github/workflows/release.yml"]);
         check("rust=false", &["scripts/ci/vm.py", "scripts/ci/vm.test.sh", "ci/vm/provision.sh"]);
@@ -312,7 +309,6 @@ mod tests {
         check("rust=true", &[".cargo/config.toml"]);
         check("rust=true", &[".github/workflows/ci.yml"]);
         check("rust=true", &["scripts/ci/changes.sh"]);
-        check("rust=true", &["desktop/src/main.rs"]); // strip:desktop
         check("rust=true", &["docs/ci.md", "crates/erk-core/src/lib.rs"]);
         check("rust=false", &[]);
         check("tla=true", &["docs/verification/JobLease.cfg"]);
@@ -321,13 +317,6 @@ mod tests {
         check("loom=true", &["crates/erk-core/src/quota.rs"]);
         check("loom=true", &["Cargo.lock"]);
         check("loom=false", &["crates/erk-core/src/retry.rs", "docs/verification/JobLease.tla"]);
-        // strip:tunnel begin
-        check("kani=erk-tunnel", &["crates/erk-tunnel/src/target.rs", "crates/erk-tunnel/src/allow.rs", "crates/erk-core/src/quota.rs"]);
-        check("kani=", &["crates/erk-core/src/retry.rs", "crates/erk-tunnel/Cargo.toml", "docs/verification/JobLease.tla"]);
-        check("kani=erk-tunnel", &["ci/tools.txt"]);
-        check("kani=erk-tunnel", &["scripts/verify.sh"]);
-        // strip:tunnel end
-        check("loom=false", &["crates/erk-boundary-example/Cargo.toml"]); // strip:boundary-example
         check("loom=true", &["crates/erk-core/Cargo.toml"]);
         check("kani=", &[]);
         check("release=false", &["apps/erk/src/main.rs", "crates/erk-core/src/lib.rs"]);

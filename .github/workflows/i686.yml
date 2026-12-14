@@ -40,8 +40,6 @@ jobs:
           crates=(
             erk-core
             erk-tokens
-            erk-tunnel # strip:tunnel
-            erk-boundary-example # strip:boundary-example
           )
           args=()
           for c in "${crates[@]}"; do args+=(-p "$c"); done

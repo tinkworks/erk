@@ -51,9 +51,6 @@ pub(crate) async fn run(a: Args) -> anyhow::Result<()> {
         metrics,
         ..Default::default()
     });
-    #[cfg(feature = "web")] // strip:web
-    let app = erk_server::router_with_fallback(state.clone(), erk_web::router()); // strip:web
-    #[cfg(not(feature = "web"))] // strip:web
     let app = erk_server::router(state.clone());
     let listener = tokio::net::TcpListener::bind(&a.addr).await?;
     let scheme = if tls.is_some() { "https" } else { "http" };

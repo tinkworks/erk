@@ -22,7 +22,6 @@ crate.from_cargo(
         "//:Cargo.toml",
         "//apps/erk:Cargo.toml",
         "//crates/erk-attest:Cargo.toml",
-        "//crates/erk-boundary-example:Cargo.toml",  # strip:boundary-example
         "//crates/erk-classify:Cargo.toml",
         "//crates/erk-client:Cargo.toml",
         "//crates/erk-core:Cargo.toml",
@@ -33,8 +32,6 @@ crate.from_cargo(
         "//crates/erk-testkit:Cargo.toml",
         "//crates/erk-tls:Cargo.toml",
         "//crates/erk-tokens:Cargo.toml",
-        "//crates/erk-tunnel:Cargo.toml",  # strip:tunnel
-        "//crates/erk-web:Cargo.toml",  # strip:web
     ],
 )
 use_repo(crate, "crates")

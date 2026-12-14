@@ -2,11 +2,6 @@
 resolver = "3"
 members = ["crates/*", "apps/erk"]
 exclude = [
-    # strip:desktop begin
-    # The Rune desktop app is its own workspace: it pulls a ~170 MB git dependency and a GPU stack.
-    # Keeping it out means `cargo check`/`test` here never fetch, resolve or feature-unify it.
-    "desktop",
-    # strip:desktop end
     # strip:fuzz begin
     # fuzz/ is its own workspace too: it builds on nightly with libFuzzer (docs/fuzzing.md).
     "fuzz",
@@ -19,7 +14,7 @@ edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/tinkworks/erk"
-keywords = ["http", "tls", "tunnel", "server", "cli"]
+keywords = ["http", "tls", "server", "cli"]
 categories = ["network-programming", "web-programming::http-server", "command-line-utilities"]
 # Opt-in crates.io publishing: a crate that drops `publish.workspace = true` is published by the
 # release workflow (scripts/release/publish.sh; README "Releases → crates.io").
@@ -37,15 +32,9 @@ erk-testkit = { path = "crates/erk-testkit", version = "=0.1.0" }
 erk-tls = { path = "crates/erk-tls", version = "=0.1.0" }
 erk-server = { path = "crates/erk-server", version = "=0.1.0" }
 erk-client = { path = "crates/erk-client", version = "=0.1.0" }
-# strip:tunnel begin
-erk-tunnel = { path = "crates/erk-tunnel", version = "=0.1.0" }
-# strip:tunnel end
 erk-telemetry = { path = "crates/erk-telemetry", version = "=0.1.0" }
 erk-db = { path = "crates/erk-db", version = "=0.1.0" }
 erk-jobs = { path = "crates/erk-jobs", version = "=0.1.0" }
-# strip:web begin
-erk-web = { path = "crates/erk-web", version = "=0.1.0" }
-# strip:web end
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "query", "tokio", "ws", "matched-path"] }
@@ -87,11 +76,6 @@ opentelemetry-otlp = { version = "0.33", default-features = false, features = ["
 opentelemetry-http = { version = "0.33", default-features = false }
 tracing-opentelemetry = { version = "0.34", default-features = false }
 webpki-roots = "1"
-# strip:web begin
-# Web UI: `web/dist` embedded in the binary (feature `web`). include_dir depends only on
-# proc-macro2/quote; rust-embed would pull sha2 0.11 and duplicate digest.
-include_dir = { version = "0.7", default-features = false }
-# strip:web end
 # Property and model tests (dev-dependency only): tear's engine, with shrinking and `tpbt2_`
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a
 # commit, and Dependabot bumps the rev. Dev-dependencies without a version are dropped on publish.
@@ -99,10 +83,6 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad0
 # Model checking of the few lock-free protocols (docs/verification.md): a dev-dependency only under
 # RUSTFLAGS="--cfg loom", so ordinary builds never compile it.
 loom = { version = "0.7", default-features = false }
-# strip:web begin
-# Rust → TypeScript types for web/src/api/gen (feature `ts`, only for `make types`).
-ts-rs = { version = "12", default-features = false, features = ["serde-compat"] }
-# strip:web end
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
