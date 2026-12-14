@@ -448,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn a_key_in_quotes_a_url_or_a_header_is_redacted_around_its_neighbours() {
+    fn a_key_in_quotes_a_url_or_a_header_is_redacted_around_its_neighbors() {
         let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
         let key = example(&format, b"ghp_", 36);
         for (before, after) in [("\"", "\""), ("Authorization: token ", ""), ("https://x:", "@github.com/a.git"), ("GH=", ";")] {
