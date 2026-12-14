@@ -50,6 +50,7 @@
 
 mod detect;
 mod error;
+mod formats;
 mod report;
 mod scan;
 

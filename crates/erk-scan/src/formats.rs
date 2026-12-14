@@ -1,0 +1,618 @@
+//! Detectors for provider keys with a fixed format: a literal prefix, then a body of one character
+//! class with a bounded length. Each is a [`Format`], one per line in `formats!`.
+//!
+//! Patterns are kept tight to hold false positives down:
+//!
+//! - the prefix must not directly follow a letter, a digit or `_` (so it is not the middle of a word);
+//! - the body is the whole run of its character class and its length must be within bounds, so a
+//!   longer or shorter run is no hit;
+//! - the byte after the body must not be a letter, a digit or `_`.
+//!
+//! JWTs and private key blocks have their own detectors ([`Jwt`], [`PrivateKeyBlock`]).
+//! `README.md` lists every format and is checked against this file by a test.
+//!
+//! Scanning does no more than linear work per prefix found and never reads past the input.
+
+use std::ops::Range;
+
+use crate::detect::{Detector, Hits};
+use crate::report::{Kind, KindName};
+
+/// The characters a key's body is made of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Class {
+    /// `A-Za-z0-9`
+    Alnum,
+    /// `A-Za-z0-9-`
+    AlnumDash,
+    /// `A-Za-z0-9/`
+    AlnumSlash,
+    /// `0-9a-f`
+    Hex,
+    /// `0-9a-f-`
+    HexDash,
+    /// `A-Z0-9`
+    UpperAlnum,
+    /// `A-Za-z0-9_-`
+    UrlSafe,
+    /// `A-Za-z0-9_-/`
+    UrlSafeSlash,
+    /// `A-Za-z0-9_-.`
+    UrlSafeDot,
+}
+
+impl Class {
+    /// Every byte of the class, in a fixed order (tests build example bodies from it).
+    pub(crate) const fn alphabet(self) -> &'static [u8] {
+        match self {
+            Self::Alnum => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+            Self::AlnumDash => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-",
+            Self::AlnumSlash => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789/",
+            Self::Hex => b"0123456789abcdef",
+            Self::HexDash => b"0123456789abcdef-",
+            Self::UpperAlnum => b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            Self::UrlSafe => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
+            Self::UrlSafeSlash => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-/",
+            Self::UrlSafeDot => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.",
+        }
+    }
+
+    fn contains(self, byte: u8) -> bool {
+        match self {
+            Self::Alnum => byte.is_ascii_alphanumeric(),
+            Self::AlnumDash => byte.is_ascii_alphanumeric() || byte == b'-',
+            Self::AlnumSlash => byte.is_ascii_alphanumeric() || byte == b'/',
+            Self::Hex => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte),
+            Self::HexDash => byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-',
+            Self::UpperAlnum => byte.is_ascii_digit() || byte.is_ascii_uppercase(),
+            Self::UrlSafe => is_url_safe(byte),
+            Self::UrlSafeSlash => is_url_safe(byte) || byte == b'/',
+            Self::UrlSafeDot => is_url_safe(byte) || byte == b'.',
+        }
+    }
+
+    /// True if the class has a byte that is not a word byte, so a prefix can start inside a run.
+    fn has_separator(self) -> bool {
+        self.alphabet().iter().any(|&b| !is_word(b))
+    }
+}
+
+fn is_url_safe(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'
+}
+
+/// A letter, a digit or `_`.
+fn is_word(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+/// One provider key format.
+pub(crate) struct Format {
+    pub(crate) kind: Kind,
+    /// The key starts with one of these.
+    pub(crate) prefixes: &'static [&'static [u8]],
+    pub(crate) class: Class,
+    /// The body's length, in bytes, after the prefix.
+    pub(crate) body: Range<usize>,
+}
+
+impl Format {
+    fn max_body(&self) -> usize {
+        self.body.end.saturating_sub(1)
+    }
+}
+
+/// The length of the run of `class` bytes at `at`, counting at most `limit`.
+fn run_len(input: &[u8], at: usize, class: Class, limit: usize) -> usize {
+    input.get(at..).unwrap_or_default().iter().take(limit).take_while(|&&b| class.contains(b)).count()
+}
+
+fn follows_word(input: &[u8], at: usize) -> bool {
+    at.checked_sub(1).and_then(|prev| input.get(prev)).is_some_and(|&b| is_word(b))
+}
+
+impl Format {
+    fn find(&self, input: &[u8], hits: &mut Hits) {
+        let mut at = 0;
+        while at < input.len() && !hits.is_full() {
+            let Some(found) = self.next_prefix(input, at) else { return };
+            let (start, prefix_len) = found;
+            at = start.saturating_add(1);
+            if follows_word(input, start) {
+                continue;
+            }
+            let body_start = start.saturating_add(prefix_len);
+            let run = run_len(input, body_start, self.class, self.max_body().saturating_add(1));
+            let end = body_start.saturating_add(run);
+            let ok = self.body.contains(&run) && !input.get(end).is_some_and(|&b| is_word(b));
+            if ok {
+                hits.push(start..end);
+                at = end;
+            } else if !self.class.has_separator() {
+                // A prefix inside this run follows a word byte, so it cannot start a key either.
+                at = at.max(end);
+            }
+        }
+    }
+
+    /// The start and length of the first prefix at or after `from`.
+    fn next_prefix(&self, input: &[u8], from: usize) -> Option<(usize, usize)> {
+        let mut best: Option<(usize, usize)> = None;
+        for prefix in self.prefixes {
+            let Some(&first) = prefix.first() else { continue };
+            let mut at = from;
+            while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
+                let start = at.saturating_add(offset);
+                if best.is_some_and(|(b, _)| start >= b) {
+                    break;
+                }
+                if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
+                    best = Some((start, prefix.len()));
+                    break;
+                }
+                at = start.saturating_add(1);
+            }
+        }
+        best
+    }
+}
+
+/// A [`Format`] as a [`Detector`].
+struct Fixed(Format);
+
+impl Detector for Fixed {
+    fn kind(&self) -> Kind {
+        self.0.kind
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        self.0.find(input, hits);
+    }
+}
+
+macro_rules! formats {
+    ($($ty:ident $name:literal [$($prefix:literal),+] $class:ident $min:literal..=$max:literal,)+) => {
+        $(
+            struct $ty;
+            impl KindName for $ty {
+                const NAME: &'static str = $name;
+            }
+        )+
+
+        /// Every fixed-prefix format, in the order of the table in `README.md`.
+        pub(crate) fn formats() -> Vec<Format> {
+            vec![$(
+                Format {
+                    kind: Kind::of::<$ty>(),
+                    prefixes: &[$($prefix),+],
+                    class: Class::$class,
+                    body: $min..$max + 1,
+                },
+            )+]
+        }
+    };
+}
+
+// One format per line: type, kind name, prefixes, body class, body length. Keep the README table
+// in step (a test checks it).
+formats! {
+    AgeSecretKey "age-secret-key" [b"AGE-SECRET-KEY-1"] UpperAlnum 58..=58,
+    AnthropicAdminKey "anthropic-admin-key" [b"sk-ant-admin01-"] UrlSafe 80..=120,
+    AnthropicApiKey "anthropic-api-key" [b"sk-ant-api03-"] UrlSafe 80..=120,
+    AwsAccessKeyId "aws-access-key-id" [b"AKIA", b"ASIA", b"ABIA", b"ACCA"] UpperAlnum 16..=16,
+    DatabricksToken "databricks-token" [b"dapi"] Hex 32..=32,
+    DigitaloceanToken "digitalocean-token" [b"dop_v1_"] Hex 64..=64,
+    DiscordWebhook "discord-webhook" [b"https://discord.com/api/webhooks/"] UrlSafeSlash 80..=100,
+    DopplerToken "doppler-token" [b"dp.pt."] Alnum 43..=43,
+    GithubFineGrainedPat "github-fine-grained-pat" [b"github_pat_"] UrlSafe 82..=82,
+    GithubOauthToken "github-oauth-token" [b"gho_"] Alnum 36..=36,
+    GithubPat "github-pat" [b"ghp_"] Alnum 36..=36,
+    GithubRefreshToken "github-refresh-token" [b"ghr_"] Alnum 36..=36,
+    GithubServerToken "github-server-token" [b"ghs_"] Alnum 36..=36,
+    GithubUserToken "github-user-token" [b"ghu_"] Alnum 36..=36,
+    GitlabPat "gitlab-pat" [b"glpat-"] UrlSafe 20..=20,
+    GitlabRunnerToken "gitlab-runner-token" [b"glrt-"] UrlSafe 20..=20,
+    GitlabTriggerToken "gitlab-trigger-token" [b"glptt-"] Hex 40..=40,
+    GoogleApiKey "google-api-key" [b"AIza"] UrlSafe 35..=35,
+    GoogleOauthAccessToken "google-oauth-access-token" [b"ya29."] UrlSafe 20..=300,
+    GoogleOauthClientSecret "google-oauth-client-secret" [b"GOCSPX-"] UrlSafe 28..=28,
+    GroqApiKey "groq-api-key" [b"gsk_"] Alnum 52..=52,
+    HashicorpVaultToken "hashicorp-vault-token" [b"hvs."] UrlSafe 90..=120,
+    HuggingfaceToken "huggingface-token" [b"hf_"] Alnum 34..=34,
+    LinearApiKey "linear-api-key" [b"lin_api_"] Alnum 40..=40,
+    MailgunApiKey "mailgun-api-key" [b"key-"] Hex 32..=32,
+    NpmToken "npm-token" [b"npm_"] Alnum 36..=36,
+    OpenaiApiKey "openai-api-key" [b"sk-"] Alnum 48..=48,
+    OpenaiProjectKey "openai-project-key" [b"sk-proj-"] UrlSafe 40..=200,
+    PostmanApiKey "postman-api-key" [b"PMAK-"] HexDash 59..=59,
+    PulumiToken "pulumi-token" [b"pul-"] Hex 40..=40,
+    PypiToken "pypi-token" [b"pypi-AgEIcHlwaS5vcmc"] UrlSafe 50..=200,
+    ReplicateToken "replicate-token" [b"r8_"] Alnum 37..=37,
+    SendgridApiKey "sendgrid-api-key" [b"SG."] UrlSafeDot 66..=66,
+    ShopifyToken "shopify-token" [b"shpat_", b"shpca_", b"shppa_", b"shpss_"] Hex 32..=32,
+    SlackAppToken "slack-app-token" [b"xapp-"] AlnumDash 24..=100,
+    SlackBotToken "slack-bot-token" [b"xoxb-"] AlnumDash 24..=100,
+    SlackUserToken "slack-user-token" [b"xoxp-"] AlnumDash 24..=100,
+    SlackWebhook "slack-webhook" [b"https://hooks.slack.com/services/"] AlnumSlash 24..=80,
+    SquareAccessToken "square-access-token" [b"sq0atp-"] UrlSafe 22..=22,
+    StripeRestrictedKey "stripe-restricted-key" [b"rk_live_"] Alnum 24..=99,
+    StripeSecretKey "stripe-secret-key" [b"sk_live_"] Alnum 24..=99,
+    StripeWebhookSecret "stripe-webhook-secret" [b"whsec_"] Alnum 32..=64,
+    TwilioApiKey "twilio-api-key" [b"SK"] Hex 32..=32,
+}
+
+/// A JSON Web Token: three dot-separated base64url parts, the first two starting `eyJ` (`{"`).
+pub(crate) struct Jwt;
+
+impl KindName for Jwt {
+    const NAME: &'static str = "jwt";
+}
+
+/// The longest part of a JWT the detector follows; a longer part is no hit.
+const JWT_PART_LIMIT: usize = 4096;
+const JWT_MIN_HEADER: usize = 8;
+const JWT_MIN_PAYLOAD: usize = 8;
+const JWT_MIN_SIGNATURE: usize = 10;
+
+impl Detector for Jwt {
+    fn kind(&self) -> Kind {
+        Kind::of::<Self>()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        let mut at = 0;
+        while !hits.is_full() {
+            let Some(offset) = input.get(at..).and_then(|rest| find(rest, b"eyJ")) else { return };
+            let start = at.saturating_add(offset);
+            at = start.saturating_add(1);
+            if start.checked_sub(1).and_then(|p| input.get(p)).is_some_and(|&b| is_url_safe(b)) {
+                continue;
+            }
+            let header = run_len(input, start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+            let dot1 = start.saturating_add(header);
+            let ok_header = (JWT_MIN_HEADER..=JWT_PART_LIMIT).contains(&header) && input.get(dot1) == Some(&b'.');
+            let payload_start = dot1.saturating_add(1);
+            let payload = run_len(input, payload_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+            let dot2 = payload_start.saturating_add(payload);
+            let ok_payload = (JWT_MIN_PAYLOAD..=JWT_PART_LIMIT).contains(&payload)
+                && input.get(payload_start..payload_start.saturating_add(3)) == Some(b"eyJ")
+                && input.get(dot2) == Some(&b'.');
+            let sig_start = dot2.saturating_add(1);
+            let sig = run_len(input, sig_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+            let end = sig_start.saturating_add(sig);
+            if ok_header && ok_payload && (JWT_MIN_SIGNATURE..=JWT_PART_LIMIT).contains(&sig) {
+                hits.push(start..end);
+                at = end;
+            } else {
+                // Another `eyJ` inside this first part follows a url-safe byte, so skip the part.
+                at = at.max(dot1);
+            }
+        }
+    }
+}
+
+/// A PEM private key: `-----BEGIN ... PRIVATE KEY-----`, its body and, when present, the
+/// `-----END ... PRIVATE KEY-----` line. A header with no body (a mention in prose) is no hit. A key
+/// cut off before its END line is redacted to the end of its body.
+pub(crate) struct PrivateKeyBlock;
+
+impl KindName for PrivateKeyBlock {
+    const NAME: &'static str = "private-key-block";
+}
+
+const BEGIN: &[u8] = b"-----BEGIN ";
+const END: &[u8] = b"-----END ";
+const DASHES: &[u8] = b"-----";
+const PRIVATE_KEY: &[u8] = b"PRIVATE KEY";
+/// The longest body followed after a BEGIN line (a 16384-bit RSA key is under 10 KiB).
+const KEY_BODY_LIMIT: usize = 64 * 1024;
+const KEY_MIN_BODY: usize = 16;
+/// The longest label between `BEGIN ` and `-----`.
+const KEY_LABEL_LIMIT: usize = 40;
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// The length of the PEM body at the start of `body`: base64, line ends and `Name: value` header
+/// lines (a space only after a colon), so prose after a header is not part of it.
+fn pem_body_len(body: &[u8]) -> usize {
+    let mut prev = b'\n';
+    body.iter()
+        .take(KEY_BODY_LIMIT)
+        .take_while(|&&b| {
+            let ok = b.is_ascii_alphanumeric() || b"+/=:,.-_\r\n".contains(&b) || (b == b' ' && prev == b':');
+            prev = b;
+            ok
+        })
+        .count()
+}
+
+impl PrivateKeyBlock {
+    /// The end of the block that starts at `start`, if it is one.
+    fn block_end(input: &[u8], start: usize) -> Option<usize> {
+        let label_start = start.saturating_add(BEGIN.len());
+        let rest = input.get(label_start..)?;
+        let window = rest.get(..rest.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?;
+        let label_len = find(window, DASHES)?;
+        let label = window.get(..label_len)?;
+        if !label.ends_with(PRIVATE_KEY) || !label.iter().all(|&b| b.is_ascii_uppercase() || b == b' ') {
+            return None;
+        }
+        let body_start = label_start.saturating_add(label_len).saturating_add(DASHES.len());
+        let body = input.get(body_start..)?;
+        if !body.starts_with(b"\n") && !body.starts_with(b"\r\n") {
+            return None;
+        }
+        let run = pem_body_len(body);
+        // The run stops at the space of `-----END `, so look a marker's length past it.
+        let searched = body.get(..run.saturating_add(END.len()).min(body.len()))?;
+        let (content, end) = match find(searched, END) {
+            Some(footer) => {
+                let after = body.get(footer.saturating_add(END.len())..)?;
+                let close = find(after.get(..after.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?, DASHES);
+                let footer_end = close.map_or(run, |c| footer.saturating_add(END.len()).saturating_add(c).saturating_add(DASHES.len()));
+                (body.get(..footer)?, footer_end)
+            }
+            None => (body.get(..run)?, run),
+        };
+        let content_len = content.iter().filter(|b| !b.is_ascii_whitespace()).count();
+        (content_len >= KEY_MIN_BODY).then(|| body_start.saturating_add(end))
+    }
+}
+
+impl Detector for PrivateKeyBlock {
+    fn kind(&self) -> Kind {
+        Kind::of::<Self>()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        let mut at = 0;
+        while !hits.is_full() {
+            let Some(offset) = input.get(at..).and_then(|rest| find(rest, BEGIN)) else { return };
+            let start = at.saturating_add(offset);
+            at = start.saturating_add(1);
+            if let Some(end) = Self::block_end(input, start) {
+                hits.push(start..end);
+                at = end;
+            }
+        }
+    }
+}
+
+/// Every provider-key detector, one per line of `formats!`, then the JWT and private key block ones.
+pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
+    let mut all: Vec<Box<dyn Detector>> = formats().into_iter().map(|f| Box::new(Fixed(f)) as Box<dyn Detector>).collect();
+    all.push(Box::new(Jwt));
+    all.push(Box::new(PrivateKeyBlock));
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scan::Scanner;
+
+    /// A body of `len` bytes of `class`, made of every byte of the class in a fixed order, so it
+    /// has the shape of a key and is no real one. (No example is spelled out in the source: the
+    /// prefix and the body only meet at run time, so secret scanners have nothing to flag.)
+    fn body(class: Class, len: usize) -> String {
+        let alphabet = class.alphabet();
+        (0..len)
+            .map(|i| {
+                let at = i.saturating_mul(7).saturating_add(3).checked_rem(alphabet.len()).unwrap_or(0);
+                // Never end or start on a separator: a key's last byte is a letter or digit.
+                let byte = alphabet.get(at).copied().unwrap_or(b'a');
+                char::from(if (i == 0 || i.saturating_add(1) == len) && !is_word(byte) { b'x' } else { byte })
+            })
+            .collect()
+    }
+
+    fn example(format: &Format, prefix: &[u8], len: usize) -> String {
+        format!("{}{}", String::from_utf8_lossy(prefix), body(format.class, len))
+    }
+
+    fn scan(text: &str) -> (String, Vec<&'static str>) {
+        let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+        let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+        (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+    }
+
+    #[test]
+    fn at_least_thirty_formats_each_with_its_own_kind() {
+        let all = formats();
+        let mut names: Vec<_> = all.iter().map(|f| f.kind.name()).collect();
+        names.push(Jwt::NAME);
+        names.push(PrivateKeyBlock::NAME);
+        assert!(names.len() >= 30, "{} formats", names.len());
+        let count = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), count, "a kind name is used twice");
+    }
+
+    #[test]
+    fn every_format_redacts_a_key_of_its_shape_at_the_shortest_and_the_longest_body() {
+        for format in formats() {
+            for prefix in format.prefixes {
+                for len in [format.body.start, format.body.end.saturating_sub(1)] {
+                    let key = example(&format, prefix, len);
+                    let (redacted, kinds) = scan(&format!("token = {key}\n"));
+                    let want = format!("token = [ERK:{}]\n", format.kind.name());
+                    assert_eq!(redacted, want, "{} with body {len}", format.kind);
+                    assert_eq!(kinds, [format.kind.name()], "{}", format.kind);
+                    assert!(!redacted.contains(&key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_key_in_quotes_a_url_or_a_header_is_redacted_around_its_neighbours() {
+        let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
+        let key = example(&format, b"ghp_", 36);
+        for (before, after) in [("\"", "\""), ("Authorization: token ", ""), ("https://x:", "@github.com/a.git"), ("GH=", ";")] {
+            let (redacted, kinds) = scan(&format!("{before}{key}{after}"));
+            assert_eq!(redacted, format!("{before}[ERK:github-pat]{after}"));
+            assert_eq!(kinds.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_body_too_short_or_too_long_is_no_hit() {
+        for format in formats() {
+            let prefix = format.prefixes.first().copied().unwrap_or_default();
+            let short = example(&format, prefix, format.body.start.saturating_sub(1));
+            // A letter (or digit) after the longest body: the run is one byte too long.
+            let long = format!("{}{}", example(&format, prefix, format.body.end.saturating_sub(1)), 'a');
+            for text in [short, long] {
+                let (redacted, kinds) = scan(&format!("x {text} y"));
+                assert!(kinds.is_empty(), "{}: {text:?} was a hit", format.kind);
+                assert_eq!(redacted, format!("x {text} y"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefix_in_the_middle_of_a_word_is_no_hit() {
+        for format in formats() {
+            let prefix = format.prefixes.first().copied().unwrap_or_default();
+            let key = example(&format, prefix, format.body.start);
+            let text = format!("word{key} and _{key}");
+            let (_, kinds) = scan(&text);
+            assert!(kinds.is_empty(), "{}: {text:?}", format.kind);
+        }
+    }
+
+    #[test]
+    fn ordinary_text_is_no_hit() {
+        for text in [
+            "",
+            "the quick brown fox jumps over the lazy dog",
+            "see https://github.com/tinkworks/erk/pull/3 and https://hooks.slack.com/services/",
+            "ghp_ is the prefix of a GitHub token; sk-ant- and AKIA too",
+            "key-value pairs; skip; SKIP_TESTS=1; hf_model; npm_config_cache=/tmp; dapi_version",
+            "commit 0123456789abcdef0123456789abcdef01234567 and sha256 of 64 hex digits",
+            "eyJ is the start of base64 for {\" and a.b.c is a dotted name",
+            "-----BEGIN PRIVATE KEY----- appears in the docs",
+        ] {
+            let (redacted, kinds) = scan(text);
+            assert!(kinds.is_empty(), "{text:?} was a hit");
+            assert_eq!(redacted, text);
+        }
+    }
+
+    #[test]
+    fn two_keys_of_one_format_are_two_findings_with_the_same_placeholder() {
+        let format = formats().into_iter().find(|f| f.kind.name() == "npm-token").expect("npm-token");
+        let a = example(&format, b"npm_", 36);
+        let (redacted, kinds) = scan(&format!("{a} {a}"));
+        assert_eq!(redacted, "[ERK:npm-token] [ERK:npm-token]");
+        assert_eq!(kinds.len(), 2);
+    }
+
+    fn jwt(header: usize, payload: usize, signature: usize) -> String {
+        format!("eyJ{}.eyJ{}.{}", body(Class::UrlSafe, header), body(Class::UrlSafe, payload), body(Class::UrlSafe, signature))
+    }
+
+    #[test]
+    fn a_jwt_is_redacted() {
+        let token = jwt(20, 40, 43);
+        let (redacted, kinds) = scan(&format!("Authorization: Bearer {token}\n"));
+        assert_eq!(redacted, "Authorization: Bearer [ERK:jwt]\n");
+        assert_eq!(kinds, ["jwt"]);
+    }
+
+    #[test]
+    fn a_jwt_missing_a_part_or_with_a_short_part_is_no_hit() {
+        for text in [
+            format!("eyJ{}.eyJ{}", body(Class::UrlSafe, 20), body(Class::UrlSafe, 40)),
+            jwt(20, 40, 5),
+            jwt(2, 40, 43),
+            format!("eyJ{}.{}.{}", body(Class::UrlSafe, 20), body(Class::UrlSafe, 43), body(Class::UrlSafe, 43)),
+            format!("x{}", jwt(20, 40, 43)),
+        ] {
+            let (_, kinds) = scan(&text);
+            assert!(kinds.is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_jwt_part_over_the_limit_is_no_hit_and_scanning_stays_linear() {
+        let (_, kinds) = scan(&jwt(JWT_PART_LIMIT, 40, 43));
+        assert_eq!(kinds.len(), 0);
+        let (_, kinds) = scan(&"eyJ".repeat(20_000));
+        assert_eq!(kinds.len(), 0);
+    }
+
+    fn pem(label: &str, lines: usize, footer: bool) -> String {
+        let mut text = format!("-----BEGIN {label}-----\n");
+        for _ in 0..lines {
+            text.push_str(&body(Class::Alnum, 64));
+            text.push('\n');
+        }
+        if footer {
+            text.push_str(&format!("-----END {label}-----\n"));
+        }
+        text
+    }
+
+    #[test]
+    fn a_private_key_block_is_redacted_whole_for_each_kind_of_key() {
+        for label in ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "DSA PRIVATE KEY"]
+        {
+            let (redacted, kinds) = scan(&format!("before\n{}after\n", pem(label, 3, true)));
+            assert_eq!(redacted, "before\n[ERK:private-key-block]\nafter\n", "{label}");
+            assert_eq!(kinds, ["private-key-block"]);
+        }
+    }
+
+    #[test]
+    fn a_private_key_cut_off_before_its_end_line_is_redacted_to_the_end_of_its_body() {
+        let (redacted, kinds) = scan(&format!("k:\n{}", pem("RSA PRIVATE KEY", 2, false)));
+        assert_eq!(redacted, "k:\n[ERK:private-key-block]");
+        assert_eq!(kinds.len(), 1);
+    }
+
+    #[test]
+    fn a_pem_header_without_a_body_or_of_a_public_key_or_certificate_is_no_hit() {
+        for text in [
+            "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n".to_owned(),
+            "-----BEGIN RSA PRIVATE KEY-----\n\nsee the docs".to_owned(),
+            pem("PUBLIC KEY", 3, true),
+            pem("CERTIFICATE", 3, true),
+            pem("lowercase private key", 3, true),
+        ] {
+            let (_, kinds) = scan(&text);
+            assert!(kinds.is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn repeated_private_key_headers_scan_in_linear_time() {
+        let text = "-----BEGIN PRIVATE KEY-----\n".repeat(20_000);
+        let _ = scan(&text);
+    }
+
+    #[test]
+    fn the_readme_lists_every_format_with_its_kind_and_prefix() {
+        let readme = include_str!("../README.md");
+        let rows: Vec<&str> = readme.lines().filter(|l| l.starts_with("| `")).collect();
+        let mut kinds = 0usize;
+        for format in formats() {
+            let row = rows
+                .iter()
+                .find(|r| r.starts_with(&format!("| `{}` |", format.kind.name())))
+                .unwrap_or_else(|| panic!("README has no row for {}", format.kind));
+            for prefix in format.prefixes {
+                assert!(row.contains(&*String::from_utf8_lossy(prefix)), "{} row lacks {prefix:?}", format.kind);
+            }
+            kinds = kinds.saturating_add(1);
+        }
+        for name in [Jwt::NAME, PrivateKeyBlock::NAME] {
+            assert!(rows.iter().any(|r| r.starts_with(&format!("| `{name}` |"))), "README has no row for {name}");
+            kinds = kinds.saturating_add(1);
+        }
+        assert_eq!(rows.len(), kinds, "README has a row for a format that does not exist");
+    }
+}

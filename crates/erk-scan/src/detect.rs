@@ -62,5 +62,5 @@ pub trait Detector: Send + Sync {
 
 /// The detectors [`Scanner::default`](crate::Scanner) runs, one per line.
 pub fn builtin() -> Vec<Box<dyn Detector>> {
-    Vec::new()
+    crate::formats::detectors()
 }
