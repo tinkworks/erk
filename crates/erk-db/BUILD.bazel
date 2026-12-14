@@ -1,0 +1,12 @@
+load("//bazel:crate.bzl", "erk_library")
+
+exports_files(["Cargo.toml"])
+
+erk_library(
+    name = "erk-db",
+    compile_data = glob(["migrations/*.sql"]),
+    deps = [
+        "//crates/erk-core",
+        "//crates/erk-tls",
+    ],
+)

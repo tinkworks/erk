@@ -1109,6 +1109,136 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "erk-client"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "erk-core",
+ "erk-telemetry",
+ "erk-tls",
+ "futures-util",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite",
+ "tower",
+ "tracing",
+]
+
+[[package]]
+name = "erk-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "erk-db"
+version = "0.1.0"
+dependencies = [
+ "erk-core",
+ "erk-tls",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "erk-desktop"
+version = "0.1.0"
+dependencies = [
+ "erk-client",
+ "erk-core",
+ "erk-server",
+ "erk-tls",
+ "rune",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "erk-jobs"
+version = "0.1.0"
+dependencies = [
+ "erk-core",
+ "erk-db",
+ "prometheus-client",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "erk-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "erk-core",
+ "erk-db",
+ "erk-jobs",
+ "erk-telemetry",
+ "erk-tls",
+ "erk-tokens",
+ "futures-util",
+ "http",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http",
+ "tracing",
+]
+
+[[package]]
+name = "erk-telemetry"
+version = "0.1.0"
+dependencies = [
+ "http",
+ "prometheus-client",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "erk-tls"
+version = "0.1.0"
+dependencies = [
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "thiserror 2.0.21",
+ "webpki-roots",
+]
+
+[[package]]
+name = "erk-tokens"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "erk-core",
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "errno"
 version = "0.3.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3151,136 +3281,6 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "objc2-quartz-core 0.3.2",
-]
-
-[[package]]
-name = "rb-client"
-version = "0.1.0"
-dependencies = [
- "bytes",
- "futures-util",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "rb-core",
- "rb-telemetry",
- "rb-tls",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tokio-tungstenite",
- "tower",
- "tracing",
-]
-
-[[package]]
-name = "rb-core"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "rb-db"
-version = "0.1.0"
-dependencies = [
- "rb-core",
- "rb-tls",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rb-desktop"
-version = "0.1.0"
-dependencies = [
- "rb-client",
- "rb-core",
- "rb-server",
- "rb-tls",
- "rune",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "rb-jobs"
-version = "0.1.0"
-dependencies = [
- "prometheus-client",
- "rb-core",
- "rb-db",
- "ring",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "rb-server"
-version = "0.1.0"
-dependencies = [
- "axum",
- "futures-util",
- "http",
- "hyper",
- "hyper-util",
- "rb-core",
- "rb-db",
- "rb-jobs",
- "rb-telemetry",
- "rb-tls",
- "rb-tokens",
- "serde",
- "serde_json",
- "tokio",
- "tokio-rustls",
- "tower",
- "tower-http",
- "tracing",
-]
-
-[[package]]
-name = "rb-telemetry"
-version = "0.1.0"
-dependencies = [
- "http",
- "prometheus-client",
- "thiserror 2.0.21",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "rb-tls"
-version = "0.1.0"
-dependencies = [
- "rcgen",
- "rustls",
- "rustls-pki-types",
- "thiserror 2.0.21",
- "webpki-roots",
-]
-
-[[package]]
-name = "rb-tokens"
-version = "0.1.0"
-dependencies = [
- "base64 0.23.1",
- "rb-core",
- "ring",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
 ]
 
 [[package]]

@@ -4,8 +4,8 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+use erk_tunnel::Allowlist;
 use libfuzzer_sys::fuzz_target;
-use rb_tunnel::Allowlist;
 
 fuzz_target!(|input: &str| {
     let lines: Vec<&str> = input.lines().collect();

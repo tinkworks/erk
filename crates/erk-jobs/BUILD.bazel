@@ -1,0 +1,13 @@
+load("//bazel:crate.bzl", "erk_library")
+
+exports_files(["Cargo.toml"])
+
+erk_library(
+    name = "erk-jobs",
+    # The e2e suite runs the Store contract suite; Cargo turns this on for every test build too.
+    crate_features = ["conformance"],
+    deps = [
+        "//crates/erk-core",
+        "//crates/erk-db",
+    ],
+)

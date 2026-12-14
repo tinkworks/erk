@@ -1,0 +1,15 @@
+load("//bazel:crate.bzl", "erk_library")
+
+exports_files(["Cargo.toml"])
+
+erk_library(
+    name = "erk-server",
+    deps = [
+        "//crates/erk-core",
+        "//crates/erk-db",
+        "//crates/erk-jobs",
+        "//crates/erk-telemetry",
+        "//crates/erk-tls",
+        "//crates/erk-tokens",
+    ],
+)

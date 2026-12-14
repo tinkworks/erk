@@ -25,8 +25,8 @@ R = "o/r"
 P = f"repos/{R}"
 # Main, newest first: m0 is the head.
 MAIN = [f"m{i}" + "0" * 38 for i in range(10)]
-EXPORT = "rb::e2e export_works"
-CLOCK = "rb-core clock::bound"
+EXPORT = "erk::e2e export_works"
+CLOCK = "erk-core clock::bound"
 
 
 def m(i):
@@ -241,12 +241,12 @@ class Explain(unittest.TestCase):
 
 class FailedTests(unittest.TestCase):
     def test_annotations_from_junit(self):
-        xml = """<?xml version="1.0"?><testsuites><testsuite name="rb">
-<testcase name="ok" classname="rb::e2e"/>
-<testcase name="export_works" classname="rb::e2e"><failure message="x">boom</failure></testcase>
-<testcase name="clock::bound" classname="rb-core"><error/></testcase>
+        xml = """<?xml version="1.0"?><testsuites><testsuite name="erk">
+<testcase name="ok" classname="erk::e2e"/>
+<testcase name="export_works" classname="erk::e2e"><failure message="x">boom</failure></testcase>
+<testcase name="clock::bound" classname="erk-core"><error/></testcase>
 </testsuite></testsuites>"""
-        with tempfile.TemporaryDirectory(prefix="rb-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="erk-test-") as d:
             junit = os.path.join(d, "junit.xml")
             with open(junit, "w") as f:
                 f.write(xml)
@@ -261,7 +261,7 @@ class Cli(unittest.TestCase):
     def test_refresh_from_a_file_of_saved_answers(self):
         s = red_episode_with_pr()
         s.github()
-        with tempfile.TemporaryDirectory(prefix="rb-test-") as d:
+        with tempfile.TemporaryDirectory(prefix="erk-test-") as d:
             saved = os.path.join(d, "saved.json")
             with open(saved, "w") as f:
                 json.dump(s.a, f)

@@ -1,0 +1,16 @@
+load("//bazel:crate.bzl", "erk_library")
+
+exports_files(["Cargo.toml"])
+
+# An empty UI, as build.rs does when web/dist isn't built.
+genrule(
+    name = "empty-dist",
+    outs = ["dist/.empty"],
+    cmd = "touch $@",
+)
+
+erk_library(
+    name = "erk-web",
+    compile_data = [":empty-dist"],
+    rustc_env = {"ERK_WEB_DIST": "$${pwd}/$(BINDIR)/crates/erk-web/dist"},
+)

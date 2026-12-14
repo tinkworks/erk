@@ -2,8 +2,8 @@
 //! to one that parses to the same target.
 #![no_main]
 
+use erk_tunnel::target::{parse_path, path, split_target};
 use libfuzzer_sys::fuzz_target;
-use rb_tunnel::target::{parse_path, path, split_target};
 
 fuzz_target!(|input: &str| {
     if let Some((host, port)) = parse_path(input) {

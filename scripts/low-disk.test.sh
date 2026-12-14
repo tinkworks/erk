@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Test for low-disk.sh with fixed host numbers (RB_LOW_DISK_*_KB, _NPROC) and a fake target/.
+# Test for low-disk.sh with fixed host numbers (ERK_LOW_DISK_*_KB, _NPROC) and a fake target/.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 fail=0
 no() { echo "FAIL: $*" >&2; fail=1; }
 
 gib=$((1024 * 1024))
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/rb-test-low-disk.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/erk-test-low-disk.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
 
 # ld [VAR=value]... SUBCOMMAND [ARG]: a roomy host by default; each case changes one number.
@@ -16,42 +16,42 @@ ld() {
         vars+=("$1")
         shift
     done
-    env -u RB_LOW_DISK -u CARGO_BUILD_JOBS -u RB_MIN_FREE_GB -u RB_LOW_DISK_FREE_GB -u RB_LOW_DISK_RAM_GB \
-        RB_LOW_DISK_FREE_KB=$((100 * gib)) RB_LOW_DISK_MEM_KB=$((16 * gib)) RB_LOW_DISK_NPROC=4 \
+    env -u ERK_LOW_DISK -u CARGO_BUILD_JOBS -u ERK_MIN_FREE_GB -u ERK_LOW_DISK_FREE_GB -u ERK_LOW_DISK_RAM_GB \
+        ERK_LOW_DISK_FREE_KB=$((100 * gib)) ERK_LOW_DISK_MEM_KB=$((16 * gib)) ERK_LOW_DISK_NPROC=4 \
         CARGO_TARGET_DIR="$tmp/target" "${vars[@]}" "$here/low-disk.sh" "$@"
 }
 run() { ld "$@" 2>&1; }
 
 # The mode: forced, then detected.
-ld RB_LOW_DISK=1 enabled || no "RB_LOW_DISK=1 is on"
-if ld RB_LOW_DISK=0 RB_LOW_DISK_MEM_KB=$gib enabled; then no "RB_LOW_DISK=0 is off on any host"; fi
+ld ERK_LOW_DISK=1 enabled || no "ERK_LOW_DISK=1 is on"
+if ld ERK_LOW_DISK=0 ERK_LOW_DISK_MEM_KB=$gib enabled; then no "ERK_LOW_DISK=0 is off on any host"; fi
 if ld enabled; then no "100 GB free and 16 GB RAM is off"; fi
-out=$(ld RB_LOW_DISK_FREE_KB=$((9 * gib)) status) || no "status exits 0"
+out=$(ld ERK_LOW_DISK_FREE_KB=$((9 * gib)) status) || no "status exits 0"
 grep -q '^low-disk mode: on (9.0 GB free, under 20)$' <<<"$out" || no "low disk turns it on: $out"
-out=$(ld RB_LOW_DISK_MEM_KB=3984588 status)
+out=$(ld ERK_LOW_DISK_MEM_KB=3984588 status)
 grep -q '^low-disk mode: on (3.8 GB RAM, under 8)$' <<<"$out" || no "low RAM turns it on: $out"
-if ld RB_LOW_DISK_FREE_KB=$((9 * gib)) RB_LOW_DISK_FREE_GB=5 enabled; then no "RB_LOW_DISK_FREE_GB lowers the threshold"; fi
-ld RB_LOW_DISK_RAM_GB=32 enabled || no "RB_LOW_DISK_RAM_GB raises the threshold"
-for bad in "RB_LOW_DISK=yes" "RB_LOW_DISK_FREE_GB=1e3" "RB_LOW_DISK_MEM_KB=-1" "CARGO_BUILD_JOBS=2;rm"; do
+if ld ERK_LOW_DISK_FREE_KB=$((9 * gib)) ERK_LOW_DISK_FREE_GB=5 enabled; then no "ERK_LOW_DISK_FREE_GB lowers the threshold"; fi
+ld ERK_LOW_DISK_RAM_GB=32 enabled || no "ERK_LOW_DISK_RAM_GB raises the threshold"
+for bad in "ERK_LOW_DISK=yes" "ERK_LOW_DISK_FREE_GB=1e3" "ERK_LOW_DISK_MEM_KB=-1" "CARGO_BUILD_JOBS=2;rm"; do
     set +e
-    out=$(ld RB_LOW_DISK_RAM_GB=32 "$bad" env 2>&1)
+    out=$(ld ERK_LOW_DISK_RAM_GB=32 "$bad" env 2>&1)
     rc=$?
     set -e
     [[ $rc == 2 && $out != *export* ]] || no "$bad: want exit 2 and no exports, got $rc: $out"
 done
 
 # The settings: four exports when on, one when off.
-want=$'export RB_LOW_DISK=1\nexport CARGO_INCREMENTAL=0\nexport CARGO_PROFILE_DEV_DEBUG=0\nexport CARGO_BUILD_JOBS=2'
-[[ $(ld RB_LOW_DISK_MEM_KB=$((4 * gib)) env) == "$want" ]] || no "env on a 4 GiB VM: $(run RB_LOW_DISK_MEM_KB=$((4 * gib)) env)"
-[[ $(ld env) == "export RB_LOW_DISK=0" ]] || no "env when off"
+want=$'export ERK_LOW_DISK=1\nexport CARGO_INCREMENTAL=0\nexport CARGO_PROFILE_DEV_DEBUG=0\nexport CARGO_BUILD_JOBS=2'
+[[ $(ld ERK_LOW_DISK_MEM_KB=$((4 * gib)) env) == "$want" ]] || no "env on a 4 GiB VM: $(run ERK_LOW_DISK_MEM_KB=$((4 * gib)) env)"
+[[ $(ld env) == "export ERK_LOW_DISK=0" ]] || no "env when off"
 want=$'[build]\nincremental = false\njobs = 2\n[profile.dev]\ndebug = 0'
-[[ $(ld RB_LOW_DISK_MEM_KB=$((4 * gib)) cargo-config) == "$want" ]] || no "cargo-config: $(run RB_LOW_DISK_MEM_KB=$((4 * gib)) cargo-config)"
+[[ $(ld ERK_LOW_DISK_MEM_KB=$((4 * gib)) cargo-config) == "$want" ]] || no "cargo-config: $(run ERK_LOW_DISK_MEM_KB=$((4 * gib)) cargo-config)"
 
 # Build jobs: one per 1.5 GiB of RAM, between 1 and the CPU count; CARGO_BUILD_JOBS wins.
-jobs() { ld RB_LOW_DISK=1 "$@" env | sed -n 's/^export CARGO_BUILD_JOBS=//p'; }
-[[ $(jobs RB_LOW_DISK_MEM_KB=$((3 * gib))) == 2 ]] || no "3 GiB: 2 jobs"
-[[ $(jobs RB_LOW_DISK_MEM_KB=$((gib / 2))) == 1 ]] || no "0.5 GiB: at least 1 job"
-[[ $(jobs RB_LOW_DISK_MEM_KB=$((64 * gib))) == 4 ]] || no "64 GiB on 4 CPUs: 4 jobs"
+jobs() { ld ERK_LOW_DISK=1 "$@" env | sed -n 's/^export CARGO_BUILD_JOBS=//p'; }
+[[ $(jobs ERK_LOW_DISK_MEM_KB=$((3 * gib))) == 2 ]] || no "3 GiB: 2 jobs"
+[[ $(jobs ERK_LOW_DISK_MEM_KB=$((gib / 2))) == 1 ]] || no "0.5 GiB: at least 1 job"
+[[ $(jobs ERK_LOW_DISK_MEM_KB=$((64 * gib))) == 4 ]] || no "64 GiB on 4 CPUs: 4 jobs"
 [[ $(jobs CARGO_BUILD_JOBS=3) == 3 ]] || no "CARGO_BUILD_JOBS=3 wins"
 
 # RAM in a container: the cgroup's memory limit when it is under the host's (Linux only).
@@ -60,8 +60,8 @@ if [[ -r /proc/meminfo ]]; then
     mkdir -p "$cg/agent" "$cg/memory/agent"
     # ram SELF-FILE: the GB of RAM status reports for a process in that cgroup.
     ram() {
-        env -u RB_LOW_DISK -u RB_LOW_DISK_MEM_KB RB_LOW_DISK_FREE_KB=$((100 * gib)) RB_LOW_DISK_NPROC=4 \
-            RB_LOW_DISK_CGROUP_ROOT="$cg" RB_LOW_DISK_CGROUP_SELF="$1" CARGO_TARGET_DIR="$tmp/target" \
+        env -u ERK_LOW_DISK -u ERK_LOW_DISK_MEM_KB ERK_LOW_DISK_FREE_KB=$((100 * gib)) ERK_LOW_DISK_NPROC=4 \
+            ERK_LOW_DISK_CGROUP_ROOT="$cg" ERK_LOW_DISK_CGROUP_SELF="$1" CARGO_TARGET_DIR="$tmp/target" \
             "$here/low-disk.sh" status | sed -n 's/^RAM: \([0-9.]*\) GB.*/\1/p'
     }
     host_ram=$(ram "$tmp/no-such-file")
@@ -71,8 +71,8 @@ if [[ -r /proc/meminfo ]]; then
     echo $((gib * 1024)) >"$cg/memory/agent/memory.limit_in_bytes"
     [[ $(ram "$tmp/v2") == 1.0 ]] || no "v2 memory.max of 1 GiB: $(ram "$tmp/v2")"
     [[ $(ram "$tmp/v1") == 1.0 ]] || no "v1 limit of 1 GiB: $(ram "$tmp/v1")"
-    out=$(env -u RB_LOW_DISK -u RB_LOW_DISK_MEM_KB RB_LOW_DISK_FREE_KB=$((100 * gib)) RB_LOW_DISK_CGROUP_ROOT="$cg" \
-        RB_LOW_DISK_CGROUP_SELF="$tmp/v2" CARGO_TARGET_DIR="$tmp/target" "$here/low-disk.sh" status)
+    out=$(env -u ERK_LOW_DISK -u ERK_LOW_DISK_MEM_KB ERK_LOW_DISK_FREE_KB=$((100 * gib)) ERK_LOW_DISK_CGROUP_ROOT="$cg" \
+        ERK_LOW_DISK_CGROUP_SELF="$tmp/v2" CARGO_TARGET_DIR="$tmp/target" "$here/low-disk.sh" status)
     grep -q '^low-disk mode: on (1.0 GB RAM, under 8)$' <<<"$out" || no "a 1 GiB cgroup turns it on: $out"
     echo max >"$cg/agent/memory.max"
     echo 9223372036854771712 >"$cg/memory/agent/memory.limit_in_bytes"
@@ -81,11 +81,11 @@ if [[ -r /proc/meminfo ]]; then
 fi
 
 # Preflight: the message names what's free and what's needed, before any build.
-if out=$(run RB_LOW_DISK_FREE_KB=$((2 * gib)) preflight); then no "2 GB free in the mode (need 3): want exit 1"; fi
+if out=$(run ERK_LOW_DISK_FREE_KB=$((2 * gib)) preflight); then no "2 GB free in the mode (need 3): want exit 1"; fi
 [[ $out == "low-disk: 2.0 GB free, need 3 "* ]] || no "preflight message: $out"
-ld RB_LOW_DISK_FREE_KB=$((4 * gib)) preflight >/dev/null || no "4 GB free in the mode is enough"
-if ld RB_LOW_DISK=0 RB_LOW_DISK_FREE_KB=$((4 * gib)) preflight 2>/dev/null; then no "4 GB free outside the mode (need 6): want exit 1"; fi
-ld RB_LOW_DISK_FREE_KB=$((4 * gib)) RB_MIN_FREE_GB=4 preflight >/dev/null || no "RB_MIN_FREE_GB=4"
+ld ERK_LOW_DISK_FREE_KB=$((4 * gib)) preflight >/dev/null || no "4 GB free in the mode is enough"
+if ld ERK_LOW_DISK=0 ERK_LOW_DISK_FREE_KB=$((4 * gib)) preflight 2>/dev/null; then no "4 GB free outside the mode (need 6): want exit 1"; fi
+ld ERK_LOW_DISK_FREE_KB=$((4 * gib)) ERK_MIN_FREE_GB=4 preflight >/dev/null || no "ERK_MIN_FREE_GB=4"
 if out=$(run preflight 200); then no "an explicit need of 200 GB, over the 100 free"; fi
 [[ $out == "low-disk: 100.0 GB free, need 200 "* ]] || no "explicit need: $out"
 set +e
