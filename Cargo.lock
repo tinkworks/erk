@@ -652,6 +652,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "erk-scan"
+version = "0.1.0"
+dependencies = [
+ "tear-pbt",
+]
+
+[[package]]
 name = "erk-server"
 version = "0.1.0"
 dependencies = [

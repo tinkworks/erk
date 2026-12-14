@@ -27,6 +27,7 @@ crate.from_cargo(
         "//crates/erk-core:Cargo.toml",
         "//crates/erk-db:Cargo.toml",
         "//crates/erk-jobs:Cargo.toml",
+        "//crates/erk-scan:Cargo.toml",
         "//crates/erk-server:Cargo.toml",
         "//crates/erk-telemetry:Cargo.toml",
         "//crates/erk-testkit:Cargo.toml",

@@ -1,0 +1,66 @@
+//! Detectors: each finds the byte ranges of one family of secrets.
+
+use std::ops::Range;
+
+use crate::report::Kind;
+
+/// Where one detector reports what it found: an append-only list of byte ranges of the input.
+///
+/// Each detector gets its own `Hits`, and the scanner stamps every range with the detector's
+/// [`Detector::kind`]. So a detector can neither remove another detector's hits nor choose a kind
+/// at run time. The list holds at most [`Limits::max_hits`](crate::Limits::max_hits) ranges across
+/// the whole scan; one more fails the scan with [`ScanError::TooManyHits`](crate::ScanError::TooManyHits).
+#[derive(Debug)]
+pub struct Hits {
+    ranges: Vec<Range<usize>>,
+    capacity: usize,
+    overflowed: bool,
+}
+
+impl Hits {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self { ranges: Vec::new(), capacity, overflowed: false }
+    }
+
+    /// Records that `range` of the input is a secret. Order does not matter and ranges may
+    /// overlap. A range must be non-empty and inside the input, or the scan fails with
+    /// [`ScanError::InvalidHit`](crate::ScanError::InvalidHit).
+    pub fn push(&mut self, range: Range<usize>) {
+        if self.ranges.len() < self.capacity {
+            self.ranges.push(range);
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    /// True once the scan's hit limit is reached: further pushes fail the scan, so a detector may
+    /// stop early.
+    pub fn is_full(&self) -> bool {
+        self.ranges.len() >= self.capacity
+    }
+
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
+    }
+
+    pub(crate) fn into_ranges(self) -> Vec<Range<usize>> {
+        self.ranges
+    }
+}
+
+/// Finds secrets of one kind in the input.
+///
+/// A detector for several kinds is several detectors. A detector must not panic on any input.
+pub trait Detector: Send + Sync {
+    /// The kind of every hit this detector reports. A [`Kind`] is made only from a
+    /// [`KindName`](crate::KindName) type, so no byte of the input can become part of it.
+    fn kind(&self) -> Kind;
+
+    /// Pushes onto `hits` the range of each secret found in `input`.
+    fn detect(&self, input: &[u8], hits: &mut Hits);
+}
+
+/// The detectors [`Scanner::default`](crate::Scanner) runs, one per line.
+pub fn builtin() -> Vec<Box<dyn Detector>> {
+    Vec::new()
+}
