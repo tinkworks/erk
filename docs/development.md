@@ -172,6 +172,26 @@ module) costs tens of milliseconds a case, so it is named outside the `props`/`m
 regression test beside the fix (see `a_cancelled_probe_frees_the_slot`). Local failures are saved
 in `.tear-failures/` (ignored by git) and replayed first on the next run.
 
+### Bug-hunting sessions
+
+Each release runs a stated-time bug-hunting session: `scripts/bughunt.sh` (`make bughunt`) runs
+the `props`/`model` tests above at 50,000 cases with a fresh random `PBT_SEED` from `/dev/urandom`
+for every seed, one cargo run per seed, until `SECONDS` elapses. The stated time per release is
+five minutes (`SECONDS=300`, the script's default; `SECONDS=900 make bughunt` runs longer). A run
+in flight finishes before the session stops, so the wall time can exceed the stated time by up to
+one seed. A failure stops the session at once with the seed, replay line and full cargo output,
+and exits non-zero; it is not retried. Each finding, its fix and its named regression test go in
+[bug-log.md](bug-log.md), and a session with no finding is recorded there too.
+
+The script needs a warm test build to spend the whole session testing; run `cargo test
+--workspace --lib --no-run` first on a cold checkout. `.tear-failures/` (ignored by git) holds
+tear's saved failures so a replay runs first; `PBT_FAILURE_DIR=none` keeps the session from
+writing them. Replay a reported case with the printed `PBT_REPLAY=tpbt2_...` token:
+
+```bash
+PBT_REPLAY=tpbt2_... cargo test -p erk-core circuitbreaker::tests::model
+```
+
 Past what a test can reach, [verification.md](verification.md) places the formal checks: TLA+
 for a design with crash exits, loom for a lock-free protocol, Kani for arithmetic on untrusted
 input.

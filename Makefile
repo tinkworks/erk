@@ -77,5 +77,9 @@ props:            ## property and model tests (tear) at 20x the runs, random see
 	PBT_MAX_RUNS=$${PBT_MAX_RUNS:-50000} cargo test --workspace --lib -- props model
 	PBT_MAX_RUNS=$${PBT_SOCKET_RUNS:-1000} cargo test --workspace --lib -- sockets
 
+.PHONY: bughunt
+bughunt:          ## bug-hunting session: the tear properties at a fresh random seed per run for 5 min (SECONDS=...; docs/bug-log.md)
+	SECONDS=$${SECONDS:-300} scripts/bughunt.sh
+
 lint-scripts:     ## workflows, shell scripts, spelling, workflow security (scripts/lint.sh)
 	scripts/lint.sh
