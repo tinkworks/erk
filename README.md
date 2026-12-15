@@ -4,8 +4,10 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-Nothing works yet. This repository is the build setup (CI, Bazel, fuzzing, verification tooling) plus
-a plan. There is no scanner, no redaction and no release. Do not rely on it to protect anything.
+The scanner and the `scan` and `redact` commands below work on a file or on stdin. Streaming,
+matching your own known secrets and a release are not there yet. A failure to scan (an unreadable
+input, or an input over the scanner's limit) is reported on stderr with nothing written, so
+unscanned text never passes through these commands by mistake.
 
 erk will never be a guarantee. It is a best effort to find secrets, and a miss is possible.
 
@@ -24,6 +26,36 @@ It will find secrets in four ways:
 - Your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps only the
   hashes, never the secrets in clear. Later, small decision models from
   [tinkworks/tot](https://github.com/tinkworks/tot) will help tell a secret from look-alike text.
+
+## Usage
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
+| `erk redact` | Redact a file or stdin and write the redacted text to stdout. |
+| `erk scan` | Report each secret in a file or stdin, without printing the text. |
+
+Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin:
+
+```console
+erk scan transcript.txt
+cat transcript.txt | erk redact -
+erk scan --json transcript.txt
+erk redact --json < transcript.txt
+```
+
+`scan` prints one line per finding, `source:line:col kind placeholder` (line and byte column),
+and nothing when the input is clean. `redact` writes the redacted bytes, so non-UTF-8 input
+passes through apart from the redactions. With `--json`, both print instead
+`{"source": ..., "findings": [{"kind", "placeholder", "start", "end"}], "count": N}`, where
+`start` and `end` are byte offsets in the input and `source` is `null` for stdin. No command
+ever prints a secret.
+
+Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
+found (for `redact` the redacted output is still written), and `2` on error, with the message
+on stderr and nothing on stdout.
 
 ## Where it sits in the platform
 

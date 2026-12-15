@@ -1102,3 +1102,191 @@ fn leak_check_fails_a_run_that_leaves_a_dir_or_a_process() {
     assert_eq!(code, Some(3), "{err}");
     assert!(err.contains("sleep 600"), "{err}");
 }
+
+/// Runs the built `erk` with `args`, feeding `stdin`; returns (exit code, stdout, stderr).
+fn run_erk(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_erk"))
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn erk");
+    child.stdin.as_mut().expect("stdin").write_all(stdin).expect("write stdin");
+    let out = child.wait_with_output().expect("erk output");
+    (out.status.code(), out.stdout, out.stderr)
+}
+
+fn github_token() -> String {
+    format!("ghp_{}", "aB3".repeat(12))
+}
+
+/// `bytes` with each placeholder's digest dropped: every process draws a fresh scanner key, so
+/// two runs agree on everything but the digest.
+fn without_placeholder_digests(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes.get(at..at + 5) == Some(b"[ERK:")
+            && let Some(close) = bytes.get(at..).unwrap_or_default().iter().position(|&b| b == b']')
+        {
+            let inner = &bytes[at + 5..at + close];
+            if let Some(colon) = inner.iter().position(|&b| b == b':') {
+                let digest = &inner[colon + 1..];
+                if digest.len() == 8 && digest.iter().all(u8::is_ascii_hexdigit) {
+                    out.extend_from_slice(&bytes[at..at + 5 + colon]);
+                    out.push(b']');
+                    at += close + 1;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[at]);
+        at += 1;
+    }
+    out
+}
+
+#[test]
+fn redact_stdin_replaces_a_secret_and_a_second_redact_is_a_no_op() {
+    let secret = github_token();
+    let input = format!("token {secret} end\n");
+    let (code, out, err) = run_erk(&["redact"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("[ERK:github-pat:"), "placeholder: {text}");
+    assert!(text.contains("token ") && text.contains(" end\n"), "context kept: {text}");
+    assert!(!text.contains(&secret), "secret leaked: {text}");
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+
+    let (code, again, _) = run_erk(&["redact"], &out);
+    assert_eq!(code, Some(0));
+    assert_eq!(again, out, "redacting redacted text changes nothing");
+}
+
+#[test]
+fn redact_is_binary_safe() {
+    let secret = github_token();
+    let mut input = vec![0xff, 0xfe, b' '];
+    input.extend_from_slice(secret.as_bytes());
+    input.extend_from_slice(b" \x00\xff\n");
+    let (code, out, _) = run_erk(&["redact"], &input);
+    assert_eq!(code, Some(1));
+    assert!(out.starts_with(&[0xff, 0xfe, b' ']), "{out:?}");
+    assert!(out.windows(b"[ERK:github-pat:".len()).any(|w| w == b"[ERK:github-pat:"), "{out:?}");
+    assert!(out.ends_with(b" \x00\xff\n"), "{out:?}");
+    assert!(!out.windows(secret.len()).any(|w| w == secret.as_bytes()), "secret leaked");
+}
+
+#[test]
+#[cfg(unix)]
+fn redact_a_clean_file_is_byte_for_byte_identical() {
+    let dir = scratch("redact-clean");
+    let path = dir.join("clean.txt");
+    let input: &[u8] = b"nothing secret here\nsecond line\n";
+    std::fs::write(&path, input).expect("write clean file");
+    let (code, out, err) = run_erk(&["redact", path.to_str().expect("utf-8 path")], b"");
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(out, input);
+}
+
+#[test]
+#[cfg(unix)]
+fn scan_a_file_reports_kind_and_placeholder_never_the_secret() {
+    let secret = github_token();
+    let dir = scratch("scan-file");
+    let path = dir.join("log.txt");
+    // Secret starts on line 2 at byte column 7 ("token " is six bytes).
+    std::fs::write(&path, format!("hello\ntoken {secret} end\n")).expect("write log");
+    let (code, out, err) = run_erk(&["scan", path.to_str().expect("utf-8 path")], b"");
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains(&format!("{}:2:7 github-pat [ERK:github-pat:", path.display())), "scan line: {text}");
+    assert!(!text.contains(&secret), "secret leaked: {text}");
+}
+
+#[test]
+fn scan_clean_stdin_exits_zero_with_empty_output() {
+    let (code, out, err) = run_erk(&["scan"], b"plain text, nothing to find\n");
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "clean scan prints nothing: {}", String::from_utf8_lossy(&out));
+}
+
+#[test]
+fn json_output_on_both_commands_has_the_documented_shape() {
+    let secret = github_token();
+    let input = format!("k={secret}\n");
+    let start = 2usize;
+    let end = start + secret.len();
+    for command in ["redact", "scan"] {
+        let (code, out, _) = run_erk(&[command, "--json"], input.as_bytes());
+        assert_eq!(code, Some(1), "{command} --json");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.starts_with("{\"source\":null,"), "{command} json: {text}");
+        assert!(text.contains("\"kind\":\"github-pat\""), "{command} json: {text}");
+        assert!(text.contains("\"placeholder\":\"[ERK:github-pat:"), "{command} json: {text}");
+        assert!(text.contains(&format!("\"start\":{start},\"end\":{end}")), "{command} json: {text}");
+        assert!(text.contains("\"count\":1"), "{command} json: {text}");
+        assert!(!text.contains(&secret), "{command} json leaked the secret: {text}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn json_output_escapes_the_source_path() {
+    let dir = scratch("scan-json-escape");
+    let path = dir.join("a\"b\\c.txt");
+    std::fs::write(&path, "clean\n").expect("write file");
+    let (code, out, _) = run_erk(&["scan", "--json", path.to_str().expect("utf-8 path")], b"");
+    assert_eq!(code, Some(0));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("a\\\"b\\\\c.txt"), "escaped source in: {text}");
+    assert!(text.contains("\"count\":0"), "{text}");
+}
+
+#[test]
+#[cfg(unix)]
+fn missing_file_exits_two_with_nothing_on_stdout() {
+    let dir = scratch("missing-file");
+    let missing = dir.join("does-not-exist.txt");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, missing.to_str().expect("utf-8 path")], b"ignored stdin");
+        assert_eq!(code, Some(2), "{command} on a missing file");
+        assert!(out.is_empty(), "{command} wrote to stdout on error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{command} said nothing on stderr");
+    }
+}
+
+#[test]
+fn dash_reads_stdin_identically_to_omitting_the_file() {
+    let secret = github_token();
+    let input = format!("token {secret}\n");
+    for command in ["redact", "scan"] {
+        for extra in [&[][..], &["--json"][..]] {
+            let mut omitted: Vec<&str> = vec![command];
+            omitted.extend(extra);
+            let mut dashed: Vec<&str> = vec![command];
+            dashed.extend(extra);
+            dashed.push("-");
+            let a = run_erk(&omitted, input.as_bytes());
+            let b = run_erk(&dashed, input.as_bytes());
+            assert_eq!(
+                (a.0, without_placeholder_digests(&a.1), &a.2),
+                (b.0, without_placeholder_digests(&b.1), &b.2),
+                "{command} {extra:?}: '-' differs from omitted stdin (apart from the per-process digest)"
+            );
+        }
+    }
+}
+
+#[test]
+fn scan_and_redact_help_document_exit_codes_and_the_best_effort_limit() {
+    for command in ["scan", "redact"] {
+        let (code, out, _) = run_erk(&[command, "--help"], b"");
+        assert_eq!(code, Some(0), "{command} --help");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("best effort, not a guarantee"), "{command} --help: {text}");
+        assert!(text.contains('0') && text.contains('1') && text.contains('2'), "{command} --help exit codes: {text}");
+    }
+}
