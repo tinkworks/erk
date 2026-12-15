@@ -4,9 +4,10 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines) and `hook`
-commands (including matching enrolled known secrets), and the `known` store commands below work.
-Streaming and a release are not there yet. A failure to scan
+The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines, `--diff`
+for unified diffs and `--log` for line-oriented logs) and `hook` commands (including matching
+enrolled known secrets), and the `known` store commands below work. Streaming and a release are not
+there yet. A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
 missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
 passes through these commands by mistake.
@@ -38,8 +39,8 @@ It finds secrets by:
 | `erk hook` | Filter a Claude Code hook's JSON input: block or redact secrets. |
 | `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
 | `erk known` | Enroll, list and remove your own known secrets, by keyed hashes only. |
-| `erk redact` | Redact a file or stdin (or a JSON Lines transcript with `--transcript`) and write the redacted text to stdout. |
-| `erk scan` | Report each secret in a file or stdin (or a JSON Lines transcript with `--transcript`), without printing the text. |
+| `erk redact` | Redact a file or stdin (or a transcript with `--transcript`, a unified diff with `--diff`, or a log with `--log`) and write the redacted text to stdout. |
+| `erk scan` | Report each secret in a file or stdin (or a transcript with `--transcript`, a unified diff with `--diff`, or a log with `--log`), without printing the text. |
 
 Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin, take
 `--state-dir <DIR>` to choose the known-secret store directory described below, and take
@@ -139,6 +140,44 @@ UTF-8 line, an unreadable input, or a known-secret store whose key is missing or
 `2` with nothing on stdout and a stderr message naming only the input path and line number, never
 the line content or a secret. erk is a best effort, not a guarantee: a secret no detector knows
 passes through unseen.
+
+### Diffs and logs
+
+`scan` and `redact` accept `--diff` for unified diffs and `--log` for line-oriented logs; the flags
+are mutually exclusive (with each other and with `--transcript`):
+
+```console
+erk scan --diff changes.diff
+erk redact --diff changes.diff > redacted.diff
+erk scan --log build.log
+erk redact --log --state-dir "$HOME/.local/share/erk" < build.log > redacted.log
+```
+
+Both modes split lines on `\n` keeping line endings (CRLF and a missing final newline are preserved)
+and scan each line's content separately with the normal detectors and known-secret store, so a
+secret cannot cross lines and a very long line is scanned in linear time without being truncated.
+Columns are 1-based byte columns within the line content (after the one-byte prefix for diff lines).
+`--log` scans every line independently: `scan --log` prints `source:line:col kind placeholder`
+(plus ` label <label>` for a known hit), clean input prints nothing, and `redact --log` writes only
+the redacted bytes with the same lines and endings.
+
+`--diff` parses `diff --git`, `---`/`+++` paths and `@@ -old +new @@` hunk headers (validating line
+counts), scans only hunk content lines after their ` `, `+` or `-` prefix, and preserves headers,
+paths, prefixes and endings byte-for-byte so the redacted diff still applies with `git apply
+--check`. Context and `+` hits report the new-side path and line, `-` hits the old-side path and
+line; a leading `a/`/`b/` is stripped only in the standard git-diff case where both are present, and
+content on `/dev/null` is an error. A malformed diff or non-diff input fails closed with exit `2`,
+nothing on stdout and only the input path and physical line number on stderr, never content or a
+secret; all lines are parsed and scanned before any output.
+
+With `--json`, both print on stdout instead
+`{"source": ..., "findings": [{"path": ..., "line": N, "column": N, "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
+where `source` is `null` for stdin, `path` is `null` for `--log` and the reported file path for
+`--diff`, and `label` is present only for a known-secret finding. For `redact --diff/--log --json`,
+stdout is only the summary. Exit codes are `0` (nothing found), `1` (at least one secret; redacted
+output still written without `--json`) and `2` (error). Redacting an already-redacted diff or log
+again changes nothing. Details and limits are in [docs/diffs-logs.md](docs/diffs-logs.md). erk is a
+best effort, not a guarantee: a secret no detector knows passes through unseen.
 
 ### Known secrets
 

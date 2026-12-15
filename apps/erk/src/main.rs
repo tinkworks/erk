@@ -47,7 +47,12 @@ enum Command {
     /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
     /// JSON (string values and object keys), clean lines are written back byte-for-byte, hit lines
     /// are re-serialized as compact valid JSON, and the hit report (line and field path, never the
-    /// secret) goes to stderr; `--json` prints the summary instead.
+    /// secret) goes to stderr; `--json` prints the summary instead. With `--diff`, a unified diff's
+    /// hunk content lines are scanned while headers, paths, prefixes and line endings stay intact,
+    /// so the output still applies as a diff; with `--log`, each log line is scanned independently
+    /// and line endings are preserved, including for very long lines. A malformed diff fails
+    /// closed (exit 2, nothing on stdout). `--json` prints the summary instead of the redacted
+    /// text.
     ///
     /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
     /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
@@ -61,7 +66,12 @@ enum Command {
     ///
     /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
     /// JSON (string values and object keys) and each hit is reported by line and field path;
-    /// `--json` prints the summary with `line` and `field`.
+    /// `--json` prints the summary with `line` and `field`. With `--diff`, a unified diff is
+    /// parsed and hits are reported by file path, line and column (the new side for context and
+    /// added lines, the old side for deleted lines); with `--log`, each line is scanned
+    /// independently and reported by line and column. `--json` prints the summary with `path`,
+    /// `line` and `column`. A malformed diff fails closed (exit 2, nothing on stdout, path and
+    /// line only on stderr).
     ///
     /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
     /// store exists; fail closed (exit 2) if its key is missing or it is malformed.

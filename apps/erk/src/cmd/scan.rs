@@ -17,8 +17,23 @@ pub(crate) struct Args {
     /// `message.content[0].text`). All lines are parsed and scanned before anything is written, and
     /// an invalid line exits 2 naming only the input path and line. With `--json`, findings carry
     /// `line` and `field` instead of `start` and `end`.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["diff", "log"])]
     pub(crate) transcript: bool,
+    /// Scan each line of a unified diff, reporting file path, line and byte column.
+    ///
+    /// Only hunk content lines (after the ` `, `+` or `-` prefix) are scanned; headers, paths,
+    /// prefixes and line endings are preserved. Context and added lines report the new-side line,
+    /// deleted lines the old-side line. Hunk line counts are checked, and a malformed diff exits 2
+    /// naming only the input path and line, with nothing on stdout. With `--json`, findings carry
+    /// `path`, `line` and `column`.
+    #[arg(long, conflicts_with_all = ["log", "transcript"])]
+    pub(crate) diff: bool,
+    /// Scan each log line independently, reporting line and byte column; preserves line endings.
+    ///
+    /// Long lines are scanned on their own, so they are not truncated and stay linear. With
+    /// `--json`, findings carry `path: null`, `line` and `column`.
+    #[arg(long, conflicts_with_all = ["diff", "transcript"])]
+    pub(crate) log: bool,
     /// Directory holding the known-secret store (`known.json`) and its key (`key`).
     ///
     /// Defaults to `$XDG_DATA_HOME/erk`, else `$HOME/.local/share/erk` on Unix or
@@ -52,6 +67,20 @@ fn run_inner(args: &Args) -> Result<u8, String> {
             super::io::write_stdout(report.as_bytes())?;
         }
         return Ok(u8::from(!outcome.hits.is_empty()));
+    }
+    if args.log || args.diff {
+        let mode = if args.log { super::structured::Mode::Log } else { super::structured::Mode::Diff };
+        let outcome = super::structured::process(mode, args.file.as_deref(), state_dir.as_deref())?;
+        let code = u8::from(!outcome.hits.is_empty());
+        if args.json {
+            let mut out = super::structured::json_summary(outcome.source.as_deref(), &outcome.hits);
+            out.push('\n');
+            super::io::write_stdout(out.as_bytes())?;
+        } else if !outcome.hits.is_empty() {
+            let report = super::structured::plain_report(outcome.source.as_deref(), &outcome.hits);
+            super::io::write_stdout(report.as_bytes())?;
+        }
+        return Ok(code);
     }
     let (source, input) = super::io::read_input(args.file.as_deref())?;
     let scan = super::io::scan(&input, state_dir.as_deref())?;
