@@ -827,6 +827,59 @@ fn a_properties_or_ini_value_runs_to_the_line_end() {
 }
 
 #[test]
+fn a_backslash_continues_every_properties_value() {
+    let r = "[ERK:secret-assignment]";
+    // Java's `Properties.load` reads each as one value that holds `Hunter2x`.
+    // A quoted value with more after its closing quote.
+    check("password=\"abc\" \\\n    Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("password=\"abc\"\\\n  Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("password='abc' \\\n  Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("db.password = \"abc\" \\\n  Hunter2x\nnext=1\n", &format!("db.password = {r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password = \"abc\" \\\r\n  Hunter2x\r\nnext=1\r\n", &format!("db.password = {r}\r\nnext=1\r\n"), &[ASSIGN]);
+    // A dotted key before `: `, its value plain or quoted.
+    let y = "[ERK:yaml-secret]";
+    check("spring.datasource.password: abc \\\n  Hunter2x\nnext: 1\n", &format!("spring.datasource.password: {y}\nnext: 1\n"), &[YAML]);
+    check("spring.datasource.password: \"abc\" \\\n  Hunter2x\nnext: 1\n", &format!("spring.datasource.password: {y}\nnext: 1\n"), &[YAML]);
+    // An unclosed template or a statement, the value continued on the next line.
+    check("password=abc {{ \\\n  Hunter2x }}\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("db.password=abc {{ \\\n  Hunter2x }}\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password=abc {% if x \\\n  Hunter2x %}\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password=abc {{ a }} {{ \\\n  b }} Hunter2x\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    // An escaped backslash (an even run) continues nothing.
+    check("db.password=abc {{ x\\\\\nnext=Hunter2x\n", &format!("db.password={r}\nnext=Hunter2x\n"), &[ASSIGN]);
+    check("db.password = \"abc\" x\\\\\nnext=1\n", &format!("db.password = {r}\nnext=1\n"), &[ASSIGN]);
+}
+
+#[test]
+fn a_statement_ending_in_a_semicolon_keeps_a_placeholder_or_code() {
+    for text in [
+        "    this.token = null;\n",
+        "        flipped.statement.pass = false;\n",
+        "        st.pass = false;\n",
+        "    this.password = password;\n",
+        "    token = None;\n",
+        "  password = undefined;\n",
+        "password = true;\n",
+        "password = nil;\n",
+        "password = null ;\n",
+        "password = null;;\n",
+        "password = getpass();\n",
+    ] {
+        clean(text);
+    }
+    // Anything else before the `;` is a hit, as it is without one, and so is a quoted string.
+    let r = "[ERK:secret-assignment]";
+    check("password = Hunter2x;\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("    this.token = accessToken;\n", &format!("    this.token = {r}\n"), &[ASSIGN]);
+    check("password = 1234;\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("password = \"Hunter2x\";\n", &format!("password = \"{r}\";\n"), &[ASSIGN]);
+    check("password = 'Hunter2x' ;\n", &format!("password = '{r}' ;\n"), &[ASSIGN]);
+    // Only at the line end: more after the `;` is part of a `.properties` value.
+    check("password = null; Hunter2x\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("password = null;\\\n  Hunter2x\n", &format!("password = {r}\n"), &[ASSIGN]);
+}
+
+#[test]
 fn a_dollar_name_is_a_reference_only_after_an_environment_style_key() {
     check("password=$HUNTER2X", "password=[ERK:env-secret]", &[ENV]);
     check("[db]\npassword=$HUNTER2X", "[db]\npassword=[ERK:env-secret]", &[ENV]);
@@ -1000,6 +1053,36 @@ fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
         "a.password: \"a\" ",
         "x password=<%- ",
     ]);
+}
+
+#[test]
+fn adversarial_continued_properties_values_scan_in_linear_time() {
+    // Each a 1 MiB chain of `\` continuations: one value, or one per line.
+    scans_in_linear_time(&[
+        "password=\"a\" \\\n",
+        "db.password = \"a\" \\\n",
+        "a.password: a \\\n",
+        "a.password: \"a\" \\\n",
+        "password=a {{ \\\n",
+        "db.password=a {% \\\n",
+        "password=a {{ \\\\\\\n",
+        "password=a {{ \\\\\n",
+        "x.token = null;\n",
+        "password = null; \\\n",
+    ]);
+    // One value continued over 1 MiB, with an unclosed template on every line.
+    scans_chain_in_linear_time(&["password=\"a\" ", "a.password: a ", "db.password=a {{ ", "db.password=a "], "{{ \\\n");
+}
+
+/// Scans each head followed by `unit` repeated to 1 MiB, as [`scans_in_linear_time`] does.
+#[expect(clippy::disallowed_methods, reason = "timing is the feature: a quadratic scan takes minutes here, a linear one milliseconds")]
+fn scans_chain_in_linear_time(heads: &[&str], unit: &str) {
+    let started = std::time::Instant::now();
+    for head in heads {
+        let text = format!("{head}{}", unit.repeat((1_usize << 20).checked_div(unit.len()).unwrap_or(0)));
+        assert!(Scanner::default().scan(text.as_bytes()).is_ok(), "{head:?}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
 }
 
 #[test]

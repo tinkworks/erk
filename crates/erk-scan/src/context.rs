@@ -830,7 +830,7 @@ fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
 /// The end of an unquoted value at `v` that runs to its line end. Templates in it are read through
 /// their closers, blanks and `#` included, and a statement or an unclosed template runs to the line
 /// end ([`template_at`]). With `continuation`, a `\` at a line end continues the value on the next
-/// line. With `comments` (dotenv, YAML), a blank followed by `#` after the value ends it; a `#`
+/// line, that of a statement or an unclosed template too ([`continues`]). With `comments` (dotenv, YAML), a blank followed by `#` after the value ends it; a `#`
 /// first, after blanks or not, is part of the value. A lone `\r` does not end the line.
 fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) -> usize {
     let mut at = v;
@@ -838,6 +838,10 @@ fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) ->
         match template_at(input, at) {
             Some(TemplateEnd::Closed(end)) => {
                 at = end;
+                continue;
+            }
+            Some(TemplateEnd::Line(end)) if continuation && continues(input, end) => {
+                at = end.saturating_add(1);
                 continue;
             }
             Some(TemplateEnd::Line(end)) => return end,
@@ -863,17 +867,35 @@ fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) ->
     at.min(input.len())
 }
 
+/// Whether the line that ends at the `\n` at `end` is continued on the next: it ends in an odd
+/// number of `\` (before a `\r`, if any), as Java's `Properties.load` reads it. The run counted is
+/// part of a line the caller has just read, so no byte is read more than twice.
+fn continues(input: &[u8], end: usize) -> bool {
+    if get(input, end) != Some(b'\n') {
+        return false;
+    }
+    let line = input.get(..end).unwrap_or_default();
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+}
+
 /// A quoted value on a line that may hold more after its closing quote, where quotes may be
 /// literal: a `.properties` or INI line reads `password="abc" #x` as all of `"abc" #x`. When only
 /// blanks, `;` or `,` follow the closing quote on its line, the value is the inside of the quotes,
 /// read with `interp`; otherwise it is everything from the opening quote to that line end, read
-/// verbatim. A cut-off value is read as by [`quoted_value`].
+/// verbatim and continued after a `\` at it, templates read whole ([`line_value_end`]): Java reads
+/// `password="abc" \` and a next line `  hunter2` as `"abc" hunter2`. A cut-off value is read as by
+/// [`quoted_value`].
 fn quoted_line_value(input: &[u8], open: usize, escape: Escape, multiline: bool, interp: Interp) -> Value {
     let q = quoted(input, open, escape, multiline);
     if !q.closed {
         return quoted_value(input, open, escape, multiline, interp);
     }
-    let end = line_end(input, q.end);
+    // Only a continued line needs the slower read: without a `\` at its end, both end there.
+    let mut end = line_end(input, q.end);
+    if continues(input, end) {
+        end = line_value_end(input, q.end, false, true);
+    }
     let rest = input.get(q.end..end).unwrap_or_default();
     if rest.iter().all(|&b| is_blank(b) || b"\r;,".contains(&b)) {
         return (accept(input, q.inner, interp), q.end);
@@ -887,7 +909,9 @@ fn quoted_line_value(input: &[u8], open: usize, escape: Escape, multiline: bool,
 /// ([`line_value_end`]), and is read verbatim. A quoted value is read as in code, unless more follows
 /// its closing quote ([`quoted_line_value`]). The line may be code: a value that is code
 /// ([`is_code`]) is no hit when nothing but blanks and `;` follow it on its line, after its string
-/// argument and closer if it has one (`os.environ["X"]`; not `os.environ["X"] + "hunter2"`).
+/// argument and closer if it has one (`os.environ["X"]`; not `os.environ["X"] + "hunter2"`). A
+/// value that ends in `;` after a placeholder (`null;`, `false ;`, `password;`) is a statement too,
+/// no hit; any other value before a `;` (`hunter2;`, `accessToken;`, `1234;`) is a hit, `;` and all.
 fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
     match get(input, v) {
         Some(q) if QUOTES.contains(&q) => quoted_line_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
@@ -911,6 +935,14 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
             {
                 return (None, code_end);
             }
+            // A statement (`this.token = null;`): the value before its `;` may be a placeholder.
+            let mut stmt_end = range.end;
+            while stmt_end > v && before(input, stmt_end).is_some_and(|b| is_blank(b) || b == b';') {
+                stmt_end = stmt_end.saturating_sub(1);
+            }
+            if stmt_end < range.end && accept(input, v..stmt_end, Interp::Verbatim).is_none() {
+                return (None, end);
+            }
             (accept(input, range, Interp::Verbatim), end)
         }
     }
@@ -926,8 +958,8 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
 /// collections (`{`, `[`) are no hit; a tag or anchor (`!x`, `&x`) is skipped.
 ///
 /// A `dotted` key (`spring.datasource.password: …`) is read as a `.properties` line: after any
-/// block scalar, the value runs to the line end, `#` and blanks included, and a quoted one with
-/// more after its closing quote does too ([`quoted_line_value`]).
+/// block scalar, the value runs to the line end, `#` and blanks included, continued after a `\` at
+/// it, and a quoted one with more after its closing quote does too ([`quoted_line_value`]).
 fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value {
     let mut v = skip_blank(input, after);
     for _ in 0..2 {
@@ -951,7 +983,7 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
 /// A plain scalar at `v`, or a value that starts with a template, or any value of a `dotted` key.
 /// Only a plain scalar with no template in front is prose when it has a blank inside.
 fn yaml_plain(input: &[u8], v: usize, dotted: bool) -> Value {
-    let stop = line_value_end(input, v, !dotted, false);
+    let stop = line_value_end(input, v, !dotted, dotted);
     let end = line_end(input, stop);
     let range = trim_end(input, v..stop);
     let prose = !dotted && !starts_template(input, v) && input.get(range.clone()).is_some_and(|value| value.iter().any(|&b| is_blank(b)));

@@ -98,7 +98,7 @@ A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) 
 `MYSQL_PWD`; `PWD` alone is the working directory); `key` after `api`, `access`, `secret`, `private`,
 `client`, `signing` and a few others; or one word ending in one of those (`PGPASSWORD`,
 `clientsecret`, `apikey`). Values are read in quotes (`"…"`, `'…'`, and backticks where the syntax
-has them) with their escapes (`\"`, `\\`; `''` in YAML single quotes; none in shell single quotes).
+has them) with their escapes (`\"`, `\`; `''` in YAML single quotes; none in shell single quotes).
 A number at the end of a key does not change it: `password2` and `DB_PASSWORD_2` are secret keys.
 Blanks after the separator are skipped, after a bare `=` too: `.properties`, INI, dotenv and libpq
 trim them, so `db.password= hunter2` holds `hunter2`. A `#` after those blanks is part of the value,
@@ -113,8 +113,11 @@ YAML: after an environment-style key and `=` (`DB_PASSWORD=abc #c`), an undotted
 the start of a line before `=`, and a dotted key before `: `, is read as `.properties` or INI: its
 value runs to the line end, so `password=abc #c`, `db.password = abc #c`,
 `spring.datasource.password: abc #c` and `password="abc" #c` are redacted whole, and so is the
-comment of a Python `token = None  # later`. A flag (`--password=x`) is no such line. Code at the
-start of a line is still no hit when nothing but `;` follows it (`password = os.environ["X"]`).
+comment of a Python `token = None  # later`. A `\` at the line end continues such a value on the
+next line, after a quoted value or in an unclosed template too (`password="abc" \`). A flag
+(`--password=x`) is no such line. Code at the start of a line is still no hit when nothing but `;`
+follows it (`password = os.environ["X"]`), and neither is a placeholder before a `;` that ends the
+line (`this.token = null;`).
 
 **Templates.** A template in a value is read through its closer, blanks, quotes and `#` included,
 and values made of several (`{{ a }}{{ b }}`, `{{ a }} {% if p %}…`) are read whole. A statement
@@ -147,8 +150,10 @@ enough that it cannot hide a real secret:
   (quotes, commas, `=`, parentheses, a literal: `{{ x | default('hunter2') }}`), a statement, and a
   long or unclosed one are hits. A value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
   (`****`, `xxxx`, `...`); `null`, `none`, `true`, `false`, `~`; and well-known defaults such as
-  `changeme`, `password` and `secret`. A known default reveals nothing, and redacting every example
-  in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
+  `changeme`, `password` and `secret`. At the start of a line they stay placeholders before a `;`
+  and blanks that end it (`this.token = null;`, `this.password = password;`); any other value before
+  that `;` (`hunter2;`, `accessToken;`, `1234;`) and a quoted string are hits. A known default
+  reveals nothing, and redacting every example in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
   redacting twice changes nothing; `[ERK:x]hunter2` is a hit.
 - **Code is no hit, when it is only names, dots and brackets.** An unquoted value that is a call
   with no arguments (`getpass()`), a call or index with a string argument (`os.environ["X"]`,
