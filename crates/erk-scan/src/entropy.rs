@@ -38,7 +38,10 @@
 //! Android app directories, Swift mangled symbols and a provider key prefix on its own. Base64 of PEM
 //! text with a private key header anywhere in its first 64 KiB (`LS0tLS1CRUdJTi…` as in a
 //! kubeconfig, or a bundle that starts with a certificate or `Bag Attributes`) is a hit whatever its
-//! length; base64 of any other PEM block is no hit.
+//! length. Base64 of any other PEM text (`LS0tLS1CRUdJTi…`, an `API KEY` block) that decodes to text
+//! whole, within those 64 KiB, is read decoded as plain text is: it is a hit, redacted whole, when
+//! that text has one, so a certificate or public key in it is skipped and a block of any other label
+//! is read line by line. Text that comes of decoding is not decoded again.
 //!
 //! Issue #28 lowers false positives further with tot's classifier: [`judge`] is where it plugs in,
 //! for the tokens the rules here call secret.
@@ -49,6 +52,8 @@
 //! pass over it or over a bounded prefix.
 //! Tokens longer than [`MAX_TOKEN`] are skipped before any test, but for base64 of PEM text, of
 //! which at most [`BASE64_PEM_SCAN`] characters are decoded, and fewer when they decode to no text.
+//! The decoded text is scanned once, by a detector that decodes nothing, so it costs one more pass
+//! over at most as many bytes as the run.
 
 use std::ops::Range;
 
@@ -126,11 +131,22 @@ impl Thresholds {
 /// The entropy detector, under its [`Thresholds`].
 pub(crate) struct Entropy {
     thresholds: Thresholds,
+    /// Whether base64 of PEM text is decoded and read as text: false when reading text that was
+    /// decoded, so decoding happens once and the scan stays linear.
+    decodes: bool,
 }
 
 impl Entropy {
     pub(crate) const fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds }
+        Self { thresholds, decodes: true }
+    }
+
+    /// True if `text`, base64 of PEM text decoded, holds a hit when read as plain text is.
+    fn finds_in_decoded(&self, text: &[u8]) -> bool {
+        // Room for one hit: a second push overflows, and the detector stops.
+        let mut found = Hits::after(1, 0, Vec::new());
+        Self { thresholds: self.thresholds, decodes: false }.detect(text, &mut found);
+        found.len() > 0
     }
 }
 
@@ -431,8 +447,13 @@ impl Entropy {
     /// Reads one base64 run, `body`, whose padding (if any) ends at `end`.
     fn token(&self, input: &[u8], body: Range<usize>, end: usize, word: &Range<usize>, hits: &mut Hits) -> Piece {
         let bytes = input.get(body.clone()).unwrap_or_default();
-        if let Some(private) = base64_pem(bytes) {
-            if private {
+        if let Some(pem) = base64_pem(bytes) {
+            let hit = match pem {
+                Base64Pem::Private => true,
+                Base64Pem::Text(text) => self.decodes && self.finds_in_decoded(&text),
+                Base64Pem::Cut => false,
+            };
+            if hit {
                 hits.push(body.start..end);
                 return Piece::Hit;
             }
@@ -468,8 +489,9 @@ impl Entropy {
 enum Piece {
     /// A secret, pushed.
     Hit,
-    /// Random but no secret (an exclusion), or base64 of a certificate or public key: the stretch
-    /// it is in is not read as a password, which would find the same shape again.
+    /// Random but no secret (an exclusion), or base64 of PEM text with no secret in it (a
+    /// certificate, a public key): the stretch it is in is not read as a password, which would find
+    /// the same shape again.
     Claimed,
     /// Not random.
     Miss,
@@ -737,19 +759,20 @@ fn is_pem_header(line: &[u8]) -> bool {
 
 /// Decodes the base64 (standard or url-safe) at the start of `bytes`, at most `max` characters.
 fn base64_prefix(bytes: &[u8], max: usize) -> Vec<u8> {
-    base64_decode(bytes, max, |_| true)
+    base64_decode(bytes, max, |_| true).0
 }
 
 /// Decodes the base64 at the start of `bytes`, at most `max` characters, while it decodes to text:
 /// printable ASCII, whitespace, or any byte of a UTF-8 character. Random bytes stop it within a few
-/// characters, as about one byte in ten is a control character.
-fn base64_text(bytes: &[u8], max: usize) -> Vec<u8> {
+/// characters, as about one byte in ten is a control character. True with it if every character of
+/// `bytes` was decoded.
+fn base64_text(bytes: &[u8], max: usize) -> (Vec<u8>, bool) {
     base64_decode(bytes, max, |b| b.is_ascii_graphic() || b.is_ascii_whitespace() || b >= 0x80)
 }
 
 /// Decodes the base64 at the start of `bytes`, at most `max` characters, up to the first decoded
-/// byte that is not `ok`.
-fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> Vec<u8> {
+/// byte that is not `ok`. True with it if every character of `bytes` was decoded.
+fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes.iter().take(max) {
@@ -759,7 +782,7 @@ fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> Vec<u8> {
             b'0'..=b'9' => b.wrapping_sub(b'0').wrapping_add(52),
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            _ => break,
+            _ => return (out, false),
         };
         acc = acc.wrapping_shl(6) | u32::from(v);
         bits = bits.wrapping_add(6);
@@ -767,32 +790,44 @@ fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> Vec<u8> {
             bits = bits.wrapping_sub(8);
             let byte = acc.wrapping_shr(bits).to_le_bytes()[0];
             if !ok(byte) {
-                break;
+                return (out, false);
             }
             out.push(byte);
             acc &= 1u32.wrapping_shl(bits).wrapping_sub(1);
         }
     }
-    out
+    (out, bytes.len() <= max)
+}
+
+/// What base64 of PEM text holds.
+enum Base64Pem {
+    /// A private key header.
+    Private,
+    /// No private key header, and it decoded to text whole: the text.
+    Text(Vec<u8>),
+    /// No private key header in the part that decoded to text: the run is over
+    /// [`BASE64_PEM_SCAN`] characters, or decodes to a byte that is no text.
+    Cut,
 }
 
 /// For base64 of PEM text (as kubeconfig's `client-key-data:` and a Kubernetes secret's `tls.key:`
 /// hold): whether a private key header is in it, anywhere in its first [`BASE64_PEM_SCAN`]
 /// characters. So a bundle is a hit when its key comes after a certificate, after `EC PARAMETERS`
 /// (`openssl ecparam -genkey`) or after `Bag Attributes` (`openssl pkcs12 -nodes`). Read for a run
-/// that starts with `-----BEGIN` (`LS0tLS1CRUdJTi…`), which is `Some(false)` with no private key,
-/// and for any run too long to be read as a token; None otherwise. Decoding stops at the first byte
-/// that is no text, so random base64 costs a few characters.
-fn base64_pem(bytes: &[u8]) -> Option<bool> {
+/// that starts with `-----BEGIN` (`LS0tLS1CRUdJTi…`), which is [`Base64Pem::Text`] or
+/// [`Base64Pem::Cut`] with no private key, and for any run too long to be read as a token, which is
+/// None with no private key; None for any other run. Decoding stops at the first byte that is no
+/// text, so random base64 costs a few characters.
+fn base64_pem(bytes: &[u8]) -> Option<Base64Pem> {
     let pem = bytes.starts_with(BASE64_PEM);
     if !pem && bytes.len() <= MAX_TOKEN {
         return None;
     }
-    let text = base64_text(bytes, BASE64_PEM_SCAN);
+    let (text, whole) = base64_text(bytes, BASE64_PEM_SCAN);
     if contains(&text, b"PRIVATE KEY-----") || contains(&text, b"PRIVATE KEY BLOCK-----") {
-        return Some(true);
+        return Some(Base64Pem::Private);
     }
-    pem.then_some(false)
+    pem.then_some(if whole { Base64Pem::Text(text) } else { Base64Pem::Cut })
 }
 
 /// An SSH public key's base64 (`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…`, in `authorized_keys`,

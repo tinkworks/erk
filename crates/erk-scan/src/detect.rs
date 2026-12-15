@@ -10,10 +10,12 @@ use crate::report::Kind;
 /// [`Detector::kind`]. So a detector can neither remove another detector's hits nor choose a kind
 /// at run time. The list holds at most [`Limits::max_hits`](crate::Limits::max_hits) ranges across
 /// the whole scan; one more fails the scan with [`ScanError::TooManyHits`](crate::ScanError::TooManyHits).
-/// A range inside one an earlier detector reported takes no slot: it would redact nothing more, so
-/// a key that a format detector and the entropy detector both find counts once. Such ranges have a
-/// limit of their own, the same number per detector, so a detector that pushes until a push is
-/// refused still stops.
+/// A range inside a single range an earlier detector reported takes no slot: it would change
+/// neither the output nor the report, so a key that a format detector and the entropy detector both
+/// find counts once. A range that only several earlier ranges cover together, touching or
+/// overlapping, takes a slot, as it can join them into one finding. Ranges inside one have a limit
+/// of their own, the same number per detector, so a detector that pushes until a push is refused
+/// still stops.
 #[derive(Debug)]
 pub struct Hits {
     ranges: Vec<Range<usize>>,
@@ -21,7 +23,8 @@ pub struct Hits {
     /// The most pushes inside `covered`.
     limit: usize,
     overflowed: bool,
-    /// What earlier detectors reported: sorted, disjoint, non-empty ranges.
+    /// What earlier detectors reported, less any range inside another: non-empty ranges whose starts
+    /// and ends both rise.
     covered: Vec<Range<usize>>,
     /// How many ranges inside `covered` were pushed.
     repeats: usize,
@@ -33,8 +36,8 @@ impl Hits {
         Self::after(capacity, capacity, Vec::new())
     }
 
-    /// A sink with room for `capacity` new hits and `limit` hits inside the earlier detectors'
-    /// `covered` ranges (sorted, disjoint, non-empty).
+    /// A sink with room for `capacity` new hits and `limit` hits inside one of the earlier detectors'
+    /// `covered` ranges (non-empty, none inside another, sorted by start and so by end too).
     pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
         Self { ranges: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0 }
     }
@@ -56,7 +59,8 @@ impl Hits {
         }
     }
 
-    /// True if a non-empty `range` lies inside one an earlier detector reported.
+    /// True if a non-empty `range` lies inside a single range an earlier detector reported: the last
+    /// covered range that starts at or before it reaches furthest of those, as ends rise.
     fn is_covered(&self, range: &Range<usize>) -> bool {
         let after = self.covered.partition_point(|c| c.start <= range.start);
         range.start < range.end && after.checked_sub(1).and_then(|i| self.covered.get(i)).is_some_and(|c| range.end <= c.end)
