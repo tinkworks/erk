@@ -256,6 +256,9 @@ impl<'a> StreamScanner<'a> {
 }
 
 #[cfg(test)]
+mod splits;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::detect::{Detector, Hits};
