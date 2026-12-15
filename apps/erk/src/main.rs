@@ -17,6 +17,16 @@ struct Cli {
 enum Command {
     /// Event-bus demo: synthetic producers with a live counter report.
     Inspect(cmd::inspect::Args),
+    /// Enroll, list and remove your own known secrets, by keyed hashes only.
+    ///
+    /// Values come from environment variables or a dotenv-style file and are never printed or
+    /// stored in clear. Labels are clear text: do not put a secret in a label.
+    ///
+    /// Exit codes: 0 on success, 1 when `remove` names an absent label, 2 on error (message on
+    /// stderr, nothing on stdout).
+    ///
+    /// erk is a best effort, not a guarantee: a transformed or unenrolled secret is missed.
+    Known(cmd::known::Args),
     /// Redact FILE (or stdin) and write the redacted text to stdout.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found (the
@@ -49,6 +59,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Known(args) => ExitCode::from(cmd::known::run(args)),
         Command::Redact(args) => ExitCode::from(cmd::redact::run(args)),
         Command::Scan(args) => ExitCode::from(cmd::scan::run(args)),
     }

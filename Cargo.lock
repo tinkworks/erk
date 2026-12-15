@@ -91,6 +91,7 @@ dependencies = [
  "clap",
  "erk-core",
  "erk-scan",
+ "erk-store",
  "erk-testkit",
  "tokio",
 ]

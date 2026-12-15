@@ -1107,9 +1107,16 @@ fn leak_check_fails_a_run_that_leaves_a_dir_or_a_process() {
 /// A child that exits before reading stdin (an error exit, say) closes the pipe: that is not a
 /// failure to write the test's input.
 fn run_erk(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    run_erk_env(args, stdin, &[])
+}
+
+/// Like [`run_erk`], with `env` set for the child. The child still inherits the host environment
+/// unless a variable is overridden; the known-secret tests always pass `--state-dir`.
+fn run_erk_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_erk"))
         .args(args)
+        .envs(env.iter().copied())
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1296,4 +1303,289 @@ fn scan_and_redact_help_document_exit_codes_and_the_best_effort_limit() {
         assert!(text.contains("best effort, not a guarantee"), "{command} --help: {text}");
         assert!(text.contains('0') && text.contains('1') && text.contains('2'), "{command} --help exit codes: {text}");
     }
+}
+
+/// A runtime-built value that looks nothing like a source literal, so `make eval` never sees it.
+fn known_secret(tag: &str) -> String {
+    format!("{}{}", tag.repeat(8), "q7Z".repeat(4))
+}
+
+/// Neither the full secret nor any 8-byte window of it appears in `haystack`.
+fn assert_no_secret_in(haystack: &[u8], secret: &str, where_: &str) {
+    let needle = secret.as_bytes();
+    assert!(!haystack.windows(needle.len()).any(|w| w == needle), "{where_} contains the secret");
+    for window in needle.windows(8) {
+        assert!(!haystack.windows(8).any(|w| w == window), "{where_} contains an 8-byte window of the secret");
+    }
+}
+
+fn assert_no_secret_in_output(out: &[u8], err: &[u8], secret: &str, context: &str) {
+    let mut printed = out.to_vec();
+    printed.extend_from_slice(err);
+    assert_no_secret_in(&printed, secret, &format!("{context} output"));
+}
+
+fn assert_store_has_no_secret(dir: &std::path::Path, secret: &str, context: &str) {
+    let store = std::fs::read(dir.join("known.json")).unwrap_or_else(|e| panic!("{context}: read known.json: {e}"));
+    let key = std::fs::read(dir.join("key")).unwrap_or_else(|e| panic!("{context}: read key: {e}"));
+    assert_no_secret_in(&store, secret, &format!("{context} store file"));
+    assert_no_secret_in(&key, secret, &format!("{context} key file"));
+}
+
+fn known_scratch(name: &str) -> erk_testkit::Scratch {
+    erk_testkit::Scratch::new(&format!("e2e-known-{name}"))
+}
+
+#[test]
+fn known_add_from_env_never_prints_or_stores_the_secret() {
+    let dir = known_scratch("env");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_secret("aB3");
+    let (code, out, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_SECRET_A"], b"", &[("ERK_E2E_SECRET_A", &secret)]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let stdout = String::from_utf8_lossy(&out);
+    assert!(stdout.contains("ERK_E2E_SECRET_A"), "added label: {stdout}");
+    assert_no_secret_in_output(&out, &err, &secret, "add --from-env");
+    assert_store_has_no_secret(&dir, &secret, "add --from-env");
+
+    // The option works after the subcommand too, and `list` prints only labels, sorted.
+    let (code, out, err) = run_erk_env(&["known", "list", "--state-dir", state], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8_lossy(&out), "ERK_E2E_SECRET_A\n");
+    assert_no_secret_in_output(&out, &err, &secret, "list");
+
+    // `--label` overrides the variable name for a single variable.
+    let other = known_secret("cD4");
+    let (code, out, err) = run_erk_env(
+        &["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_SECRET_B", "--label", "custom-label"],
+        b"",
+        &[("ERK_E2E_SECRET_B", &other)],
+    );
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &other, "add --from-env --label");
+    assert_store_has_no_secret(&dir, &other, "add --from-env --label");
+    let (code, out, _) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(String::from_utf8_lossy(&out), "ERK_E2E_SECRET_A\ncustom-label\n");
+    assert_no_secret_in_output(&out, b"", &secret, "list after second add");
+    assert_no_secret_in_output(&out, b"", &other, "list after second add");
+}
+
+#[test]
+fn known_add_from_file_parses_dotenv_and_never_leaks_values() {
+    let dir = known_scratch("file");
+    let state = dir.to_str().expect("utf-8 path");
+    let env_file = dir.join("sample.env");
+    let first = known_secret("aB3");
+    let second = known_secret("cD4");
+    let third = known_secret("eF5");
+    let short = format!("{}{}", "ab".repeat(4), "cd");
+    let content =
+        format!("# a comment\n\n  # indented comment\nexport FIRST={first}\nSECOND = \"{second}\" \nTHIRD='{third}'\nSHORT={short}\n");
+    std::fs::write(&env_file, &content).expect("write .env file");
+    let env_path = env_file.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", env_path], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let stdout = String::from_utf8_lossy(&out);
+    let stderr = String::from_utf8_lossy(&err);
+    for label in ["FIRST", "SECOND", "THIRD"] {
+        assert!(stdout.contains(label), "added {label}: {stdout}");
+    }
+    assert!(!stdout.contains("SHORT"), "short entry was not added: {stdout}");
+    assert!(stderr.contains("skipped 1 value shorter than 16 bytes"), "stderr: {stderr}");
+    for secret in [&first, &second, &third, &short] {
+        assert_no_secret_in_output(&out, &err, secret, "add --from-file");
+    }
+    for secret in [&first, &second, &third] {
+        assert_store_has_no_secret(&dir, secret, "add --from-file");
+    }
+
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(String::from_utf8_lossy(&out), "FIRST\nSECOND\nTHIRD\n");
+    for secret in [&first, &second, &third, &short] {
+        assert_no_secret_in_output(&out, &err, secret, "list after from-file");
+    }
+
+    // Adding the same file again fails on the first existing label, without a secret or output.
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", env_path], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("FIRST"), "stderr: {}", String::from_utf8_lossy(&err));
+    for secret in [&first, &second, &third, &short] {
+        assert_no_secret_in_output(&out, &err, secret, "duplicate existing label");
+    }
+}
+
+#[test]
+fn known_add_from_file_skips_long_and_short_values_and_counts_them() {
+    let dir = known_scratch("file-lengths");
+    let state = dir.to_str().expect("utf-8 path");
+    let env_file = dir.join("lengths.env");
+    let exact = format!("{}{}x", "aB3".repeat(4), "q7Z");
+    assert_eq!(exact.len(), 16);
+    let short = format!("{}{}", "aB3".repeat(4), "q7Z");
+    assert_eq!(short.len(), 15);
+    let long = "Q".repeat(4097);
+    std::fs::write(&env_file, format!("SHORT={short}\nLONG={long}\nEXACT16={exact}\n")).expect("write .env");
+    let env_path = env_file.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", env_path], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(stderr.contains("skipped 1 value shorter than 16 bytes"), "stderr: {stderr}");
+    assert!(stderr.contains("skipped 1 value longer than 4096 bytes"), "stderr: {stderr}");
+    assert!(String::from_utf8_lossy(&out).contains("EXACT16"));
+    assert_no_secret_in_output(&out, &err, &exact, "length boundary");
+    assert_no_secret_in_output(&out, &err, &short, "short skip");
+    assert_store_has_no_secret(&dir, &exact, "length boundary");
+    assert_no_secret_in(&std::fs::read(dir.join("known.json")).expect("read store"), &short, "store file has short value");
+}
+
+#[test]
+fn known_from_file_label_override_and_error_cases() {
+    let dir = known_scratch("file-errors");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_secret("aB3");
+    let single = dir.join("single.env");
+    std::fs::write(&single, format!("ONLY={secret}\n")).expect("write single.env");
+    let single_path = single.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", single_path, "--label", "solo"], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "label override");
+    let (_, out, _) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(String::from_utf8_lossy(&out), "solo\n");
+
+    // --label with more than one entry is a usage error and names no value.
+    let other = known_secret("cD4");
+    let two = dir.join("two.env");
+    std::fs::write(&two, format!("ONE={secret}\nTWO={other}\n")).expect("write two.env");
+    let two_path = two.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", two_path, "--label", "x"], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    assert_no_secret_in_output(&out, &err, &secret, "--label multiple entries");
+    assert_no_secret_in_output(&out, &err, &other, "--label multiple entries");
+
+    // Malformed line: the error has the line number and nothing from the line.
+    let bad = dir.join("bad.env");
+    std::fs::write(&bad, format!("GOOD={secret}\nnot a pair\n")).expect("write bad.env");
+    let bad_path = bad.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", bad_path], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(stderr.contains("line 2"), "line number: {stderr}");
+    assert!(!stderr.contains("not a pair"), "line content leaked: {stderr}");
+    assert_no_secret_in_output(&out, &err, &secret, "malformed line");
+
+    // Duplicate key in the file names only the label, never a value.
+    let dup = dir.join("dup.env");
+    std::fs::write(&dup, format!("DUP={secret}\nDUP={other}\n")).expect("write dup.env");
+    let dup_path = dup.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", dup_path], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("DUP"), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "duplicate key");
+    assert_no_secret_in_output(&out, &err, &other, "duplicate key");
+
+    // Missing file: exit 2 with the path only.
+    let missing = dir.join("missing.env");
+    let missing_path = missing.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", missing_path], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("missing.env"), "stderr: {}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn known_list_remove_and_absent_exit_codes() {
+    let dir = known_scratch("remove");
+    let state = dir.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0), "empty list exits 0: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "empty list prints nothing: {}", String::from_utf8_lossy(&out));
+
+    let first = known_secret("aB3");
+    let second = known_secret("cD4");
+    let env_file = dir.join("two.env");
+    std::fs::write(&env_file, format!("ZETA={first}\nALPHA={second}\n")).expect("write .env");
+    let env_path = env_file.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-file", env_path], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &first, "add two");
+    assert_no_secret_in_output(&out, &err, &second, "add two");
+
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(String::from_utf8_lossy(&out), "ALPHA\nZETA\n");
+    assert_no_secret_in_output(&out, &err, &first, "list sorted");
+    assert_no_secret_in_output(&out, &err, &second, "list sorted");
+
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "remove", "ALPHA"], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &second, "remove present");
+    let (code, out, _) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0));
+    assert_eq!(String::from_utf8_lossy(&out), "ZETA\n");
+
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "remove", "ALPHA"], b"", &[]);
+    assert_eq!(code, Some(1), "removing an absent label is exit 1");
+    assert!(out.is_empty(), "stdout on absent: {}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("ALPHA"), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &second, "remove absent");
+
+    let (code, _, _) = run_erk_env(&["known", "--state-dir", state, "remove", "ZETA"], b"", &[]);
+    assert_eq!(code, Some(0));
+    let (code, out, _) = run_erk_env(&["known", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(code, Some(0));
+    assert!(out.is_empty(), "list after removing all: {}", String::from_utf8_lossy(&out));
+}
+
+#[test]
+fn known_duplicate_missing_env_and_usage_errors_exit_two_without_secrets() {
+    let dir = known_scratch("errors");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_secret("aB3");
+    let secret2 = known_secret("cD4");
+    let env = [("ERK_E2E_DUP", secret.as_str())];
+    let (code, _, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_DUP"], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+
+    let env2 = [("ERK_E2E_DUP", secret2.as_str())];
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_DUP"], b"", &env2);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    let stderr = String::from_utf8_lossy(&err);
+    assert!(stderr.contains("ERK_E2E_DUP"), "names the label: {stderr}");
+    assert_no_secret_in_output(&out, &err, &secret2, "duplicate add");
+    assert_store_has_no_secret(&dir, &secret2, "duplicate add");
+
+    let missing = "ERK_E2E_UNSET_VAR_11_XZ";
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", missing], b"", &[]);
+    assert_eq!(code, Some(2));
+    assert!(out.is_empty(), "stdout on error: {}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains(missing), "stderr: {}", String::from_utf8_lossy(&err));
+
+    for args in [
+        &["known", "--state-dir", state, "--figure"][..],
+        &["known", "--state-dir", state, "add"][..],
+        &["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_DUP", "ERK_E2E_OTHER", "--label", "one"][..],
+    ] {
+        let (code, out, err) = run_erk_env(args, b"", &[]);
+        assert_eq!(code, Some(2), "{args:?} stderr: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{args:?} stdout on usage error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{args:?} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "usage error");
+    }
+}
+
+#[test]
+fn known_help_mentions_the_best_effort_limit() {
+    let (code, out, _) = run_erk(&["known", "--help"], b"");
+    assert_eq!(code, Some(0));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("best effort, not a guarantee"), "known --help: {text}");
+    assert!(text.contains("add") && text.contains("list") && text.contains("remove"), "known --help: {text}");
 }

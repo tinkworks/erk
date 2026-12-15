@@ -1,5 +1,6 @@
 pub(crate) mod inspect;
 pub(crate) mod io;
+pub(crate) mod known;
 pub(crate) mod redact;
 pub(crate) mod scan;
 
