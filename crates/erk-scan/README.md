@@ -86,11 +86,11 @@ start at the same byte, the longer; of two with the same range, the format's). S
 | HTTP `Authorization`, `Proxy-Authorization` | `authorization-header` | `Authorization: Bearer <credentials>` (the scheme is kept) | never: a header ends at its line end, or at a `\` escape inside a quoted string |
 | API key headers (`X-Api-Key`, `X-Auth-Token`, `Private-Token`, `X-Vault-Token` …) | `api-key-header` | `X-Api-Key: <key>` | never |
 | Session cookies in `Cookie` and `Set-Cookie` (a name with `sess` in it, or ending in `sid`, `token`, `auth`, `jwt`) | `session-cookie` | `Cookie: theme=dark; sessionid=<value>` | never |
-| URL with a password in its user info (non-database schemes) | `url-password` | `https://user:<password>@host/` | never: a URL ends at a blank, a line end, a quote, `<`, `>` or `\`; the password runs from the user's `:` to the last `@` before the first `/`, `?` or `#` that follows an `@`, so `/`, `?`, `#`, `@` and `:` in it are covered |
+| URL with a password in its user info (non-database schemes) | `url-password` | `https://user:<password>@host/` | never: a URL ends at a blank, a line end, a quote, `<`, `>` or `\`; the user info runs from `://` to the last `@` before the first `/`, `?` or `#` that follows an `@`, and the password from its first `:` to that `@`, so `/`, `?`, `#`, `@` and `:` in it are covered, after digits too (`app:1234#abcd@db`) |
 | Database and broker URLs (`postgres`, `mysql`, `mongodb`, `redis`, `amqp` …) and key=value connection strings (`host=… password=…`, `Server=…;Password=…;`) | `connection-string-password` | `postgres://app:<password>@db/app` | never; URLs end as for `url-password`; libpq quoting and backslashes (`'…\'…'`, `ab\cd`), ADO.NET doubled quotes (`"a""b"`) and ODBC braces (`{…}}…}`) are read, and a value cut off inside them is redacted to its line end |
 | Quoted key: JSON, and JS or Python literals | `json-secret` | `"password": "<value>"` | a JSON string holds `\n` escapes, not raw line ends: the value is the whole string, and a cut-off one is redacted to its line end; JSON inside a JSON string (`{\"password\":\"…\"}`) is read too, cut off or not. An unquoted value (a number, YAML `"password": x`) is the rest of its line at the start of a line, else it ends as a generic value |
 | YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines, and a cut-off one to the end of the input; a plain scalar ends at its line end |
-| Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'` (a cut-off one to the end of the input), and after a `\` at a line end. An unquoted value runs, as in dotenv, to its line end or a blank followed by `#`: `#` right after the `=`, `;`, `&`, `\|`, `<`, `>` and blanks are part of it, so `PGPASSWORD=x psql -h db` redacts the command too |
+| Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'` (a cut-off one to the end of the input), and after a `\` at a line end. An unquoted value runs, as in dotenv, to its line end or a blank followed by `#`; a comment starts only after a value, so a `#` first is part of it even after blanks (`KEY= #x` holds `#x` in python-dotenv and Java `.properties`). `;`, `&`, `\|`, `<`, `>` and blanks are part of it, so `PGPASSWORD=x psql -h db` redacts the command too |
 | Any other `key=value`, `key: value`, `key := value`, `key => value` | `secret-assignment` | `--password=<value>`, `?access_token=<value>&` | only inside backticks (a JS template literal); a cut-off quoted value is redacted to its line end. An unquoted value ends at a blank, `,`, `;`, `&` or a quote; brackets opened in it are part of it (`hunter(2)`, `p@ss[w0rd]`), and a closer with none open ends it only where the value could end (`f(password=x)`) |
 
 A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) is `password`,
@@ -100,7 +100,11 @@ A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) 
 `clientsecret`, `apikey`). Values are read in quotes (`"…"`, `'…'`, and backticks where the syntax
 has them) with their escapes (`\"`, `\\`; `''` in YAML single quotes; none in shell single quotes).
 Blanks after the separator are skipped, after a bare `=` too: `.properties`, INI, dotenv and libpq
-trim them, so `db.password= hunter2` holds `hunter2`.
+trim them, so `db.password= hunter2` holds `hunter2`. A `#` after those blanks is part of the value,
+not a comment (`password= #hunter2` holds `#hunter2`, as python-dotenv and Java `.properties` read
+it); a comment starts only after a value, at a blank followed by `#`. `KEY=` with nothing after it
+is empty. Java `.properties` has no trailing comments and reads `password=abc #c` as `abc #c`:
+erk redacts `abc` only, so ` #c` stays visible.
 
 When in doubt a value is redacted: a leaked secret is worse than an over-redacted value. False
 positives are held down only by these rules, each with a negative test, and each kept narrow
@@ -109,11 +113,19 @@ enough that it cannot hide a real secret:
 - **The last word decides.** `password_hint`, `passwordless`, `token_count`, `secret_name`,
   `max_tokens`, `next_page_token` and tokenizer settings (`eos_token`, `pad_token`) are not secret
   keys. Case does not matter: `PassWord`, `userPassWord` and `PassPhrase` are secret keys.
-- **Placeholders are no hit, as the whole value only.** An empty value; `${NAME}`, `${NAME:-}`
-  anywhere (with a default after `:-` it is a hit: the default may be the secret); `$NAME`, `$(cmd)`
-  and backticks in shell and `.env` values, unquoted or in double quotes, and nowhere else (in JSON,
-  YAML, a header or a generic `key=value`, `$ecretP4ss` is a secret); templates (`{{ x }}`,
-  `%(x)s`, `<%= x %>`); a value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
+- **Placeholders are no hit, as the whole value only, and only when they provably hold no
+  secret.** `NAME` below is an environment variable name, `[A-Z_][A-Z0-9_]*`. An empty value;
+  `${NAME}`, `${NAME:-}` anywhere (with a default after `:-` it is a hit: the default may be the
+  secret; `${db.password}` is a hit too); `$NAME` in shell and `.env` values, unquoted or in double
+  quotes, and nowhere else (in JSON, YAML, a header or a generic `key=value`, `$PASSWORD` is a
+  secret). `$ecretP4ss`, `$Ecret99` and `$hunter` are always secrets: a line-start `name=` may be a
+  `.properties` or INI line, which reads `$` literally. A command substitution (`$(…)`, a backtick
+  command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). A template only in
+  its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with filters that
+  take no arguments (`{{ .Values.pw | b64enc }}`), the same in `<%= x %>` and `#{x}`, and `%(x)s`.
+  A template with anything more (quotes, commas, `=`, parentheses, a literal:
+  `{{ x | default('hunter2') }}`), a `{% … %}` statement, and a long or unclosed one are hits. A
+  value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
   (`****`, `xxxx`, `...`); `null`, `none`, `true`, `false`, `~`; and well-known defaults such as
   `changeme`, `password` and `secret`. A known default reveals nothing, and redacting every example
   in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
@@ -129,8 +141,9 @@ enough that it cannot hide a real secret:
   value of two words or more whose first is no known scheme; an API key header value with a blank.
   `key:value` with nothing after the colon is a URL or a `user:password` pair, not an assignment.
 - **A URL with a user and no password is no hit** (`ssh://git@host`); a token used as the user
-  (`https://<token>@host`) is found only if its format is known. A port is no password
-  (`https://host:8443/@me`).
+  (`https://<token>@host`) is found only if its format is known. A port with no `@` after it is
+  no password (`https://host:8443/x`); with one (`https://host:8443/@me`), the digits may be a
+  password (`app:2024/abc@db`) and are redacted.
 
 Not read yet: a password given as a separate argument (`-p hunter2`, `--password hunter2`), a
 Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line, a YAML flow

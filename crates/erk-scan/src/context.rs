@@ -19,10 +19,10 @@
 //! positives are held down only by rules that cannot hide a real secret (all in `README.md`): the
 //! key's last word must be a secret word (`password_hint`, `passwordless`, `token_count`,
 //! `max_tokens` and `eos_token` are not secret keys); placeholders, references and empty values are
-//! no hit, each only as the whole value ([`is_placeholder`]); an unquoted value made only of names,
-//! dots and brackets that is a call, an index or a field of the key's own name is code, no hit
-//! ([`is_code`]); an unquoted value after `key:` with more words after it on the line is prose, no
-//! hit.
+//! no hit, each only as the whole value and only in a form that provably holds no secret
+//! ([`is_placeholder`]); an unquoted value made only of names, dots and brackets that is a call, an
+//! index or a field of the key's own name is code, no hit ([`is_code`]); an unquoted value after
+//! `key:` with more words after it on the line is prose, no hit.
 //!
 //! Scanning is linear: every engine moves forward only, resumes after each value it read, and the
 //! longest search (a quoted value that may span lines) ends at the next quote of its kind, which
@@ -154,7 +154,9 @@ type Value = (Option<Range<usize>>, usize);
 
 /// Whether a value is read where `$NAME` is expanded: a shell or `.env` value, unquoted or in
 /// double quotes. Elsewhere (JSON, YAML, a header, a generic `key=value`) a leading `$` is part of
-/// the value: `"$ecretP4ss"` is a secret.
+/// the value: `"$PASSWORD"` is a secret. Even where it is expanded, only an environment variable
+/// name (`$DB_PASSWORD`) is a reference: a line-start `name=` may be a `.properties` or INI line,
+/// which reads `$ecretP4ss` literally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interp {
     Shell,
@@ -192,17 +194,20 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
 ];
 
 /// True for a whole value that is a placeholder, a reference to a secret kept elsewhere, or a mask,
-/// not a secret. Each form must be the whole value, so a secret after it (`${X}hunter2`,
-/// `[ERK:x]hunter2`) is still a hit:
+/// not a secret. A value is skipped only when it provably holds no secret; anything else is
+/// redacted. Each form must be the whole value, so a secret after it (`${X}hunter2`,
+/// `[ERK:x]hunter2`) is still a hit. `NAME` is an environment variable name, `[A-Z_][A-Z0-9_]*`:
 ///
 /// - one of [`PLACEHOLDER_WORDS`] (any case);
 /// - erk's own `[ERK:<kind>]`, so redacting twice changes nothing;
 /// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere (a default after `:-` may be a secret, so it is
-///   a hit);
-/// - in shell and `.env` values only ([`Interp::Shell`]): `$NAME`, `$(command)` and a backtick
-///   command;
-/// - a template: `{{ x }}`, `{% x %}`, `<%= x %>`, `#{x}`, `%(x)s`, `%s`;
-/// - a value in angle brackets with none inside (`<password>`);
+///   a hit; so is `${db.password}` or `${Hunter2x}`);
+/// - in shell and `.env` values only ([`Interp::Shell`]): `$NAME`. `$ecretP4ss` and `$hunter` are
+///   no variable names, and a command substitution (`$(…)`, a backtick command) may hold the secret
+///   literally (`$(echo -n 'hunter2' | base64)`): all are hits;
+/// - a template in its simplest form ([`is_template`]): `{{ x }}`, `{{ .Values.pw | b64enc }}`,
+///   `<%= x %>`, `#{x}`, `%(x)s`, `%s`;
+/// - a value in angle brackets with none inside (`<password>`), but not an ERB tag (`<% … %>`);
 /// - `your_…`/`your-…`;
 /// - one mask character repeated (`****`, `xxxx`, `....`).
 fn is_placeholder(value: &[u8], interp: Interp) -> bool {
@@ -213,10 +218,14 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
         || lower.is_empty()
         || is_erk_placeholder(value)
         || is_braced_reference(value)
-        || (interp == Interp::Shell && is_shell_expansion(value))
+        || (interp == Interp::Shell && value.strip_prefix(b"$").is_some_and(is_env_var))
         || is_template(value)
         || lower == b"%s"
-        || (lower.len() >= 2 && first == Some(b'<') && lower.last() == Some(&b'>') && !inner.iter().any(|&b| b == b'<' || b == b'>'))
+        || (lower.len() >= 2
+            && first == Some(b'<')
+            && lower.last() == Some(&b'>')
+            && !lower.starts_with(b"<%")
+            && !inner.iter().any(|&b| b == b'<' || b == b'>'))
         || lower.starts_with(b"your_")
         || lower.starts_with(b"your-")
         || first.is_some_and(|f| b"*x.#".contains(&f) && lower.iter().all(|&b| b == f))
@@ -236,35 +245,59 @@ fn is_name(name: &[u8], dots: bool) -> bool {
         && name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || (dots && b == b'.'))
 }
 
-/// `${NAME}`, `${NAME:-}` or `${NAME-}`: a reference with no default that could be a secret.
+/// An environment variable name by convention: `[A-Z_][A-Z0-9_]*`. A `$` before anything else
+/// (`$ecretP4ss`, `$hunter`) may be a literal value.
+fn is_env_var(name: &[u8]) -> bool {
+    name.first().is_some_and(|&b| b.is_ascii_uppercase() || b == b'_')
+        && name.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// `${NAME}`, `${NAME:-}` or `${NAME-}` with an environment variable name: a reference with no
+/// default that could be a secret.
 fn is_braced_reference(value: &[u8]) -> bool {
     let Some(body) = value.strip_prefix(b"${").and_then(|r| r.strip_suffix(b"}")) else { return false };
     let name = body.strip_suffix(b":-").or_else(|| body.strip_suffix(b"-")).unwrap_or(body);
-    is_name(name, true)
+    is_env_var(name)
 }
 
-/// `$NAME`, `$(command)` or `` `command` ``: what a shell expands.
-fn is_shell_expansion(value: &[u8]) -> bool {
-    value.strip_prefix(b"$").is_some_and(|name| is_name(name, false))
-        || (value.starts_with(b"$(") && value.ends_with(b")"))
-        || (value.len() >= 2 && value.starts_with(b"`") && value.ends_with(b"`"))
-}
-
-/// Template openers and their closers; a value that is one template is a placeholder.
+/// Template openers and their closers. A generic value that starts with one is read through its
+/// closer ([`generic_end`]); only a simple one is a placeholder ([`is_template`]).
 const TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{", b"}}"), (b"{%", b"%}"), (b"<%", b"%>"), (b"#{", b"}")];
 
-/// A whole value that is one template: `{{ x }}`, `{% x %}`, `<%= x %>`, `#{x}`, `%(x)s`.
+/// Templates that are placeholders when their body is a simple expression ([`is_simple_expression`]).
+/// `{% … %}` is a statement and `<% … %>` runs code: neither is a value, so neither is a placeholder.
+const SIMPLE_TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{", b"}}"), (b"<%=", b"%>"), (b"#{", b"}")];
+
+/// The longest template that is a placeholder; a longer one is redacted.
+const MAX_TEMPLATE: usize = 256;
+
+/// A whole value that is one template in its simplest form, at most [`MAX_TEMPLATE`] bytes: a
+/// [`SIMPLE_TEMPLATES`] opener, a simple expression and its closer (`{{ vault_token }}`,
+/// `{{ .Values.pw | b64enc }}`, `<%= pw %>`, `#{pw}`), or `%(name)s`. A template with anything more
+/// (a literal, quotes, a comma, `=`, parentheses: `{{ x | default('hunter2') }}`) may hold the
+/// secret, so it is a hit.
 fn is_template(value: &[u8]) -> bool {
-    let closes_at_end = TEMPLATES.iter().any(|(open, close)| {
-        value.starts_with(open)
-            && value.get(open.len()..).and_then(|rest| rest.windows(close.len()).position(|w| w == *close))
-                == value.len().checked_sub(open.len().saturating_add(close.len()))
-    });
+    if value.len() > MAX_TEMPLATE {
+        return false;
+    }
+    let simple = SIMPLE_TEMPLATES
+        .iter()
+        .any(|(open, close)| value.strip_prefix(*open).and_then(|r| r.strip_suffix(*close)).is_some_and(is_simple_expression));
     let printf = value
         .strip_prefix(b"%(")
         .and_then(|r| r.split_last())
         .is_some_and(|(&conv, body)| conv.is_ascii_alphabetic() && body.strip_suffix(b")").is_some_and(|name| is_name(name, true)));
-    closes_at_end || printf
+    simple || printf
+}
+
+/// The body of a simple template: a dotted path of names, Go's leading `.` allowed (`x`, `a.b`,
+/// `.Values.pw`), then any number of `| filter` with no arguments, blanks around each part.
+fn is_simple_expression(body: &[u8]) -> bool {
+    let mut parts = body.split(|&b| b == b'|');
+    let path = parts.next().unwrap_or_default().trim_ascii();
+    let path = path.strip_prefix(b".").unwrap_or(path);
+    let is_ident = |s: &[u8]| is_name(s, false);
+    path.split(|&b| b == b'.').all(is_ident) && parts.all(|filter| is_ident(filter.trim_ascii()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -722,16 +755,17 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
 /// A shell or `.env` value after `=` at `after`. Blanks after the `=` are skipped (dotenv trims
 /// them); then double quotes (backslash escapes), single quotes (no escapes), both may span lines;
 /// or an unquoted value that runs, as in dotenv, to the line end or to a blank followed by `#` (a
-/// comment); `\` at a line end continues it on the next line. `#`, `;`, `&`, `|`, `<`, `>` and blanks
-/// inside are part of it: dotenv reads them literally, and where the line is a shell command
-/// (`PGPASSWORD=x psql`) redacting the rest of it hides only the command. `$NAME`, `${NAME}`, `$(…)`
-/// and backticks are expansions ([`Interp::Shell`]): no hit.
+/// comment); `\` at a line end continues it on the next line. A comment starts only after a value:
+/// a `#` first, after blanks or not, is part of the value (python-dotenv and Java `.properties`
+/// both read `KEY= #x` as `#x`). `#`, `;`, `&`, `|`, `<`, `>` and blanks inside are part of it:
+/// dotenv reads them literally, and where the line is a shell command (`PGPASSWORD=x psql`)
+/// redacting the rest of it hides only the command. `$NAME` and `${NAME}` are references
+/// ([`Interp::Shell`]): no hit; `$(…)` and backticks may hold the secret, so they are hits.
 fn env_value(input: &[u8], after: usize) -> Value {
     let v = skip_blank(input, after);
     match get(input, v) {
         Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Shell),
         Some(b'\'') => quoted_value(input, v, Escape::None, true, Interp::Literal),
-        Some(b'#') if v > after => (None, line_end(input, v)),
         _ => {
             let mut at = v;
             while let Some(b) = get(input, at) {
@@ -759,8 +793,10 @@ fn env_value(input: &[u8], after: usize) -> Value {
 
 /// A YAML value after `key:`. Block scalars (`|`, `>`) span the following lines indented more than
 /// the key; quoted scalars may span lines; a plain scalar is the rest of the line before a ` #`
-/// comment and is no hit if it has a blank inside (prose looks like that, secrets do not). Aliases
-/// (`*x`) and flow collections (`{`, `[`) are no hit; a tag or anchor (`!x`, `&x`) is skipped.
+/// comment and is no hit if it has a blank inside (prose looks like that, secrets do not). A `#`
+/// first is part of the value, not a comment: the line may be a `.properties` `key: value`, which
+/// reads `password: #x` as `#x`. Aliases (`*x`) and flow collections (`{`, `[`) are no hit; a tag
+/// or anchor (`!x`, `&x`) is skipped.
 fn yaml_value(input: &[u8], after: usize, column: usize) -> Value {
     let mut v = skip_blank(input, after);
     for _ in 0..2 {
@@ -769,7 +805,7 @@ fn yaml_value(input: &[u8], after: usize, column: usize) -> Value {
         }
     }
     match get(input, v) {
-        None | Some(b'\r' | b'\n' | b'#') => (None, v),
+        None | Some(b'\r' | b'\n') => (None, v),
         Some(b'|' | b'>') => block_scalar(input, v, column).unwrap_or_else(|| yaml_plain(input, v)),
         Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Literal),
         Some(b'\'') => quoted_value(input, v, Escape::Doubling, true, Interp::Literal),
@@ -868,26 +904,30 @@ fn braced_value(input: &[u8], open: usize) -> Value {
 /// string's `&`, and quotes. Brackets are read by [`generic_end`].
 const GENERIC_STOP: &[u8] = b",;&\"'`";
 
-/// The longest template (`{{ … }}`) read whole, blanks and all, at the start of a generic value.
-const MAX_TEMPLATE: usize = 256;
-
 /// The end of an unquoted generic value at `v`: the first blank, line end or [`GENERIC_STOP`] byte.
 /// Brackets opened inside the value are part of it with their closers (`hunter(2)`, `p@ss[w0rd]`); a
 /// closer with none open ends the value when the value could end after it (a blank, a separator,
 /// another closer: `f(password=x)`), and is part of it otherwise (`abc)def`). A backslash ends it
 /// before a string escape (`\n`, `\"`: the value is inside a quoted string) and escapes any other
-/// byte. A template at the start (`{{ vault_token }}`) is read whole, blanks and all.
+/// byte. A template at the start ([`TEMPLATES`]: `{{ vault_token }}`) is read through its closer,
+/// blanks and all, however long; one with no closer on its line runs to the line end. Either way the
+/// whole template is the value, so a long or unclosed one is redacted whole, never cut to `{{`.
 fn generic_end(input: &[u8], v: usize) -> usize {
-    // Bounded before the line end is searched, so a long line is not read again for every value.
-    let window = input.get(v..v.saturating_add(MAX_TEMPLATE).min(input.len())).unwrap_or_default();
-    let line = v.saturating_add(window.iter().position(|&b| b == b'\n').unwrap_or(window.len()));
-    let template = TEMPLATES.iter().find_map(|(open, close)| {
-        let rest = input.get(v..line)?;
-        let body = rest.strip_prefix(*open)?;
-        let at = body.windows(close.len()).position(|w| w == *close)?;
-        Some(v.saturating_add(open.len()).saturating_add(at).saturating_add(close.len()))
-    });
-    let mut at = template.unwrap_or(v);
+    let mut at = v;
+    let rest = input.get(v..).unwrap_or_default();
+    if let Some((open, close)) = TEMPLATES.iter().find(|(open, _)| rest.starts_with(open)) {
+        // The search stops at the closer or the line end, and the value ends no earlier, so no byte
+        // is read again for the next value.
+        let mut p = v.saturating_add(open.len());
+        loop {
+            match get(input, p) {
+                None | Some(b'\r' | b'\n') => return trim_end(input, v..p).end,
+                Some(_) if input.get(p..).is_some_and(|r| r.starts_with(close)) => break,
+                Some(_) => p = p.saturating_add(1),
+            }
+        }
+        at = p.saturating_add(close.len());
+    }
     let mut open: Vec<u8> = Vec::new();
     while let Some(b) = get(input, at) {
         match b {
@@ -1102,13 +1142,15 @@ fn is_scheme_byte(b: u8) -> bool {
 
 /// Pushes the password of each URL whose scheme is (`db`) or is not a database's.
 ///
-/// A URL ends at a blank, a line end or a [`URL_STOP`] byte. Its user runs from `://` to the first
-/// `:`; a user holding `/`, `?`, `#`, `@` or `[` is none (`https://host/@x:y`). The password runs from
-/// that `:` to the `@` that ends the user info: the last `@` before the first `/`, `?` or `#` that
-/// follows an `@`. So a password with an unescaped `@`, `:`, `/`, `?` or `#` is covered
-/// (`postgres://app:p/ss@db/app`), and an `@` in the path or query after the host is not taken for
-/// it. A port (digits, then `/`, `?` or `#` before any `@`) is no password: `https://host:8443/@me`.
-/// A URL with a user and no password is no hit.
+/// A URL ends at a blank, a line end or a [`URL_STOP`] byte. Its user info runs from `://` to the
+/// last `@` of the authority, which ends at the first `/`, `?` or `#` after an `@` (or, with no `@`,
+/// at the URL's end). The user runs to the first `:` of the user info and the password from there to
+/// that `@`. So a password with an unescaped `@`, `:`, `/`, `?` or `#` is covered
+/// (`postgres://app:1234#abcd@db/app`), an `@` in the path or query after the host is not taken for
+/// it, and an `@` in the user is part of it. A user holding `/`, `?`, `#` or `[` is none: the path
+/// or an IPv6 host started first (`https://host/@x:y`, `http://[::1]:8080/x@y`). A `host:port` with no
+/// `@` after it is no password; with one (`https://host:8443/@me`) the digits may be a password
+/// and are redacted. A URL with a user and no password is no hit.
 fn urls(input: &[u8], db: bool, hits: &mut Hits) {
     let mut at = 0;
     while !hits.overflowed() {
@@ -1129,32 +1171,24 @@ fn urls(input: &[u8], db: bool, hits: &mut Hits) {
             continue;
         }
         let ends_url = |b: u8| b.is_ascii_whitespace() || URL_STOP.contains(&b);
-        let colon = skip(input, authority, |b| !ends_url(b) && !b":@[".contains(&b) && !PATH_START.contains(&b));
+        let colon = skip(input, authority, |b| !ends_url(b) && !b":[".contains(&b) && !PATH_START.contains(&b));
         at = colon;
         if get(input, colon) != Some(b':') {
             continue;
         }
         let first = colon.saturating_add(1);
-        let (mut p, mut last_at, mut port) = (first, None, true);
+        let (mut p, mut last_at) = (first, None);
         while let Some(b) = get(input, p) {
-            if ends_url(b) {
+            if ends_url(b) || (last_at.is_some() && PATH_START.contains(&b)) {
                 break;
             }
             if b == b'@' {
                 last_at = Some(p);
-            } else if PATH_START.contains(&b) {
-                if last_at.is_some() {
-                    break;
-                }
-                if port && p > first {
-                    // `host:8443/…`: the colon was the port's.
-                    break;
-                }
             }
-            port = port && last_at.is_none() && (b.is_ascii_digit() || PATH_START.contains(&b));
             p = p.saturating_add(1);
         }
         let Some(userinfo_end) = last_at else {
+            // No `@` to the URL's end: a `host:port`, and no URL after it here has a password.
             at = p;
             continue;
         };

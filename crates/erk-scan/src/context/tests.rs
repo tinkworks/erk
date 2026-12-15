@@ -173,15 +173,14 @@ fn an_env_value_spans_a_line_end_inside_quotes_or_after_a_backslash() {
 }
 
 #[test]
-fn env_values_that_are_commands_references_or_empty_are_no_hit() {
+fn env_values_that_are_references_or_empty_are_no_hit() {
     for text in [
-        "TOKEN=$(vault read -field=token secret/x)\n",
-        "TOKEN=`cat /run/token`\n",
         "PASSWORD=$PASSWORD\n",
         "PASSWORD=${DB_PASSWORD:-}\n",
         "PASSWORD=\n",
+        "PASSWORD= \n",
+        "PASSWORD=",
         "PASSWORD=\"\"\n",
-        "PASSWORD= # set me\n",
         "PASSWORD_HINT=dog\n",
         "PASSWORDLESS=true\n",
         "TOKEN_COUNT=3\n",
@@ -562,7 +561,7 @@ fn a_url_password_with_a_path_query_or_fragment_byte_is_redacted_whole() {
     check("https://bob:p/ss@example.com/x", "https://bob:[ERK:url-password]@example.com/x", &[URL]);
     // An `@` in the path or query after the host is not the user info's.
     check("https://bob:hunter2@example.com/x?email=a@b.com", "https://bob:[ERK:url-password]@example.com/x?email=a@b.com", &[URL]);
-    for text in ["https://example.com:8443/users/@me", "https://example.com/x?to=a:b@c", "http://[::1]:8080/x@y"] {
+    for text in ["https://example.com/x?to=a:b@c", "http://[::1]:8080/x@y"] {
         clean(text);
     }
 }
@@ -622,6 +621,106 @@ fn overlapping_hits_merge_into_one_finding_named_by_the_first_to_start() {
     let (redacted, kinds) = scan(&format!(r#"{{"token": "Bearer {key}"}}"#));
     assert_eq!(redacted, r#"{"token": "[ERK:json-secret]"}"#);
     assert_eq!(kinds, [JSON]);
+}
+
+// --- regressions: secrets the second review found unredacted (PR #45) --------------------------------
+
+#[test]
+fn a_dollar_value_is_a_reference_only_with_an_env_var_name() {
+    // A line-start `name=` may be a `.properties` or INI line, which reads `$` literally.
+    check("password=$ecretP4ss", "password=[ERK:env-secret]", &[ENV]);
+    check("db_password=$Ecret99", "db_password=[ERK:env-secret]", &[ENV]);
+    check("[db]\npassword=$ecretP4ss", "[db]\npassword=[ERK:env-secret]", &[ENV]);
+    check("PASSWORD=$hunter\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    check("PASSWORD=\"$Ecret99\"\n", "PASSWORD=\"[ERK:env-secret]\"\n", &[ENV]);
+    check("x password=${db.password}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(r#"{"password": "${Hunter2x}"}"#, r#"{"password": "[ERK:json-secret]"}"#, &[JSON]);
+    for text in ["PASSWORD=$DB_PASSWORD\n", "PASSWORD=$_X1\n", "PASSWORD=\"${DB_PASSWORD}\"\n", "x password=${DB_PASSWORD-}"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_blank_and_a_hash_right_after_the_separator_are_part_of_the_value() {
+    // python-dotenv and Java `.properties` both read these as `#Hunter2x`.
+    check("DB_PASSWORD= #Hunter2x", "DB_PASSWORD= [ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=\t#Hunter2x", "DB_PASSWORD=\t[ERK:env-secret]", &[ENV]);
+    check("password= #Hunter2x", "password= [ERK:env-secret]", &[ENV]);
+    check("PASSWORD= # set me\n", "PASSWORD= [ERK:env-secret]\n", &[ENV]);
+    check("password: #Hunter2x\n", "password: [ERK:yaml-secret]\n", &[YAML]);
+    check("x password= #Hunter2x", "x password= [ERK:secret-assignment]", &[ASSIGN]);
+    // After a value, a blank and `#` start a comment.
+    check("DB_PASSWORD=abc #c\n", "DB_PASSWORD=[ERK:env-secret] #c\n", &[ENV]);
+    check("password: abc #c\n", "password: [ERK:yaml-secret] #c\n", &[YAML]);
+}
+
+#[test]
+fn a_command_substitution_is_a_secret() {
+    check("DB_PASSWORD=$(echo -n 'Hunter2x' | base64)", "DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("export DB_PASSWORD=$(echo Hunter2x)", "export DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=`echo Hunter2x`", "DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=\"$(printf %s Hunter2x)\"", "DB_PASSWORD=\"[ERK:env-secret]\"", &[ENV]);
+    check("TOKEN=$(vault read -field=token secret/x)\n", "TOKEN=[ERK:env-secret]\n", &[ENV]);
+    check("TOKEN=`cat /run/token`\n", "TOKEN=[ERK:env-secret]\n", &[ENV]);
+}
+
+#[test]
+fn a_template_is_a_placeholder_only_in_its_simplest_form() {
+    check("x password={{ lookup('env','X') | default('Hunter2x') }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(r#"password: "{{ .Values.pw | default \"Hunter2x\" }}""#, r#"password: "[ERK:yaml-secret]""#, &[YAML]);
+    check("x password={{ a, api_token=Hunter2x }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    // A statement is no value: it and the text up to the next blank are redacted.
+    check("x password={% if x %}Hunter2x{% endif %}", "x password=[ERK:secret-assignment] endif %}", &[ASSIGN]);
+    check("x password=<%= ENV.fetch('X', 'Hunter2x') %>", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check("x password={{x=1}}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    for text in [
+        "x password={{ vault_token }}",
+        "x password={{x}}",
+        "x password={{ db.password | b64enc | quote }}",
+        "password: \"{{ .Values.pw }}\"\n",
+        "password: \"{{ .Values.pw | b64enc }}\"\n",
+        "x password=<%= db_password %>",
+        "x password=#{db.password}",
+        "x password=%(password)s",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_long_or_unclosed_template_is_redacted_whole() {
+    let long = "a".repeat(300);
+    check(&format!("x password={{{{ {long} }}}}Hunter2x"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    // Simple but longer than the cap: no placeholder.
+    check(&format!("x password={{{{{long}}}}}"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(
+        &format!("x password={{{{ {long} }}}} token=Hunter2x"),
+        "x password=[ERK:secret-assignment] token=[ERK:secret-assignment]",
+        &[ASSIGN, ASSIGN],
+    );
+    // No closer on the line: redacted to the line end.
+    check("x password={{ Hunter2x and more\nnext", "x password=[ERK:secret-assignment]\nnext", &[ASSIGN]);
+    for opener in ["{{", "#{", "{%", "<%"] {
+        check(&format!("x password={opener}"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    }
+}
+
+#[test]
+fn a_url_password_runs_to_the_last_at_of_the_authority_even_after_digits() {
+    let r = "[ERK:connection-string-password]";
+    for password in ["1234#abcd", "2024/abc", "1234?x"] {
+        check(&format!("postgres://app:{password}@db/app"), &format!("postgres://app:{r}@db/app"), &[CONN]);
+    }
+    // An `@` in the user is part of it: the password starts at the first `:`.
+    check("postgres://a@b:Hunter2x@db/app", &format!("postgres://a@b:{r}@db/app"), &[CONN]);
+    // An IPv6 host after the user info.
+    check("postgres://app:pa[ss@[::1]:5432/db", &format!("postgres://app:{r}@[::1]:5432/db"), &[CONN]);
+    check("https://user:pa]ss@[fe80::1%25en0]:8443/x", "https://user:[ERK:url-password]@[fe80::1%25en0]:8443/x", &[URL]);
+    // A port with an `@` after it may be a password.
+    check("https://example.com:8443/users/@me", "https://example.com:[ERK:url-password]@me", &[URL]);
+    for text in ["https://example.com:8443/users/me", "https://[::1]:8443/a?b=u:p@c", "ssh://git@example.com:22/o/r.git"] {
+        clean(text);
+    }
 }
 
 // --- limits -------------------------------------------------------------------------------------------
@@ -720,6 +819,9 @@ fn adversarial_connection_string_braces_and_quote_escapes_scan_in_linear_time() 
 #[test]
 fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
     scans_in_linear_time(&["x password=(", "x password=)a", "x password=[", "x password={{", "x password={{,"]);
+    // Templates read through a closer far away, or never closed on a 1 MiB line.
+    let long = format!("x password={{{{ {} }}}}a ", "a".repeat(4096));
+    scans_in_linear_time(&[&long, "x password={{ ", "x password={{ }}", "x password=#{", "x password={%%}", "{{ a.b | c }}"]);
 }
 
 #[test]
@@ -731,6 +833,9 @@ fn adversarial_quoted_keys_env_values_and_url_paths_scan_in_linear_time() {
         "DB_PASSWORD=\"",
         "{\\\"password\\\":\\\"",
         "postgres://a:p/s@",
+        "postgres://a:1/@",
+        "://a@://a:",
+        "https://a@b:1/",
         "https://a:1/",
         "https://a:b/",
         "PassWordPassWord",
