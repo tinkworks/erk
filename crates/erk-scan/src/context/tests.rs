@@ -669,8 +669,8 @@ fn a_template_is_a_placeholder_only_in_its_simplest_form() {
     check("x password={{ lookup('env','X') | default('Hunter2x') }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
     check(r#"password: "{{ .Values.pw | default \"Hunter2x\" }}""#, r#"password: "[ERK:yaml-secret]""#, &[YAML]);
     check("x password={{ a, api_token=Hunter2x }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
-    // A statement is no value: it and the text up to the next blank are redacted.
-    check("x password={% if x %}Hunter2x{% endif %}", "x password=[ERK:secret-assignment] endif %}", &[ASSIGN]);
+    // A statement is no value, and may wrap a literal: it runs to the line end.
+    check("x password={% if x %}Hunter2x{% endif %}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
     check("x password=<%= ENV.fetch('X', 'Hunter2x') %>", "x password=[ERK:secret-assignment]", &[ASSIGN]);
     check("x password={{x=1}}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
     for text in [
@@ -721,6 +721,221 @@ fn a_url_password_runs_to_the_last_at_of_the_authority_even_after_digits() {
     for text in ["https://example.com:8443/users/me", "https://[::1]:8443/a?b=u:p@c", "ssh://git@example.com:22/o/r.git"] {
         clean(text);
     }
+}
+
+// --- regressions: secrets the third review of #45 found unredacted (#46) -----------------------------
+
+#[test]
+fn a_template_after_an_unquoted_yaml_key_or_a_quoted_key_is_read_before_the_object_test() {
+    let y = "[ERK:yaml-secret]";
+    let j = "[ERK:json-secret]";
+    check(r#"password: {{ .Values.pw | default "Hunter2x" | b64enc }}"#, &format!("password: {y}"), &[YAML]);
+    check("  password: {{ .Values.pw | default \"Hunter2x\" }}\n", &format!("  password: {y}\n"), &[YAML]);
+    check("password: {{ lookup('env','X') | default('Hunter2x') }}", &format!("password: {y}"), &[YAML]);
+    check("password: {% if prod %}Hunter2x{% else %}Devpass9{% endif %}", &format!("password: {y}"), &[YAML]);
+    // Blanks inside a template are no prose.
+    check("password: <%= ENV.fetch('X', 'Hunter2x') %>\n", &format!("password: {y}\n"), &[YAML]);
+    // A ` #` inside a template is no comment; one after it is.
+    check("password: {{ x | default \"a #Hunter2x\" }} # dev\n", &format!("password: {y} # dev\n"), &[YAML]);
+    check(r#""password": {{ x | default("Hunter2x") | to_json }}"#, &format!(r#""password": {j}"#), &[JSON]);
+    check(r#"{"password": {{ x | default("Hunter2x") }}}"#, &format!(r#"{{"password": {j}}}"#), &[JSON]);
+    check("\"password\": {% if p %}Hunter2x{% endif %},\n", &format!("\"password\": {j},\n"), &[JSON]);
+    for text in [
+        "password: {{ .Values.pw }}\n",
+        "password: {{ .Values.pw | b64enc }} # from values\n",
+        "  password: {{- .Values.pw -}}\n",
+        "\"password\": {{ x }},\n",
+        "{\"password\": {{ x }}}",
+        "password: {a: b}\n",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_template_statement_runs_to_the_line_end() {
+    let r = "[ERK:secret-assignment]";
+    for text in [
+        "x password={% if prod %}Hunter2x{% else %}Devpass9{% endif %}",
+        "x password={% if prod %} Hunter2x{% endif %}",
+        "x password=<% if a %>Hunter2x<% end %>",
+        "x password=<%- if a -%> Hunter2x <% end %>",
+        // A statement after a simple start.
+        "x password={{ a }}{% if p %} Hunter2x{% endif %}",
+        "x password=abc{% if p %} Hunter2x{% endif %}",
+    ] {
+        check(text, &format!("x password={r}"), &[ASSIGN]);
+    }
+    // A template after a blank continues a templated value.
+    check("x password={{ a }} {% if p %}Hunter2x{% endif %}", &format!("x password={r}"), &[ASSIGN]);
+    check("x password={{ a }} {{ b | default(\"Hunter2x\") }}", &format!("x password={r}"), &[ASSIGN]);
+    check("x password={{ a }} token={{ b }}", "x password={{ a }} token={{ b }}", &[]);
+    check("x password={% if p %} Hunter2x{% endif %}\nnext", &format!("x password={r}\nnext"), &[ASSIGN]);
+    check("PASSWORD={% if p %}Hunter2x # x{% endif %}\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+}
+
+#[test]
+fn templates_back_to_back_are_one_value() {
+    let r = "[ERK:secret-assignment]";
+    check("x password={{ a }}{{ b }}", &format!("x password={r}"), &[ASSIGN]);
+    check("x password={{ x }}{{ Hunter2x }}", &format!("x password={r}"), &[ASSIGN]);
+    check("x password={{ a }}Hunter2x{{ b c }} next=1", &format!("x password={r} next=1"), &[ASSIGN]);
+    check("x password={{{ x }}}", &format!("x password={r}"), &[ASSIGN]);
+    // A ` #` inside a template does not end a dotenv value.
+    check("PASSWORD={{ x | default(\"a #Hunter2x\") }}\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+}
+
+#[test]
+fn a_properties_or_ini_value_runs_to_the_line_end() {
+    let r = "[ERK:secret-assignment]";
+    // Java's `Properties.load` reads these as `Abc #9xQ!` and `Hunter2x #tail`.
+    check("password=Abc #9xQ!", "password=[ERK:env-secret]", &[ENV]);
+    check("[db]\npassword = Hunter2x #tail\n", &format!("[db]\npassword = {r}\n"), &[ASSIGN]);
+    check("spring.datasource.password=Hunter2x #tail", &format!("spring.datasource.password={r}"), &[ASSIGN]);
+    check("db.password = Hunter2x #tail\nnext=1\n", &format!("db.password = {r}\nnext=1\n"), &[ASSIGN]);
+    check("api-key=abc;def,ghi&jkl x\n", &format!("api-key={r}\n"), &[ASSIGN]);
+    check("db.password=abc\\\n  def #x\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    // Quotes are literal there: with more after the closing quote, the value runs to the line end.
+    check("password=\"Hunter2x\" #tail\n", "password=[ERK:env-secret]\n", &[ENV]);
+    check("db.password = 'Hunter2x' #tail\n", &format!("db.password = {r}\n"), &[ASSIGN]);
+    check("db.password = \"Hunter2x\";\n", &format!("db.password = \"{r}\";\n"), &[ASSIGN]);
+    // A dotted key before `: ` is a `.properties` line as often as YAML.
+    check("spring.datasource.password: Hunter2x #tail\n", "spring.datasource.password: [ERK:yaml-secret]\n", &[YAML]);
+    check("spring.datasource.password: correct horse #x\n", "spring.datasource.password: [ERK:yaml-secret]\n", &[YAML]);
+    check("a.password: \"Hunter2x\" #tail\n", "a.password: [ERK:yaml-secret]\n", &[YAML]);
+    // Only an environment-style key is read as dotenv, with trailing comments.
+    check("DB_PASSWORD=abc #c\n", "DB_PASSWORD=[ERK:env-secret] #c\n", &[ENV]);
+    check("DB_PASSWORD=\"abc\" #c\n", "DB_PASSWORD=\"[ERK:env-secret]\" #c\n", &[ENV]);
+    check("password: abc #c\n", "password: [ERK:yaml-secret] #c\n", &[YAML]);
+    // A comment in code at the start of a line is redacted with the value: the safer error.
+    check("token = None  # set later\n", &format!("token = {r}\n"), &[ASSIGN]);
+    // A flag is no `.properties` line.
+    check("--password=Hunter2x --verbose", &format!("--password={r} --verbose"), &[ASSIGN]);
+    // Code at the start of a line is still code, if nothing follows it.
+    check("password = os.environ[\"X\"] + \"Hunter2x\"\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("password=args.password #Hunter2x\n", "password=[ERK:env-secret]\n", &[ENV]);
+    check("password = os.environ[\"Hunter2x\n", &format!("password = {r}\n"), &[ASSIGN]);
+    for text in [
+        "password = os.environ[\"DB_PASSWORD\"]\n",
+        "password = os.getenv('DB_PASSWORD');\n",
+        "password = getpass();\n",
+        "password = args.password\n",
+        "token = request.form['token']\n",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_backslash_continues_every_properties_value() {
+    let r = "[ERK:secret-assignment]";
+    // Java's `Properties.load` reads each as one value that holds `Hunter2x`.
+    // A quoted value with more after its closing quote.
+    check("password=\"abc\" \\\n    Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("password=\"abc\"\\\n  Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("password='abc' \\\n  Hunter2x\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("db.password = \"abc\" \\\n  Hunter2x\nnext=1\n", &format!("db.password = {r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password = \"abc\" \\\r\n  Hunter2x\r\nnext=1\r\n", &format!("db.password = {r}\r\nnext=1\r\n"), &[ASSIGN]);
+    // A dotted key before `: `, its value plain or quoted.
+    let y = "[ERK:yaml-secret]";
+    check("spring.datasource.password: abc \\\n  Hunter2x\nnext: 1\n", &format!("spring.datasource.password: {y}\nnext: 1\n"), &[YAML]);
+    check("spring.datasource.password: \"abc\" \\\n  Hunter2x\nnext: 1\n", &format!("spring.datasource.password: {y}\nnext: 1\n"), &[YAML]);
+    // An unclosed template or a statement, the value continued on the next line.
+    check("password=abc {{ \\\n  Hunter2x }}\nnext=1\n", "password=[ERK:env-secret]\nnext=1\n", &[ENV]);
+    check("db.password=abc {{ \\\n  Hunter2x }}\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password=abc {% if x \\\n  Hunter2x %}\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    check("db.password=abc {{ a }} {{ \\\n  b }} Hunter2x\nnext=1\n", &format!("db.password={r}\nnext=1\n"), &[ASSIGN]);
+    // An escaped backslash (an even run) continues nothing.
+    check("db.password=abc {{ x\\\\\nnext=Hunter2x\n", &format!("db.password={r}\nnext=Hunter2x\n"), &[ASSIGN]);
+    check("db.password = \"abc\" x\\\\\nnext=1\n", &format!("db.password = {r}\nnext=1\n"), &[ASSIGN]);
+}
+
+#[test]
+fn a_statement_ending_in_a_semicolon_keeps_a_placeholder_or_code() {
+    for text in [
+        "    this.token = null;\n",
+        "        flipped.statement.pass = false;\n",
+        "        st.pass = false;\n",
+        "    this.password = password;\n",
+        "    token = None;\n",
+        "  password = undefined;\n",
+        "password = true;\n",
+        "password = nil;\n",
+        "password = null ;\n",
+        "password = null;;\n",
+        "password = getpass();\n",
+    ] {
+        clean(text);
+    }
+    // Anything else before the `;` is a hit, as it is without one, and so is a quoted string.
+    let r = "[ERK:secret-assignment]";
+    check("password = Hunter2x;\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("    this.token = accessToken;\n", &format!("    this.token = {r}\n"), &[ASSIGN]);
+    check("password = 1234;\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("password = \"Hunter2x\";\n", &format!("password = \"{r}\";\n"), &[ASSIGN]);
+    check("password = 'Hunter2x' ;\n", &format!("password = '{r}' ;\n"), &[ASSIGN]);
+    // Only at the line end: more after the `;` is part of a `.properties` value.
+    check("password = null; Hunter2x\n", &format!("password = {r}\n"), &[ASSIGN]);
+    check("password = null;\\\n  Hunter2x\n", &format!("password = {r}\n"), &[ASSIGN]);
+}
+
+#[test]
+fn a_dollar_name_is_a_reference_only_after_an_environment_style_key() {
+    check("password=$HUNTER2X", "password=[ERK:env-secret]", &[ENV]);
+    check("[db]\npassword=$HUNTER2X", "[db]\npassword=[ERK:env-secret]", &[ENV]);
+    check("password=\"$HUNTER2X\"\n", "password=\"[ERK:env-secret]\"\n", &[ENV]);
+    check("db.password = $HUNTER2X\n", "db.password = [ERK:secret-assignment]\n", &[ASSIGN]);
+    check("export password=$HUNTER2X\n", "export password=[ERK:env-secret]\n", &[ENV]);
+    for text in ["PASSWORD=$PROD_DB\n", "export PASSWORD=$HUNTER2X\n", "PASSWORD=\"$HUNTER2X\"\n", "password=${DB_PASSWORD}\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_hash_brace_value_is_literal_in_shell_and_env() {
+    check("PASSWORD=#{Hunter2x}\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    check("PASSWORD=\"#{Hunter2x}\"\n", "PASSWORD=\"[ERK:env-secret]\"\n", &[ENV]);
+    check("PASSWORD='#{Hunter2x}'\n", "PASSWORD='[ERK:env-secret]'\n", &[ENV]);
+    check("password=#{Hunter2x}\n", "password=[ERK:env-secret]\n", &[ENV]);
+    // Elsewhere it is Ruby's interpolation.
+    clean("x password=#{db.password}");
+}
+
+#[test]
+fn trim_and_raw_markers_keep_a_simple_template_a_placeholder() {
+    for text in [
+        "x password={{- x -}}",
+        "x password={{- .Values.pw | b64enc }}",
+        "x password=<%= x -%>",
+        "x password=<%== x %>",
+        "x password=<%== x -%>",
+        "PASSWORD={{- x -}}\n",
+    ] {
+        clean(text);
+    }
+    let r = "[ERK:secret-assignment]";
+    check("x password={{- x | default(\"Hunter2x\") -}}", &format!("x password={r}"), &[ASSIGN]);
+    check("x password=<%== 'Hunter2x' %>", &format!("x password={r}"), &[ASSIGN]);
+}
+
+#[test]
+fn a_number_after_a_secret_key_keeps_it_secret() {
+    check("password2=Hunter2x", "password2=[ERK:env-secret]", &[ENV]);
+    check("x password2=Hunter2x", "x password2=[ERK:secret-assignment]", &[ASSIGN]);
+    check("DB_PASSWORD_2=Hunter2x\n", "DB_PASSWORD_2=[ERK:env-secret]\n", &[ENV]);
+    check(r#"{"token1": "Hunter2x"}"#, r#"{"token1": "[ERK:json-secret]"}"#, &[JSON]);
+    for text in ["x password_hint2=dog", "x max_tokens2=5", "x api_key_v2=abc", "x sha256=abc"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn the_new_value_rules_fail_closed_at_the_hit_limit() {
+    let text =
+        "spring.datasource.password=a #b\npassword: {{ x | default(\"y\") }}\nx password={% if p %}z{% endif %}\npassword2=$HUNTER2X\n";
+    let at = |max_hits| Scanner::default().with_limits(Limits { max_hits, ..Limits::default() }).scan(text.as_bytes());
+    assert_eq!(at(3), Err(ScanError::TooManyHits { limit: 3 }));
+    assert_eq!(at(4).map(|s| s.report.findings().len()), Ok(4));
 }
 
 // --- limits -------------------------------------------------------------------------------------------
@@ -822,6 +1037,52 @@ fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
     // Templates read through a closer far away, or never closed on a 1 MiB line.
     let long = format!("x password={{{{ {} }}}}a ", "a".repeat(4096));
     scans_in_linear_time(&[&long, "x password={{ ", "x password={{ }}", "x password=#{", "x password={%%}", "{{ a.b | c }}"]);
+    // Templates back to back, statements and templates where the value runs to the line end.
+    scans_in_linear_time(&[
+        "x password={{ a }}{{ ",
+        "x password={{a}}",
+        "{{a}}",
+        "x password={% ",
+        "password: {{ ",
+        "password: {{ a }} ",
+        "\"password\": {{ ",
+        "PASSWORD={{ ",
+        "PASSWORD={{ a }} ",
+        "a.password=a #",
+        "password=\"a\" ",
+        "a.password: \"a\" ",
+        "x password=<%- ",
+    ]);
+}
+
+#[test]
+fn adversarial_continued_properties_values_scan_in_linear_time() {
+    // Each a 1 MiB chain of `\` continuations: one value, or one per line.
+    scans_in_linear_time(&[
+        "password=\"a\" \\\n",
+        "db.password = \"a\" \\\n",
+        "a.password: a \\\n",
+        "a.password: \"a\" \\\n",
+        "password=a {{ \\\n",
+        "db.password=a {% \\\n",
+        "password=a {{ \\\\\\\n",
+        "password=a {{ \\\\\n",
+        "x.token = null;\n",
+        "password = null; \\\n",
+    ]);
+    // One value continued over 1 MiB, with an unclosed template on every line.
+    scans_chain_in_linear_time(&["password=\"a\" ", "a.password: a ", "db.password=a {{ ", "db.password=a "], "{{ \\\n");
+}
+
+/// Scans each head followed by `unit` repeated to 1 MiB, as [`scans_in_linear_time`] does.
+#[expect(clippy::disallowed_methods, reason = "timing is the feature: a quadratic scan takes minutes here, a linear one milliseconds")]
+fn scans_chain_in_linear_time(heads: &[&str], unit: &str) {
+    let started = std::time::Instant::now();
+    for head in heads {
+        let text = format!("{head}{}", unit.repeat((1_usize << 20).checked_div(unit.len()).unwrap_or(0)));
+        assert!(Scanner::default().scan(text.as_bytes()).is_ok(), "{head:?}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
 }
 
 #[test]
