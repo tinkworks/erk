@@ -458,6 +458,11 @@ fn certificates_and_public_keys_are_no_hit() {
     let cert = base64(pem_block(75, "CERTIFICATE", 20).as_bytes());
     texts.push(format!("    client-certificate-data: {cert}\n"));
     texts.push(format!("  tls.crt: {}\n", base64(pem_block(76, "PUBLIC KEY", 3).as_bytes())));
+    // Public Diffie-Hellman and DSA parameters, bare and base64 as in an ingress `dhparam.pem` Secret.
+    for (label, seed) in ["DH PARAMETERS", "X9.42 DH PARAMETERS", "DSA PARAMETERS"].iter().zip(77..) {
+        texts.push(pem_block(seed, label, 8));
+        texts.push(format!("  dhparam.pem: {}\n", base64(pem_block(seed + 10, label, 8).as_bytes())));
+    }
     for text in texts {
         let (redacted, kinds) = scan_with(&Scanner::default(), &text);
         assert!(kinds.is_empty(), "{text:?}: {redacted:?}");

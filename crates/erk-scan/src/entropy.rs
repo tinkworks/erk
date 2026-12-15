@@ -646,12 +646,12 @@ const BASE64_PEM: &[u8] = b"LS0tLS1CRUdJTi";
 /// some thirty certificates before the key.
 const BASE64_PEM_SCAN: usize = 64 * 1024;
 
-/// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits
-/// and spaces, then `-----`.
+/// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits,
+/// dots (`X9.42`) and spaces, then `-----`.
 fn pem_label(rest: &[u8]) -> Option<&[u8]> {
     let window = rest.get(..rest.len().min(PEM_LABEL_LIMIT.saturating_add(PEM_DASHES.len())))?;
     let label = window.get(..find(window, PEM_DASHES)?)?;
-    (!label.is_empty() && label.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')).then_some(label)
+    (!label.is_empty() && label.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'.')).then_some(label)
 }
 
 /// Labels of PEM blocks that hold public material only: certificates, CRLs, certificate requests,
@@ -661,6 +661,8 @@ const PUBLIC_PEM_LABELS: &[&[u8]] = &[
     b"CERTIFICATE",
     b"CERTIFICATE REQUEST",
     b"CMS",
+    b"DH PARAMETERS",
+    b"DSA PARAMETERS",
     b"NEW CERTIFICATE REQUEST",
     b"PGP PUBLIC KEY BLOCK",
     b"PGP SIGNATURE",
@@ -670,6 +672,7 @@ const PUBLIC_PEM_LABELS: &[&[u8]] = &[
     b"SSH2 PUBLIC KEY",
     b"TRUSTED CERTIFICATE",
     b"X509 CRL",
+    b"X9.42 DH PARAMETERS",
 ];
 
 /// The longest armor header line (`Version: …`, `Comment: …`) read in a skipped block.
