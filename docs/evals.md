@@ -14,16 +14,17 @@ nothing about the secrets in your text.
 The recorded numbers are in [`evals-baseline.json`](evals-baseline.json): counts, not rates, so a
 comparison is exact. `make eval` prints the rates.
 
-Recorded 2026-12-15 on `main`, which has no detectors yet (`builtin()` is empty), so this is the
-floor to measure from:
+Recorded 2026-12-15 on `main` with the provider-key detectors (43 formats; the seed covers 22 of
+them):
 
 | | positives | found | recall | findings | precision |
 |---|---:|---:|---:|---:|---:|
-| overall | 660 | 0 | 0.0% | 0 | n/a |
+| overall | 660 | 660 | 100.0% | 660 | 100.0% |
 
-False positives: 0 findings in 0.716 MB of ordinary text (109 documents), 0.00 per MB. The text
+False positives: 0 findings in 0.388 MB of ordinary text (52 documents), 0.00 per MB. The text
 changes as the repository does, so the rate moves a little with it; the findings count is what is
-compared. When detectors land (provider keys, #3) the baseline is updated and this table with it.
+compared. The seed is easy on purpose (see below), so 100% says the detectors match their own
+formats, not that erk finds secrets in real text.
 
 ## How it is measured
 
