@@ -115,8 +115,8 @@ scans the final buffer and flushes the rest.
 The safety config checks `TypeOK`, `OutputPositions`, `NoPlainSecretByte` (no plain emitted byte is
 a secret position, for every placement and chunking), `ScannedBeforeEmit`,
 `FinishedDetectsSecret` and `FinishedRedactsSecret` (after `Finish`, every secret byte is a redacted
-placeholder), with TLC's deadlock check flagging any stuck state. Bounds: `N = 5`,
-`MaxSecret = 3`, `MaxChunk = 4`, `Carry = 2` (`MaxSecret - 1`). Keeping `MaxSecret - 1` unflushed
+placeholder), with TLC's deadlock check flagging any stuck state. Bounds: `N` is 5,
+`MaxSecret` is 3, `MaxChunk` is 4, `Carry` is 2 (`MaxSecret - 1`). Keeping `MaxSecret - 1` unflushed
 bytes is enough because an incomplete secret (end past `fed`) of length at most `MaxSecret` starts
 at least `fed - MaxSecret + 1`, after every flushable position.
 
