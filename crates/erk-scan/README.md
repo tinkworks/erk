@@ -342,3 +342,25 @@ recorded once that corpus lands.
 
 Scanning is linear in the input, base64 PEM decoding included (at most 64 KiB per token); a test
 scans 1, 2 and 4 MiB of adversarial inputs under a time cap a quadratic scan cannot meet.
+
+## Known secrets
+
+The `known` module (also re-exported from the crate root) holds the keyed hashes and windowed
+matcher for the user's own secrets:
+
+- `enroll(&key, label, secret)` turns a label and 16 to 4096 secret bytes into an `Entry` with only
+  keyed HMAC-SHA256 tags and a keyed rolling filter; it never keeps the secret. A store serializes
+  `Entry::to_record(&key)` and loads it back with `Entry::from_record(&key, &record)`.
+- `Matcher::new(&key, &entries)` validates unique labels, lengths and filters and builds an
+  immutable, reusable matcher. `Matcher::find(input)` returns every `KnownHit { label, range }`
+  where the whole secret occurs, sorted by `range.start` then label; overlapping hits are all
+  returned.
+- A filter hit computes the middle-window tag, and only a window-tag match computes the
+  whole-secret tag; both comparisons are constant time, so a filter or single-window match never
+  reports a hit. The matcher slides one fixed 16-byte window with a checked-arithmetic rolling
+  update and allocates nothing per input byte.
+
+Matching is byte-exact: a changed, escaped, wrapped, encoded or unenrolled secret is missed unless
+another detector finds it, and secrets shorter than 16 or longer than 4096 bytes are skipped. The
+matcher does no I/O and keeps no secret bytes; erk is a best effort, not a guarantee. The design,
+parameters and false-match bounds are in `docs/known-secrets.md`.

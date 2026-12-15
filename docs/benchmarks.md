@@ -7,9 +7,6 @@ from here, by row id. The rules are in [AGENTS.md](../AGENTS.md#benchmarks-and-p
 Values are medians. A row shows how many runs it took and their range. A number from a shared or
 CI machine says so in its machine column.
 
-No row is measured yet: the template's own rows were deleted with its other files. Measure erk's
-own, then add them here.
-
 ## Format
 
 - A row id is a capital letter and a number (`B1`), unique in the file. Group rows in sections
@@ -25,6 +22,14 @@ own, then add them here.
 
 | Id | Machine |
 | --- | --- |
+| m3-max | Apple M3 Max (arm64), 16 cores, 128 GiB RAM, macOS 26.6.2, local machine (not CI) |
+
+## Known-secret matcher
+
+| Row | Measure | Value | Runs (range) | Date | Machine | Command |
+| --- | --- | --- | --- | --- | --- | --- |
+| B1 | Known-secret matcher throughput, 1,000 entries, 16 MiB clean text (median of 5 timed scans in the example harness) | 162.1 MiB/s | 5 scans (156.8-162.4 MiB/s) | 2026-12-15 | m3-max | `cargo run --release -p erk-scan --example known_matcher_bench -- --entries 1000 --mib 16 --secrets 0 --rounds 5` |
+| B2 | Known-secret matcher throughput, 1,000 entries, 16 MiB with 8 known secrets per MiB (median of 5 timed scans in the example harness) | 162.3 MiB/s | 5 scans (162.0-162.3 MiB/s) | 2026-12-15 | m3-max | `cargo run --release -p erk-scan --example known_matcher_bench -- --entries 1000 --mib 16 --secrets 8 --rounds 5` |
 
 ## Not yet measured
 
