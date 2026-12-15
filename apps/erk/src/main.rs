@@ -44,6 +44,11 @@ enum Command {
     Known(cmd::known::Args),
     /// Redact FILE (or stdin) and write the redacted text to stdout.
     ///
+    /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
+    /// JSON (string values and object keys), clean lines are written back byte-for-byte, hit lines
+    /// are re-serialized as compact valid JSON, and the hit report (line and field path, never the
+    /// secret) goes to stderr; `--json` prints the summary instead.
+    ///
     /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
     /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
     ///
@@ -53,6 +58,10 @@ enum Command {
     /// erk is a best effort, not a guarantee: a secret no detector knows passes through.
     Redact(cmd::redact::Args),
     /// Scan FILE (or stdin) and report each secret found, without printing the text.
+    ///
+    /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
+    /// JSON (string values and object keys) and each hit is reported by line and field path;
+    /// `--json` prints the summary with `line` and `field`.
     ///
     /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
     /// store exists; fail closed (exit 2) if its key is missing or it is malformed.

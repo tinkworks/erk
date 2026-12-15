@@ -4,8 +4,9 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-The scanner, the `scan`, `redact` and `hook` commands (including matching enrolled known secrets),
-and the `known` store commands below work. Streaming and a release are not there yet. A failure to scan
+The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines) and `hook`
+commands (including matching enrolled known secrets), and the `known` store commands below work.
+Streaming and a release are not there yet. A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
 missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
 passes through these commands by mistake.
@@ -37,11 +38,13 @@ It finds secrets by:
 | `erk hook` | Filter a Claude Code hook's JSON input: block or redact secrets. |
 | `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
 | `erk known` | Enroll, list and remove your own known secrets, by keyed hashes only. |
-| `erk redact` | Redact a file or stdin and write the redacted text to stdout. |
-| `erk scan` | Report each secret in a file or stdin, without printing the text. |
+| `erk redact` | Redact a file or stdin (or a JSON Lines transcript with `--transcript`) and write the redacted text to stdout. |
+| `erk scan` | Report each secret in a file or stdin (or a JSON Lines transcript with `--transcript`), without printing the text. |
 
-Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin, and take
-`--state-dir <DIR>` to choose the known-secret store directory described below:
+Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin, take
+`--state-dir <DIR>` to choose the known-secret store directory described below, and take
+`--transcript` to read JSON Lines as described under
+[Claude Code transcripts](#claude-code-transcripts):
 
 ```console
 erk scan transcript.txt
@@ -57,9 +60,11 @@ after the single marker, whitespace included; it never appears in the placeholde
 `redact` output). `redact` writes the redacted bytes, so non-UTF-8 input passes through apart
 from the redactions. With `--json`, both print instead
 `{"source": ..., "findings": [{"kind", "placeholder", "start", "end"}], "count": N}`, where
-`start` and `end` are byte offsets in the input and `source` is `null` for stdin. A known-secret
-finding adds `"label": "<label>"` after `placeholder` (escaped like any JSON string); findings of
-other kinds omit the field. No command ever prints a secret.
+`start` and `end` are byte offsets in the input and `source` is `null` for stdin (with
+`--transcript`, findings have `line` and `field` instead; see
+[Claude Code transcripts](#claude-code-transcripts)). A known-secret finding adds
+`"label": "<label>"` after `placeholder` (escaped like any JSON string); findings of other kinds
+omit the field. No command ever prints a secret.
 
 Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
 found (for `redact` the redacted output is still written), and `2` on error, with the message
@@ -91,6 +96,49 @@ is missing or malformed exits `2` with a safe message on stderr and nothing on s
 per-event table and an example hook configuration are in [docs/claude-code-hook.md](docs/claude-code-hook.md);
 the blockability rules come from the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
 erk is a best effort, not a guarantee.
+
+### Claude Code transcripts
+
+`scan` and `redact` accept `--transcript` to read a Claude Code transcript or any JSON Lines file,
+one JSON value per line (blank lines are allowed):
+
+```console
+erk redact --transcript transcript.jsonl > out.jsonl
+erk scan --transcript transcript.jsonl
+erk scan --transcript --json transcript.jsonl
+erk redact --transcript --state-dir "$HOME/.local/share/erk" transcript.jsonl > out.jsonl
+```
+
+With `--transcript`, each non-blank line must be one valid JSON value (any object, array or scalar
+shape; no fixed schema is assumed). Every decoded string value and object key is scanned with the
+same detectors as a plain `scan`/`redact`, including enrolled known secrets from `--state-dir`, so
+`\u` escapes cannot hide a secret. A redacted object key that would collide with another key gets
+a numeric suffix (`#2`, `#3`) so no field is lost. Numbers, booleans, nulls, arrays and objects
+keep their structure. `redact` writes clean lines and blank lines back byte-for-byte, and
+re-serializes a line with a hit as compact valid JSON with its original line ending (a trailing
+newline is kept if the input had one).
+
+Each hit is reported with its 1-based line number and field path: object keys joined by `.` and
+array indexes as `[i]`, for example `message.content[0].text` or `toolUseResult.stdout`; `$` names
+a root-level string, and a hit in an object key uses the redacted key name. `scan --transcript`
+prints one line per hit on stdout, `source:line:field kind placeholder` (with ` label <label>` for
+a known-secret hit, as in plain `scan`); the source is `-` for stdin. A field path is made of JSON
+keys, so it may contain spaces or colons: the kind and placeholder are the last tokens on the
+line. `redact --transcript` writes the redacted transcript to stdout and the same report lines to
+stderr, so stdout stays usable as a transcript. A clean transcript prints nothing for `scan` and is
+copied unchanged by `redact`.
+
+With `--json`, both commands print on stdout instead
+`{"source": ..., "findings": [{"line": N, "field": "...", "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
+where `source` is `null` for stdin, `line` is the 1-based line number and `field` is the field
+path; `label` is present only for a known-secret finding. For `redact --transcript --json`, stdout
+is only the summary (no transcript output) and stderr is empty. Exit codes match plain
+`scan`/`redact`: `0` when nothing was found, `1` when at least one secret was found, and `2` on
+error. All lines are parsed and scanned before any output is written: an invalid JSON or invalid
+UTF-8 line, an unreadable input, or a known-secret store whose key is missing or malformed exits
+`2` with nothing on stdout and a stderr message naming only the input path and line number, never
+the line content or a secret. erk is a best effort, not a guarantee: a secret no detector knows
+passes through unseen.
 
 ### Known secrets
 

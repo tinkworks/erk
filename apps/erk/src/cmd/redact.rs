@@ -10,6 +10,15 @@ pub(crate) struct Args {
     /// Print a JSON summary instead of the redacted text.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Redact JSON Lines (a Claude Code transcript) line by line and field by field.
+    ///
+    /// Every string value and object key is scanned; clean lines and blank lines are written back
+    /// byte-for-byte, and a line with a hit is re-serialized as compact valid JSON. The hit report
+    /// goes to stderr so stdout stays a usable transcript; with `--json` only the summary goes to
+    /// stdout and nothing to stderr. Invalid JSON or UTF-8 exits 2 naming only the input path and
+    /// line, with nothing on stdout.
+    #[arg(long)]
+    pub(crate) transcript: bool,
     /// Directory holding the known-secret store (`known.json`) and its key (`key`).
     ///
     /// Defaults to `$XDG_DATA_HOME/erk`, else `$HOME/.local/share/erk` on Unix or
@@ -33,6 +42,22 @@ pub(crate) fn run(args: Args) -> u8 {
 
 fn run_inner(args: &Args) -> Result<u8, String> {
     let state_dir = super::known::resolve_optional_state_dir(args.state_dir.as_deref())?;
+    if args.transcript {
+        let outcome = super::transcript::process(args.file.as_deref(), state_dir.as_deref())?;
+        let code = u8::from(!outcome.hits.is_empty());
+        if args.json {
+            let mut out = super::transcript::json_summary(outcome.source.as_deref(), &outcome.hits);
+            out.push('\n');
+            super::io::write_stdout(out.as_bytes())?;
+        } else {
+            super::io::write_stdout(&outcome.redacted)?;
+            if !outcome.hits.is_empty() {
+                let report = super::transcript::plain_report(outcome.source.as_deref(), &outcome.hits);
+                super::io::write_stderr(report.as_bytes())?;
+            }
+        }
+        return Ok(code);
+    }
     let (source, input) = super::io::read_input(args.file.as_deref())?;
     let scan = super::io::scan(&input, state_dir.as_deref())?;
     if args.json {

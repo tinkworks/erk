@@ -2624,3 +2624,513 @@ fn hook_help_documents_redact_exit_codes_and_the_best_effort_limit() {
     assert!(text.contains("--redact"), "hook --help: {text}");
     assert!(text.contains('0') && text.contains('2'), "hook --help exit codes: {text}");
 }
+
+/// A runtime-built GitHub-shaped token with a distinct tag, never a source literal secret.
+fn transcript_token(tag: &str) -> String {
+    format!("ghp_{}", tag.repeat(12))
+}
+
+fn transcript_line(value: &serde_json::Value) -> String {
+    serde_json::to_string(value).expect("serialize JSON line")
+}
+
+/// A real-shaped Claude Code transcript with four secrets in nested fields, one unusually spaced
+/// clean line, one blank line and one clean summary line.
+struct TranscriptSample {
+    input: String,
+    secrets: Vec<String>,
+    fields: Vec<(usize, &'static str)>,
+}
+
+fn transcript_sample() -> TranscriptSample {
+    let s1 = transcript_token("aB3");
+    let s2 = transcript_token("cD4");
+    let s3 = transcript_token("eF5");
+    let s4 = transcript_token("gH6");
+    let line1 = serde_json::json!({
+        "type": "user",
+        "uuid": "u1",
+        "parentUuid": null,
+        "sessionId": "sess-1",
+        "timestamp": "2026-12-15T10:00:00.000Z",
+        "cwd": "/home/user/project",
+        "message": {
+            "role": "user",
+            "content": [{"type": "text", "text": format!("Deploy with {s1} today")}],
+        },
+    });
+    let clean_system = r#"  { "type" : "system" , "subtype" : "init" , "count" : 3 , "ok" : true , "nothing" : null }  "#;
+    let line4 = serde_json::json!({
+        "type": "assistant",
+        "uuid": "a1",
+        "parentUuid": "u1",
+        "sessionId": "sess-1",
+        "timestamp": "2026-12-15T10:00:01.000Z",
+        "cwd": "/home/user/project",
+        "message": {
+            "role": "assistant",
+            "content": [
+                {"type": "text", "text": format!("Running deploy with {s2}")},
+                {
+                    "type": "tool_use",
+                    "id": "toolu_01",
+                    "name": "Bash",
+                    "input": {
+                        "command": format!("echo {s3} && ./deploy.sh"),
+                        "timeout": 120_000,
+                        "dry_run": false,
+                        "args": [1, 2.5, null, true],
+                    },
+                },
+            ],
+        },
+    });
+    let line5 = serde_json::json!({
+        "type": "user",
+        "uuid": "u2",
+        "parentUuid": "a1",
+        "sessionId": "sess-1",
+        "timestamp": "2026-12-15T10:00:02.000Z",
+        "cwd": "/home/user/project",
+        "message": {
+            "role": "user",
+            "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "deploy ok"}],
+        },
+        "toolUseResult": {
+            "stdout": format!("result {s4}\nready"),
+            "stderr": "warning: none\n",
+            "exitCode": 0,
+            "interrupted": false,
+        },
+    });
+    let clean_summary = serde_json::json!({
+        "type": "summary",
+        "summary": "Nothing to redact in this summary",
+        "leafUuid": "a1",
+    });
+    let lines = vec![
+        transcript_line(&line1),
+        clean_system.to_owned(),
+        String::new(),
+        transcript_line(&line4),
+        transcript_line(&line5),
+        transcript_line(&clean_summary),
+    ];
+    let mut input = String::new();
+    for line in &lines {
+        input.push_str(line);
+        input.push('\n');
+    }
+    TranscriptSample {
+        input,
+        secrets: vec![s1, s2, s3, s4],
+        fields: vec![
+            (1, "message.content[0].text"),
+            (4, "message.content[0].text"),
+            (4, "message.content[1].input.command"),
+            (5, "toolUseResult.stdout"),
+        ],
+    }
+}
+
+fn assert_no_transcript_secret(out: &[u8], err: &[u8], secrets: &[String], context: &str) {
+    for secret in secrets {
+        assert_no_secret_in_output(out, err, secret, context);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn transcript_redact_redacts_nested_fields_keeps_structure_and_reports_line_and_field() {
+    let sample = transcript_sample();
+    let dir = scratch("transcript-redact");
+    let path = dir.join("transcript.jsonl");
+    std::fs::write(&path, &sample.input).expect("write transcript");
+    let path_str = path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk(&["redact", "--transcript", path_str], b"");
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_transcript_secret(&out, &err, &sample.secrets, "redact transcript");
+
+    let out_text = String::from_utf8(out.clone()).expect("redacted transcript is UTF-8");
+    assert!(out_text.ends_with('\n'), "trailing newline kept");
+    let in_chunks: Vec<&[u8]> = sample.input.as_bytes().split(|&b| b == b'\n').collect();
+    let out_chunks: Vec<&[u8]> = out.split(|&b| b == b'\n').collect();
+    assert_eq!(out_chunks.len(), in_chunks.len(), "same physical lines");
+    assert_eq!(out_chunks[1], in_chunks[1], "clean line kept byte-identical");
+    assert!(out_chunks[2].is_empty(), "blank line kept");
+    assert_eq!(out_chunks[5], in_chunks[5], "clean summary line kept byte-identical");
+    for chunk in &out_chunks {
+        if !chunk.iter().all(u8::is_ascii_whitespace) {
+            let _: serde_json::Value = serde_json::from_slice(chunk)
+                .unwrap_or_else(|e| panic!("output line is not JSON ({e}): {}", String::from_utf8_lossy(chunk)));
+        }
+    }
+
+    let v1: serde_json::Value = serde_json::from_slice(out_chunks[0]).expect("line 1 JSON");
+    assert_eq!(v1["type"], "user");
+    assert_eq!(v1["uuid"], "u1");
+    assert_eq!(v1["parentUuid"], serde_json::Value::Null);
+    assert_eq!(v1["message"]["role"], "user");
+    let text = v1["message"]["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with("Deploy with [ERK:github-pat:") && text.ends_with(" today"), "{text}");
+
+    let v4: serde_json::Value = serde_json::from_slice(out_chunks[3]).expect("line 4 JSON");
+    let blocks = v4["message"]["content"].as_array().expect("content array");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[1]["type"], "tool_use");
+    assert_eq!(blocks[1]["input"]["timeout"], 120_000);
+    assert_eq!(blocks[1]["input"]["dry_run"], false);
+    assert_eq!(blocks[1]["input"]["args"], serde_json::json!([1, 2.5, null, true]));
+    let command = blocks[1]["input"]["command"].as_str().expect("command");
+    assert!(command.starts_with("echo [ERK:github-pat:") && command.ends_with(" && ./deploy.sh"), "{command}");
+
+    let v5: serde_json::Value = serde_json::from_slice(out_chunks[4]).expect("line 5 JSON");
+    assert_eq!(v5["toolUseResult"]["stderr"], "warning: none\n");
+    assert_eq!(v5["toolUseResult"]["exitCode"], 0);
+    assert_eq!(v5["toolUseResult"]["interrupted"], false);
+    let stdout = v5["toolUseResult"]["stdout"].as_str().expect("stdout");
+    assert!(stdout.starts_with("result [ERK:github-pat:") && stdout.ends_with("\nready"), "{stdout}");
+    assert!(out_text.contains("[ERK:github-pat:"), "placeholders present");
+
+    let err_text = String::from_utf8_lossy(&err);
+    let report: Vec<&str> = err_text.lines().collect();
+    assert_eq!(report.len(), sample.fields.len(), "one stderr report line per hit: {err_text}");
+    for (report_line, (line, field)) in report.iter().zip(&sample.fields) {
+        let prefix = format!("{path_str}:{line}:{field} github-pat [ERK:github-pat:");
+        assert!(report_line.starts_with(&prefix) && report_line.ends_with(']'), "report line {report_line:?} lacks {prefix:?}");
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn transcript_scan_reports_line_and_field_and_clean_transcript_is_silent() {
+    let sample = transcript_sample();
+    let dir = scratch("transcript-scan");
+    let path = dir.join("transcript.jsonl");
+    std::fs::write(&path, &sample.input).expect("write transcript");
+    let path_str = path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk(&["scan", "--transcript", path_str], b"");
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_transcript_secret(&out, &err, &sample.secrets, "scan transcript");
+    let out_text = String::from_utf8_lossy(&out);
+    let lines: Vec<&str> = out_text.lines().collect();
+    assert_eq!(lines.len(), sample.fields.len(), "scan report: {out_text}");
+    for (report_line, (line, field)) in lines.iter().zip(&sample.fields) {
+        let prefix = format!("{path_str}:{line}:{field} github-pat [ERK:github-pat:");
+        assert!(report_line.starts_with(&prefix) && report_line.ends_with(']'), "scan line {report_line:?} lacks {prefix:?}");
+    }
+
+    let clean = "{\"type\":\"system\",\"ok\":true}\n   \n\n{\"type\":\"summary\",\"summary\":\"done\"}\n";
+    let clean_path = dir.join("clean.jsonl");
+    std::fs::write(&clean_path, clean).expect("write clean transcript");
+    let clean_str = clean_path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk(&["scan", "--transcript", clean_str], b"");
+    assert_eq!(code, Some(0), "clean scan: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "clean scan prints nothing: {}", String::from_utf8_lossy(&out));
+    assert!(err.is_empty(), "clean scan stderr: {}", String::from_utf8_lossy(&err));
+    let (code, out, err) = run_erk(&["redact", "--transcript", clean_str], b"");
+    assert_eq!(code, Some(0), "clean redact: {}", String::from_utf8_lossy(&err));
+    assert_eq!(out, clean.as_bytes(), "clean transcript stays byte-identical");
+    assert!(err.is_empty(), "clean redact stderr: {}", String::from_utf8_lossy(&err));
+}
+
+#[test]
+fn transcript_stdin_dash_and_omitted_file_match_and_json_summary_has_documented_shape() {
+    let sample = transcript_sample();
+    for command in ["scan", "redact"] {
+        let a = run_erk(&[command, "--transcript"], sample.input.as_bytes());
+        let b = run_erk(&[command, "--transcript", "-"], sample.input.as_bytes());
+        assert_eq!(a.0, Some(1), "{command} omitted: {}", String::from_utf8_lossy(&a.2));
+        assert_eq!(b.0, Some(1), "{command} dash: {}", String::from_utf8_lossy(&b.2));
+        assert_eq!(
+            without_placeholder_digests(&a.1),
+            without_placeholder_digests(&b.1),
+            "{command} stdout differs between omitted file and '-'"
+        );
+        assert_eq!(
+            without_placeholder_digests(&a.2),
+            without_placeholder_digests(&b.2),
+            "{command} stderr differs between omitted file and '-'"
+        );
+        assert_no_transcript_secret(&a.1, &a.2, &sample.secrets, command);
+        assert_no_transcript_secret(&b.1, &b.2, &sample.secrets, command);
+    }
+
+    // Stdin scan reports source `-`; redact keeps the transcript on stdout and the report on stderr.
+    let (code, out, err) = run_erk(&["scan", "--transcript"], sample.input.as_bytes());
+    assert_eq!(code, Some(1));
+    assert!(String::from_utf8_lossy(&out).starts_with("-:1:message.content[0].text github-pat [ERK:github-pat:"));
+    assert!(err.is_empty(), "scan stdin stderr: {}", String::from_utf8_lossy(&err));
+    let (code, out, err) = run_erk(&["redact", "--transcript"], sample.input.as_bytes());
+    assert_eq!(code, Some(1));
+    let _: serde_json::Value =
+        serde_json::from_slice(out.split(|&b| b == b'\n').next().expect("first line")).expect("redacted stdout is JSONL");
+    assert!(String::from_utf8_lossy(&err).starts_with("-:1:message.content[0].text github-pat [ERK:github-pat:"));
+
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json"], sample.input.as_bytes());
+        assert_eq!(code, Some(1), "{command} json: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{command} json stderr: {}", String::from_utf8_lossy(&err));
+        assert_no_transcript_secret(&out, &err, &sample.secrets, "transcript json");
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("summary is valid JSON");
+        assert_eq!(summary["source"], serde_json::Value::Null);
+        assert_eq!(summary["count"], 4);
+        let findings = summary["findings"].as_array().expect("findings array");
+        assert_eq!(findings.len(), 4);
+        for (finding, (line, field)) in findings.iter().zip(&sample.fields) {
+            assert_eq!(finding["line"].as_u64(), Some(u64::try_from(*line).expect("line fits u64")));
+            assert_eq!(finding["field"], *field);
+            assert_eq!(finding["kind"], "github-pat");
+            let placeholder = finding["placeholder"].as_str().expect("placeholder");
+            assert!(placeholder.starts_with("[ERK:github-pat:") && placeholder.ends_with(']'), "{placeholder}");
+            assert!(finding.get("label").is_none(), "builtin finding has no label");
+            assert!(finding.get("start").is_none() && finding.get("end").is_none(), "transcript findings use line/field");
+        }
+    }
+
+    // A file source is echoed escaped in the JSON summary, and a field path with quotes and
+    // backslashes stays valid JSON.
+    let dir = scratch("transcript-json");
+    let path = dir.join("a\"b\\c.jsonl");
+    let secret = transcript_token("jK8");
+    std::fs::write(&path, sample.input.as_bytes()).expect("write transcript");
+    let path_str = path.to_str().expect("utf-8 path");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json", path_str], b"");
+        assert_eq!(code, Some(1), "{command}: {}", String::from_utf8_lossy(&err));
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("summary is valid JSON");
+        assert_eq!(summary["source"], path_str);
+    }
+    let escaped_key = serde_json::json!({"weird\"key\\path": format!("token {secret}")});
+    let escaped_input = format!("{}\n", transcript_line(&escaped_key));
+    let (code, out, err) = run_erk(&["scan", "--transcript", "--json"], escaped_input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "escaped field path");
+    let summary: serde_json::Value = serde_json::from_slice(&out).expect("summary is valid JSON");
+    assert_eq!(summary["findings"][0]["field"], "weird\"key\\path");
+    assert_eq!(summary["count"], 1);
+
+    // Clean json summaries have count 0 and no findings, with exit 0.
+    let clean = "{\"type\":\"summary\",\"summary\":\"nothing\"}\n";
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json"], clean.as_bytes());
+        assert_eq!(code, Some(0), "{command} clean json: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{command} clean json stderr: {}", String::from_utf8_lossy(&err));
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("clean summary is valid JSON");
+        assert_eq!(summary["source"], serde_json::Value::Null);
+        assert_eq!(summary["count"], 0);
+        assert_eq!(summary["findings"], serde_json::json!([]));
+    }
+}
+
+#[test]
+fn transcript_redaction_is_idempotent_and_second_scan_is_clean() {
+    let sample = transcript_sample();
+    let (code, once, err) = run_erk(&["redact", "--transcript"], sample.input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let (code, twice, err2) = run_erk(&["redact", "--transcript"], &once);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err2));
+    assert_eq!(twice, once, "redacting redacted transcript changes nothing");
+    assert!(err2.is_empty(), "second redact stderr: {}", String::from_utf8_lossy(&err2));
+    let (code, out, err) = run_erk(&["scan", "--transcript"], &once);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "second scan is clean: {}", String::from_utf8_lossy(&out));
+}
+
+#[test]
+fn transcript_errors_fail_closed_and_name_only_path_and_line() {
+    let secret = transcript_token("lM9");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript"], b"");
+        assert_eq!(code, Some(0), "{command} empty: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty() && err.is_empty(), "{command} empty wrote output");
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json"], b"");
+        assert_eq!(code, Some(0), "{command} empty json: {}", String::from_utf8_lossy(&err));
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("empty summary is valid JSON");
+        assert_eq!(summary["count"], 0);
+        assert_eq!(summary["findings"], serde_json::json!([]));
+        assert!(err.is_empty(), "{command} empty json stderr: {}", String::from_utf8_lossy(&err));
+    }
+
+    let marker = "not-a-secret-marker";
+    let malformed = format!(
+        "{{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{secret}\"}}]}}}}\n{{\"type\":\"assistant\",\"text\":\"{marker} {secret}\"\n{{\"type\":\"summary\",\"summary\":\"ok\"}}\n"
+    );
+    for command in ["scan", "redact"] {
+        for extra in [&[][..], &["--json"][..]] {
+            let mut args = vec![command, "--transcript"];
+            args.extend_from_slice(extra);
+            let (code, out, err) = run_erk(&args, malformed.as_bytes());
+            assert_eq!(code, Some(2), "{command} {extra:?}: stderr {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{command} {extra:?}: stdout on parse error: {}", String::from_utf8_lossy(&out));
+            let stderr = String::from_utf8_lossy(&err);
+            assert!(stderr.contains("line 2"), "{command} {extra:?}: stderr names line 2: {stderr}");
+            assert!(!stderr.contains(marker), "{command} {extra:?}: stderr quoted content: {stderr}");
+            assert_no_secret_in_output(&out, &err, &secret, "malformed transcript");
+        }
+    }
+    let dir = scratch("transcript-errors");
+    let bad_path = dir.join("bad.jsonl");
+    std::fs::write(&bad_path, &malformed).expect("write malformed transcript");
+    let bad_str = bad_path.to_str().expect("utf-8 path");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript", bad_str], b"");
+        assert_eq!(code, Some(2), "{command} file: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} file wrote stdout on error");
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains(bad_str) && stderr.contains("line 2"), "{command} file error: {stderr}");
+        assert!(!stderr.contains(marker), "{command} file error quoted content: {stderr}");
+        assert_no_secret_in_output(&out, &err, &secret, "malformed transcript file");
+    }
+
+    let mut invalid_utf8 = format!("{{\"type\":\"user\",\"text\":\"{secret}\"}}\n{{\"type\":\"user\",\"text\":\"").into_bytes();
+    invalid_utf8.extend_from_slice(secret.as_bytes());
+    invalid_utf8.push(0xff);
+    invalid_utf8.extend_from_slice(b"\"}\n");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript"], &invalid_utf8);
+        assert_eq!(code, Some(2), "{command} invalid UTF-8: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on invalid UTF-8: {}", String::from_utf8_lossy(&out));
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains("line 2"), "{command} invalid UTF-8 names line 2: {stderr}");
+        assert!(!stderr.contains("user") && !stderr.contains(secret.as_str()), "{command} invalid UTF-8 quoted content: {stderr}");
+        assert_no_secret_in_output(&out, &err, &secret, "invalid UTF-8 transcript");
+    }
+}
+
+#[test]
+fn transcript_matches_known_secrets_with_state_dir_and_fails_closed_on_store_errors() {
+    let dir = known_scratch("transcript-known");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("tx");
+    let label = "transcript-label";
+    let env = [("ERK_E2E_KNOWN_TRANSCRIPT", secret.as_str())];
+    let (code, _, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_TRANSCRIPT", "--label", label], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&[], &err, &secret, "known add");
+
+    let line = serde_json::json!({
+        "type": "user",
+        "message": {"role": "user", "content": [{"type": "text", "text": format!("use {secret} now")}]},
+    });
+    let input = format!("{}\n", transcript_line(&line));
+    let field = "message.content[0].text";
+
+    let (code, out, err) = run_erk_env(&["scan", "--transcript", "--state-dir", state], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    let prefix = format!("-:1:{field} known [ERK:known:");
+    assert!(text.starts_with(&prefix), "scan known: {text}");
+    assert!(text.contains(&format!("] label {label}\n")), "label in report: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "transcript scan known");
+
+    let (code, out, err) = run_erk_env(&["redact", "--transcript", "--state-dir", state], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("redacted line is JSON");
+    let redacted = parsed["message"]["content"][0]["text"].as_str().expect("text");
+    assert!(redacted.starts_with("use [ERK:known:") && redacted.ends_with("] now"), "{redacted}");
+    assert!(!String::from_utf8_lossy(&out).contains(label), "label stays out of redacted output");
+    let err_text = String::from_utf8_lossy(&err);
+    assert!(err_text.starts_with(&prefix), "redact known report: {err_text}");
+    assert!(err_text.contains(&format!("] label {label}\n")), "label in stderr report: {err_text}");
+    assert_no_secret_in_output(&out, &err, &secret, "transcript redact known");
+
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env(&[command, "--transcript", "--json", "--state-dir", state], input.as_bytes(), &[]);
+        assert_eq!(code, Some(1), "{command} known json: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{command} known json stderr: {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, "transcript known json");
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("summary is valid JSON");
+        assert_eq!(summary["count"], 1);
+        let finding = &summary["findings"][0];
+        assert_eq!(finding["line"], 1);
+        assert_eq!(finding["field"], field);
+        assert_eq!(finding["kind"], "known");
+        assert!(finding["placeholder"].as_str().is_some_and(|p| p.starts_with("[ERK:known:")));
+        assert_eq!(finding["label"], label);
+    }
+
+    let absent = dir.join("absent-state");
+    let absent_str = absent.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["scan", "--transcript", "--state-dir", absent_str], input.as_bytes(), &[]);
+    assert_eq!(code, Some(0), "known-only phrase without store: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "no built-in hit without store: {}", String::from_utf8_lossy(&out));
+    assert!(!absent.exists(), "transcript mode must not create the state directory");
+
+    let key_path = dir.join("key");
+    let key_bytes = std::fs::read(&key_path).expect("read key");
+    std::fs::remove_file(&key_path).expect("remove key");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env(&[command, "--transcript", "--state-dir", state], input.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{command} missing key: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on for missing key");
+        assert!(!err.is_empty(), "{command} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "transcript missing key");
+        assert!(!key_path.exists(), "{command} created a new key instead of failing closed");
+    }
+    std::fs::write(&key_path, &key_bytes).expect("restore key");
+    std::fs::write(dir.join("known.json"), b"not json").expect("write malformed store");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env(&[command, "--transcript", "--state-dir", state], input.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{command} malformed store: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on malformed store");
+        assert!(!err.is_empty(), "{command} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "transcript malformed store");
+        assert!(!String::from_utf8_lossy(&err).contains("not json"), "stderr quoted the store");
+    }
+}
+
+#[test]
+fn transcript_redacts_object_keys_and_reports_safe_paths() {
+    let secret = transcript_token("nP0");
+    let line = serde_json::json!({format!("env {secret}"): "keep-me", "other": "plain"});
+    let input = format!("{}\n", transcript_line(&line));
+    let (code, out, err) = run_erk(&["redact", "--transcript"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "transcript key redaction");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("redacted key line is JSON");
+    let object = parsed.as_object().expect("object");
+    assert_eq!(object.len(), 2, "all fields kept: {object:?}");
+    assert_eq!(object["other"], "plain");
+    let mut redacted_key = false;
+    for (key, value) in object {
+        assert!(!key.contains(&secret), "secret leaked in key: {key}");
+        if key.starts_with("env [ERK:github-pat:") && key.ends_with(']') {
+            assert_eq!(value, "keep-me");
+            redacted_key = true;
+        }
+    }
+    assert!(redacted_key, "redacted key missing: {object:?}");
+
+    let (code, out, err) = run_erk(&["scan", "--transcript"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("-:1:env [ERK:github-pat:") && text.contains(" github-pat [ERK:github-pat:"), "scan key: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "transcript key scan");
+
+    // A literal placeholder-like key and a hit value keep every field in valid JSON.
+    let literal = "[ERK:github-pat:0123abcd]";
+    let line = serde_json::json!({literal: "literal", "value": format!("echo {secret}"), "count": 2});
+    let input = format!("{}\n", transcript_line(&line));
+    let (code, out, err) = run_erk(&["redact", "--transcript"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "transcript literal placeholder key");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("line is JSON");
+    assert_eq!(parsed[literal], "literal");
+    assert_eq!(parsed["count"], 2);
+    assert!(parsed["value"].as_str().is_some_and(|v| v.starts_with("echo [ERK:github-pat:")));
+}
+
+#[test]
+fn scan_and_redact_help_document_transcript_behavior_and_best_effort_limit() {
+    for command in ["scan", "redact"] {
+        let (code, out, _) = run_erk(&[command, "--help"], b"");
+        assert_eq!(code, Some(0), "{command} --help");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("--transcript"), "{command} help mentions --transcript: {text}");
+        assert!(text.contains("best effort, not a guarantee"), "{command} help best effort: {text}");
+        assert!(text.contains('0') && text.contains('1') && text.contains('2'), "{command} help exit codes: {text}");
+    }
+}
