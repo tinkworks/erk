@@ -307,7 +307,7 @@ mod tests {
             // The sink offers no `clear`, `retain`, `truncate` or `pop`; the best it can do is
             // push, or push past the limit.
             hits.push(0..1);
-            while !hits.is_full() {
+            while !hits.overflowed() {
                 hits.push(0..1);
             }
         }

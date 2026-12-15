@@ -33,13 +33,10 @@ impl Hits {
         }
     }
 
-    /// True once the scan's hit limit is reached: further pushes fail the scan, so a detector may
-    /// stop early.
-    pub fn is_full(&self) -> bool {
-        self.ranges.len() >= self.capacity
-    }
-
-    pub(crate) fn overflowed(&self) -> bool {
+    /// True once a [`push`](Self::push) was refused for the scan's hit limit: the scan then fails, so
+    /// a detector may stop. It must not stop before: the limit being reached is not an overflow, and
+    /// a detector that stopped there would leave its remaining secrets unredacted in an `Ok` scan.
+    pub fn overflowed(&self) -> bool {
         self.overflowed
     }
 
@@ -62,5 +59,5 @@ pub trait Detector: Send + Sync {
 
 /// The detectors [`Scanner::default`](crate::Scanner) runs, one per line.
 pub fn builtin() -> Vec<Box<dyn Detector>> {
-    Vec::new()
+    crate::formats::detectors()
 }
