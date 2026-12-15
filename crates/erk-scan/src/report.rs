@@ -67,8 +67,10 @@ impl fmt::Display for Kind {
 /// The text that replaces a secret in the output, such as `[ERK:github-pat:3f9a0c21]`: the
 /// finding's [`Kind`], then a digest of the secret (eight hex digits) under a key that lives as long
 /// as the [`Scanner`](crate::Scanner). The same secret gets the same placeholder in every scan of one
-/// scanner, and different secrets almost never share one. The digest reveals neither the secret's
-/// bytes nor its length, and every placeholder of a kind is as long as every other.
+/// scanner, and different secrets almost never share one. Without the scanner's key the digest
+/// reveals neither the secret's bytes nor its length, and every placeholder of a kind is as long as
+/// every other. Within one scanner it links equal secrets and lets anyone who can scan text with it
+/// confirm a guess, so do not share a long-lived scanner across users.
 ///
 /// Only this crate makes one.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

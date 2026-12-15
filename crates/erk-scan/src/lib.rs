@@ -22,9 +22,11 @@
 //!   from the input, so no part of a secret can reach the report.
 //! - **A placeholder** is `[ERK:<kind>:<digest>]`, such as `[ERK:github-pat:3f9a0c21]`: the kind,
 //!   then eight hex digits of a keyed digest of the secret. The key is random, drawn when the
-//!   [`Scanner`] is built and never shown, so the digest reveals neither the secret nor its length
-//!   (every placeholder of a kind is as long), and cannot be used to test a guess. One scanner is
-//!   one run: the same secret gets the same placeholder in every scan of it, and two different
+//!   [`Scanner`] is built and never shown, so without it the digest reveals neither the secret nor
+//!   its length (every placeholder of a kind is as long). Within one scanner the digest links equal
+//!   secrets, and anyone who can scan chosen text with that scanner and see the output can confirm
+//!   a guess: do not share one long-lived [`Scanner`] across users or trust boundaries, but use a
+//!   new one per run or per user. One scanner is one run: the same secret gets the same placeholder in every scan of it, and two different
 //!   secrets share a digest with odds of 1 in 2^32 (some two of 1,000 different secrets, about 1 in
 //!   8,600). The detectors never read a placeholder as a secret, so redacting twice changes nothing.
 //! - **Overlapping hits** become one finding covering their union, with the kind of the hit that

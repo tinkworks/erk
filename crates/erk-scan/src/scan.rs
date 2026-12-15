@@ -21,11 +21,15 @@ pub struct Scan {
     pub report: Report,
 }
 
-/// A set of detectors and the limits they run under. Build one and reuse it; scanning takes `&self`.
+/// A set of detectors and the limits they run under. Scanning takes `&self`, so one scanner can
+/// serve every scan of a run.
 ///
 /// A scanner is one run: it draws a random key when it is built, and the digest in each
 /// [`Placeholder`](crate::Placeholder) is keyed with it. So a secret gets the same placeholder in
-/// every scan of one scanner, and a different one from another scanner.
+/// every scan of one scanner, and a different one from another scanner. Within one scanner, anyone
+/// who can scan text of their choice and see the output can confirm a guess of a secret by its
+/// digest, so build a new scanner per run or per user; do not share a long-lived one across users or
+/// trust boundaries.
 pub struct Scanner {
     detectors: Vec<Box<dyn Detector>>,
     limits: Limits,
@@ -757,6 +761,17 @@ mod tests {
                     let lengths = |scan: &Scan| scan.report.findings().iter().map(|f| f.placeholder().as_str().len()).collect::<Vec<_>>();
                     prop_assert_eq!(lengths(a), lengths(b));
                     prop_assert_eq!(a.redacted.len(), b.redacted.len());
+                    // Different secrets at one position get different digests (but for 1 in 2^32),
+                    // and a placeholder holds no 8 bytes of its secret.
+                    for ((fa, fb), range) in a.report.findings().iter().zip(b.report.findings()).map(|p| (p, p.0.range())) {
+                        prop_assert_ne!(fa.placeholder(), fb.placeholder());
+                        for (finding, text) in [(fa, &input), (fb, &flipped)] {
+                            let placeholder = finding.placeholder().as_str().as_bytes();
+                            let secret = &text[range.clone()];
+                            prop_assert!(secret.len() < 8 || !contains(placeholder, &secret[..8]));
+                            prop_assert!(secret.len() < 8 || !secret.windows(8).any(|w| contains(placeholder, w)));
+                        }
+                    }
                 } else {
                     prop_assert_eq!(a.is_ok(), b.is_ok());
                 }

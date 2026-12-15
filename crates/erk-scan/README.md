@@ -12,13 +12,17 @@ unchanged, and a pattern can match text that is not a secret. Read what it repor
 A placeholder is `[ERK:<kind>:<digest>]`: the kind of secret, then 8 lowercase hex digits that name
 the secret without revealing it.
 
-- **The same secret, the same placeholder, in one run.** A run is one `Scanner`: build it once and
-  reuse it. The digest is keyed with a random 128-bit key the scanner draws when it is built and
-  never shows (SipHash, through std's `RandomState`), cut to 32 bits. Another scanner draws
-  another key, so the same secret gets another placeholder there.
-- **It reveals nothing but the kind.** Without the key a digest says nothing of the secret's
-  bytes, and cannot be used to check a guess; every placeholder of a kind is as long as any other,
-  so it does not tell the secret's length either.
+- **The same secret, the same placeholder, in one run.** A run is one `Scanner`: one per run, or
+  per user, not one for the life of a process. The digest is keyed with a random 128-bit key the
+  scanner draws when it is built and never shows (SipHash, through std's `RandomState`), cut to 32
+  bits. Another scanner draws another key, so the same secret gets another placeholder there.
+- **Without the key, it reveals nothing but the kind.** A digest says nothing of the secret's
+  bytes, and every placeholder of a kind is as long as any other, so it does not tell the secret's
+  length either.
+- **Within one scanner, it links equal secrets and confirms a guess.** The digest depends only on
+  the secret's bytes, so anyone who can scan text of their choice with the same `Scanner` and see
+  the output can check a guess: scan the guess and compare digests. Do not share one long-lived
+  `Scanner` across users or trust boundaries; use a new one per run or per user.
 - **Different secrets almost never share one.** Two different secrets get the same digest with
   odds of 1 in 2^32. Among `n` different secrets in one run, some two share one with odds of about
   `n² / 2^33`: 1 in 8,600 for 1,000 secrets, 1 in 86 for 10,000. A shared digest only makes two
