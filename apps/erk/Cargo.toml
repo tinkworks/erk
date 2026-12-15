@@ -23,6 +23,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 erk-core.workspace = true
+erk-scan.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

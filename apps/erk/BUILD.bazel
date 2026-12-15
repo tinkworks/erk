@@ -15,6 +15,7 @@ rust_binary(
     visibility = ["//visibility:public"],
     deps = all_crate_deps(normal = True) + [
         "//crates/erk-core",
+        "//crates/erk-scan",
     ],
 )
 
