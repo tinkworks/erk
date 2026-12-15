@@ -18,6 +18,7 @@ check rust=false docs/diagram.svg
 check rust=true docs/evals.md docs/verification/JobLease.md
 check rust=false CHANGELOG.md LICENSE-MIT
 check rust=true CONTRIBUTING.md
+check rust=true SECURITY.md
 check rust=false .github/workflows/audit.yml .github/workflows/new.yml
 check rust=true .github/workflows/release.yml
 check rust=false scripts/ci/vm.py scripts/ci/vm.test.sh ci/vm/provision.sh

@@ -4,19 +4,20 @@ use std::collections::BTreeMap;
 use std::ops::Range;
 use std::path::PathBuf;
 
-use erk_scan::{ScanError, Scanner};
+use erk_scan::{Detector, ScanError, Scanner};
 use serde::{Deserialize, Serialize};
 
 use crate::corpus::Positive;
 
 /// Counts for one detector (or, for `overall`, for all of them).
 ///
-/// A finding that overlaps a labeled secret counts for the detector the label expects, whichever
-/// detector named it: a context detector (`secret-assignment`) may take a span from the specific
-/// one (`github-pat`), and the secret is caught either way. So a detector's row is "of the secrets
-/// labeled for it, how many were caught", and the specific detector's own recall is not separable.
+/// A detector's `detected` counts only hits that detector produced itself: each labeled secret is
+/// scanned by that detector alone, so another detector (a context one may take the span from the
+/// specific one) cannot hide a broken detector. `overall.detected` is the any-detector recall: the
+/// labeled secrets the full scanner's findings overlap.
 ///
-/// - `positives`: labeled secrets of this kind. `detected`: those a finding of any kind overlaps.
+/// - `positives`: labeled secrets of this kind. `detected`: those the detector of this kind alone
+///   finds (for `overall`, those any detector finds).
 /// - `true_findings`: findings that overlap a secret labeled with this kind.
 ///   `false_findings`: findings named with this kind that overlap no labeled secret, in a
 ///   positive's surroundings or in ordinary text.
@@ -57,8 +58,15 @@ fn bump(n: &mut u64) {
     *n = n.saturating_add(1);
 }
 
-/// Scans every positive and every negative with `scanner`.
-pub fn evaluate(scanner: &Scanner, positives: &[Positive], negatives: &[(PathBuf, Vec<u8>)]) -> Result<Results, ScanError> {
+/// Scans every positive and every negative with the detectors `make` returns. It is called for the
+/// full scanner and once per labeled kind, which runs with only that kind's detectors.
+pub fn evaluate(
+    make: &dyn Fn() -> Vec<Box<dyn Detector>>,
+    positives: &[Positive],
+    negatives: &[(PathBuf, Vec<u8>)],
+) -> Result<Results, ScanError> {
+    let scanner = Scanner::new(make());
+    let mut alone: BTreeMap<&str, Scanner> = BTreeMap::new();
     let mut r = Results::default();
     for p in positives {
         let scan = scanner.scan(&p.text)?;
@@ -67,8 +75,13 @@ pub fn evaluate(scanner: &Scanner, positives: &[Positive], negatives: &[(PathBuf
         bump(&mut r.overall.positives);
         let on_secret = |f: &erk_scan::Finding| overlaps(&f.range(), &p.secret);
         if scan.report.findings().iter().any(on_secret) {
-            bump(&mut r.detectors.entry(p.kind.clone()).or_default().detected);
             bump(&mut r.overall.detected);
+        }
+        let own = alone
+            .entry(p.kind.as_str())
+            .or_insert_with(|| Scanner::new(make().into_iter().filter(|d| d.kind().name() == p.kind).collect()));
+        if own.scan(&p.text)?.report.findings().iter().any(on_secret) {
+            bump(&mut r.detectors.entry(p.kind.clone()).or_default().detected);
         }
         for f in scan.report.findings() {
             if on_secret(f) {
@@ -169,8 +182,17 @@ mod tests {
         Positive { kind: kind.into(), text: text.as_bytes().to_vec(), secret }
     }
 
-    fn scanner(kind: Kind) -> Scanner {
-        Scanner::new(vec![Box::new(Ghp(kind))])
+    /// Never finds anything: a detector that broke.
+    struct Broken(Kind);
+    impl Detector for Broken {
+        fn kind(&self) -> Kind {
+            self.0
+        }
+        fn detect(&self, _: &[u8], _: &mut Hits) {}
+    }
+
+    fn ghp(kind: Kind) -> Vec<Box<dyn Detector>> {
+        vec![Box::new(Ghp(kind))]
     }
 
     #[test]
@@ -183,7 +205,7 @@ mod tests {
         ];
         let negatives =
             [(PathBuf::from("a.md"), b"nothing here".to_vec()), (PathBuf::from("b.md"), b"ghp_12345678 is not a secret".to_vec())];
-        let r = evaluate(&scanner(Kind::of::<Pat>()), &positives, &negatives).expect("valid");
+        let r = evaluate(&|| ghp(Kind::of::<Pat>()), &positives, &negatives).expect("valid");
         let want = Counts { positives: 3, detected: 1, true_findings: 1, false_findings: 2 };
         assert_eq!(r.detectors["test-pat"], want);
         assert_eq!(r.overall, want);
@@ -191,20 +213,35 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_of_another_kind_on_the_secret_is_the_labeled_detectors_hit() {
-        // A context detector names the finding, as secret-assignment does for a github-pat.
+    fn a_finding_of_another_kind_on_the_secret_is_not_the_labeled_detectors_hit() {
+        // A context detector names the finding, as secret-assignment does for a github-pat: the
+        // secret is caught overall, but the labeled detector has no hit of its own.
         let positives = [positive("test-pat", "t=ghp_abcdefgh", 2..14)];
-        let r = evaluate(&scanner(Kind::of::<Other>()), &positives, &[]).expect("valid");
-        let want = Counts { positives: 1, detected: 1, true_findings: 1, false_findings: 0 };
-        assert_eq!(r.detectors["test-pat"], want);
-        assert_eq!(r.overall, want);
+        let r = evaluate(&|| ghp(Kind::of::<Other>()), &positives, &[]).expect("valid");
+        assert_eq!(r.detectors["test-pat"], Counts { positives: 1, detected: 0, true_findings: 1, false_findings: 0 });
+        assert_eq!(r.overall, Counts { positives: 1, detected: 1, true_findings: 1, false_findings: 0 });
         assert!(!r.detectors.contains_key("test-other"), "no row for a kind that only ever named a labeled secret");
+    }
+
+    #[test]
+    fn a_broken_detector_shows_zero_recall_even_when_another_catches_the_secret() {
+        let positives = [positive("test-pat", "t=ghp_abcdefgh", 2..14)];
+        let both = |broken: bool| -> Vec<Box<dyn Detector>> {
+            let first: Box<dyn Detector> = if broken { Box::new(Broken(Kind::of::<Pat>())) } else { Box::new(Ghp(Kind::of::<Pat>())) };
+            vec![first, Box::new(Ghp(Kind::of::<Other>()))]
+        };
+        let healthy = evaluate(&|| both(false), &positives, &[]).expect("valid");
+        assert_eq!(healthy.detectors["test-pat"].detected, 1);
+        let broken = evaluate(&|| both(true), &positives, &[]).expect("valid");
+        assert_eq!(broken.detectors["test-pat"].detected, 0, "per-detector recall counts only its own hits");
+        assert_eq!(broken.overall.detected, 1, "the any-detector recall still sees the other detector");
+        assert!(render(&broken).contains("0.0%"));
     }
 
     #[test]
     fn a_finding_of_another_kind_off_the_secret_is_that_kinds_false_finding() {
         let positives = [positive("test-pat", "ghp_abcdefgh t=zzz_abcdefgh", 15..27)];
-        let r = evaluate(&scanner(Kind::of::<Other>()), &positives, &[]).expect("valid");
+        let r = evaluate(&|| ghp(Kind::of::<Other>()), &positives, &[]).expect("valid");
         assert_eq!(r.detectors["test-pat"], Counts { positives: 1, ..Counts::default() });
         assert_eq!(r.detectors["test-other"], Counts { false_findings: 1, ..Counts::default() });
     }
@@ -212,14 +249,14 @@ mod tests {
     #[test]
     fn no_detectors_find_nothing() {
         let positives = [positive("test-pat", "t=ghp_abcdefgh", 2..14)];
-        let r = evaluate(&Scanner::new(Vec::new()), &positives, &[]).expect("valid");
+        let r = evaluate(&Vec::new, &positives, &[]).expect("valid");
         assert_eq!(r.overall, Counts { positives: 1, ..Counts::default() });
     }
 
     #[test]
     fn renders_rates() {
         let positives = [positive("test-pat", "t=ghp_abcdefgh", 2..14), positive("test-pat", "none", 0..4)];
-        let r = evaluate(&scanner(Kind::of::<Pat>()), &positives, &[]).expect("valid");
+        let r = evaluate(&|| ghp(Kind::of::<Pat>()), &positives, &[]).expect("valid");
         let text = render(&r);
         assert!(text.contains("test-pat"));
         assert!(text.contains("50.0%"));

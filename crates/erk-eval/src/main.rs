@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use erk_eval::baseline::{Baseline, Verdict, compare};
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
-use erk_scan::Scanner;
+use erk_scan::builtin;
 
 const SPECS: &str = "crates/erk-eval/corpus/seed.jsonl";
 const BASELINE: &str = "docs/evals-baseline.json";
@@ -29,7 +29,7 @@ fn measure(root: &std::path::Path) -> Result<Results, String> {
     let specs = fs::read_to_string(root.join(SPECS)).map_err(|e| format!("{SPECS}: {e}"))?;
     let positives = generate(&parse_specs(&specs).map_err(|e| e.to_string())?, SEED);
     let negatives = read_negatives(root).map_err(|e| e.to_string())?;
-    evaluate(&Scanner::default(), &positives, &negatives).map_err(|e| e.to_string())
+    evaluate(&builtin, &positives, &negatives).map_err(|e| e.to_string())
 }
 
 fn run() -> Result<bool, String> {

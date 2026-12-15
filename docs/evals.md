@@ -2,7 +2,7 @@
 
 `make eval` runs erk's scanner over a corpus and prints, per detector and overall:
 
-- **recall**: of the secrets labeled for a detector, the share any finding covered;
+- **recall**: of the secrets labeled for a detector, the share that detector finds on its own (each is scanned with that detector alone, so another detector cannot hide a broken one); the `overall` row is the any-detector recall;
 - **precision**: of the findings counted for a detector, the share that were on a labeled secret;
 - **false positives per MB**: findings in ordinary text, per megabyte of it.
 
@@ -34,10 +34,8 @@ formats, not that erk finds secrets in real text.
   synthetic, never a real key, and are not written anywhere: the repository holds prefixes and
   lengths only, so nothing in it looks like a leaked key to a secret scanner. The generator is
   seeded, so every run makes the same ones. A positive is *found* when a finding overlaps the
-  secret's byte range, and the finding counts for the detector the label expects, whatever
-  detector named it: a context detector such as `secret-assignment` may name a `github-pat` secret,
-  and the secret is caught all the same, so the specific detector's recall does not fall. A finding
-  that is not on a labeled secret counts against the detector that named it.
+  secret's byte range: by the labeled detector alone for its own row, by any detector for `overall`.
+  A finding that is not on a labeled secret counts against the detector that named it.
 - **Negatives** are the repository's own prose and code: the top-level docs, `docs/`, crate
   READMEs, and the Rust sources, except `erk-scan` and `erk-eval`, whose tests and specs hold
   secret-shaped strings on purpose. Every finding in them is a false positive. Every finding in a

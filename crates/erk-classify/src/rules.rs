@@ -285,6 +285,7 @@ mod tests {
         check("rust=true", &["docs/verification/notes.md"]);
         check("rust=false", &["CHANGELOG.md", "LICENSE-MIT"]);
         check("rust=true", &["CONTRIBUTING.md"]);
+        check("rust=true", &["SECURITY.md"]); // the eval reads it as ordinary text
         check("rust=false", &[".github/workflows/audit.yml", ".github/workflows/new.yml"]);
         check("rust=true", &[".github/workflows/release.yml"]);
         check("rust=false", &["scripts/ci/vm.py", "scripts/ci/vm.test.sh", "ci/vm/provision.sh"]);
