@@ -147,6 +147,7 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 - `crates/erk-classify` — CI change classifier (the path rules of `ci/paths.txt`, shared with `changes.sh` and `prepush.sh`; a test keeps the matchers in step), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`), and of an strace log of a test run (`trace.rs`, `reads.yml` on main).
 - `crates/erk-scan` — the scanner and redaction core: `Scanner::scan` (bytes in, redacted bytes and a `Report` out), `Detector`, `Limits`, `ScanError`; `formats.rs` holds the provider-key detectors and `context.rs` the context ones (key=value, headers, URLs, connection strings), both listed in the crate README. No I/O, no async.
 - `crates/erk-eval` — the eval: recall and precision per detector and false positives per MB over the corpus (`corpus/seed.jsonl`), compared with `docs/evals-baseline.json`; `make eval` (docs/evals.md).
+- `crates/erk-store` — known-secret store: add, remove and list labels; holds keyed hashes only, key in its own 0600 file (docs/known-secrets.md).
 - `apps/erk` — CLI (`inspect`, `scan`, `redact`); one module per subcommand under `src/cmd/`.
 - `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).
 - `scripts/prepush.sh` — the pre-push gate: CI's commands for what changed (hook: `make hooks`).

@@ -13,6 +13,10 @@ publish.workspace = true
 [lib]
 doctest = false
 
+[dependencies]
+ring.workspace = true
+serde.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
 tear-pbt.workspace = true

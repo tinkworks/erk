@@ -137,8 +137,21 @@ dependencies = [
 name = "erk-scan"
 version = "0.1.0"
 dependencies = [
+ "ring",
+ "serde",
  "serde_json",
  "tear-pbt",
+]
+
+[[package]]
+name = "erk-store"
+version = "0.1.0"
+dependencies = [
+ "erk-scan",
+ "erk-testkit",
+ "ring",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
