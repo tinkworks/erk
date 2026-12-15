@@ -55,7 +55,7 @@ impl Scanner {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
         let mut hits: Vec<Hit> = Vec::new();
-        // The union of the hits so far: a later hit inside it takes no slot of the limit.
+        // The outermost hits so far: a later hit inside one of them takes no slot of the limit.
         let mut covered: Vec<Range<usize>> = Vec::new();
         for detector in &self.detectors {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
@@ -77,7 +77,7 @@ impl Scanner {
                 hits.push(Hit { kind, range });
             }
             if added {
-                covered = union(covered);
+                covered = outermost(covered);
             }
         }
         let findings = merge(hits);
@@ -106,17 +106,20 @@ fn widen_to_chars(input: &[u8], range: std::ops::Range<usize>) -> std::ops::Rang
     start..end
 }
 
-/// Sorts `ranges` and folds each overlapping run into one range.
-fn union(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    ranges.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+/// The ranges of `ranges` that lie inside no other, sorted: their starts and their ends both rise.
+/// Ranges are kept whole, never joined, so a range lies inside one of `ranges` exactly when it lies
+/// inside the last of these that starts at or before it. A hit inside a single earlier hit is folded
+/// into that hit's finding, kind included, whether it is kept or not; a hit that only two earlier
+/// hits cover together, touching or overlapping, can join them into one finding, so it is kept.
+fn outermost(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
+    let mut kept: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
-        match merged.last_mut() {
-            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
-            _ => merged.push(range),
+        if kept.last().is_none_or(|last| range.end > last.end) {
+            kept.push(range);
         }
     }
-    merged
+    kept
 }
 
 /// Sorts hits by start (longest first on a tie) and folds each overlapping run into one finding
@@ -162,7 +165,13 @@ mod tests {
         const NAME: &'static str = "other";
     }
 
+    struct ThirdName;
+    impl KindName for ThirdName {
+        const NAME: &'static str = "third";
+    }
+
     const TEST_SECRET: Kind = Kind::of::<TestSecretName>();
+    const THIRD: Kind = Kind::of::<ThirdName>();
     const OTHER: Kind = Kind::of::<OtherName>();
 
     /// Finds every occurrence of a fixed needle.
@@ -373,6 +382,28 @@ mod tests {
     }
 
     #[test]
+    fn a_hit_that_only_several_earlier_hits_cover_together_is_kept_and_takes_a_slot() {
+        let limited = |ranges: &[(Kind, Range<usize>)], max_hits| {
+            fixed(ranges).with_limits(Limits { max_hits, ..Limits::default() }).scan(b"abcdefghij")
+        };
+        // `0..4` and `4..8` touch and stay two findings; `2..6` is inside neither and joins them.
+        let spanning = [(TEST_SECRET, 0..4), (TEST_SECRET, 4..8), (OTHER, 2..6)];
+        let scan = limited(&spanning, 3).expect("scans");
+        assert_eq!(scan.report.findings(), [Finding::new(TEST_SECRET, 0..8)]);
+        assert_eq!(scan.redacted, b"[ERK:test-secret]ij");
+        assert_eq!(limited(&spanning, 2), Err(ScanError::TooManyHits { limit: 2 }));
+        // Overlapping earlier hits: `1..5` is inside `0..6`, their union, but inside neither.
+        let overlapping = [(TEST_SECRET, 0..4), (TEST_SECRET, 2..6), (OTHER, 1..5)];
+        assert_eq!(limited(&overlapping, 3).map(|scan| scan.report.findings().to_vec()), Ok(vec![Finding::new(TEST_SECRET, 0..6)]));
+        assert_eq!(limited(&overlapping, 2), Err(ScanError::TooManyHits { limit: 2 }));
+        // Inside one of two touching hits, from its start to its end: no slot, still two findings.
+        for inside in [4..8, 5..7, 0..4] {
+            let scan = limited(&[(TEST_SECRET, 0..4), (TEST_SECRET, 4..8), (OTHER, inside.clone())], 2).expect("scans");
+            assert_eq!(scan.redacted, b"[ERK:test-secret][ERK:test-secret]ij", "{inside:?}");
+        }
+    }
+
+    #[test]
     fn hits_past_the_limit_fail_closed_with_no_output() {
         let touching: Vec<_> = (0..6).map(|i| (TEST_SECRET, i..i + 1)).collect();
         let at = |max_hits| fixed(&touching).with_limits(Limits { max_hits, ..Limits::default() }).scan(b"abcdefgh");
@@ -459,6 +490,35 @@ mod tests {
                 }
                 expected.extend_from_slice(&input[at..]);
                 prop_assert_eq!(scan.redacted, expected);
+            })
+            .check();
+        }
+
+        /// Dropping a hit inside an earlier detector's hit changes nothing: the scan is what merging
+        /// every hit, none dropped, gives.
+        #[test]
+        fn a_hit_left_out_as_covered_changes_neither_the_output_nor_the_report() {
+            let three = gens::vec(gens::tuple((gens::usize_range(0..=24), gens::usize_range(0..=24), gens::usize_range(0..=2))), 0..=8);
+            property(three, |_cx, hits: Vec<(usize, usize, usize)>| {
+                let hits: Vec<(Kind, Range<usize>)> = hits.iter().map(|&(a, b, k)| ([TEST_SECRET, OTHER, THIRD][k], a..b)).collect();
+                let input = [b'x'; 24];
+                let Ok(scan) = fixed(&hits).scan(&input) else { return };
+                // `fixed` runs one detector per kind, in the order the kinds first appear.
+                let mut kinds: Vec<Kind> = Vec::new();
+                for (kind, _) in &hits {
+                    if !kinds.contains(kind) {
+                        kinds.push(*kind);
+                    }
+                }
+                let every: Vec<Hit> = kinds
+                    .iter()
+                    .flat_map(|&kind| {
+                        hits.iter().filter(move |(k, _)| *k == kind).map(|(kind, range)| Hit { kind: *kind, range: range.clone() })
+                    })
+                    .collect();
+                let findings = merge(every);
+                prop_assert_eq!(scan.report.findings(), findings.as_slice());
+                prop_assert_eq!(scan.redacted, redact(&input, &findings));
             })
             .check();
         }

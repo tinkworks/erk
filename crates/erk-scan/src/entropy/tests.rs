@@ -280,6 +280,37 @@ fn base64_of_a_pem_bundle_is_redacted_when_a_private_key_is_anywhere_in_it() {
 }
 
 #[test]
+fn base64_of_a_pem_block_neither_public_nor_private_is_read_decoded() {
+    // Under 512 bytes and over it, bare and after a certificate: redacted whole, as the block is
+    // caught in plain text.
+    for (seed, label, lines) in [
+        (160, "API KEY", 4),
+        (161, "API KEY", 20),
+        (162, "SECRET KEY", 4),
+        (163, "OPENSSH KEY", 4),
+        (164, "ENCRYPTED", 4),
+        (165, "PGP MESSAGE", 4),
+        (166, "OPENVPN STATIC KEY V1", 4),
+    ] {
+        let block = pem_block(seed, label, lines);
+        for text in [block.clone(), format!("{}{block}", pem_block(seed.wrapping_add(100), "CERTIFICATE", 20))] {
+            let encoded = base64(text.as_bytes());
+            check(&format!("  key: {encoded}\n"), &format!("  key: {R}\n"), &["high-entropy"]);
+            check(&format!("{{\"key\": \"{encoded}\"}}"), &format!("{{\"key\": \"{R}\"}}"), &["high-entropy"]);
+        }
+    }
+    // Decoded text with nothing random in it is no hit, and neither is base64 that stops decoding to
+    // text part way (here at `AAAA`, a NUL byte): only text decoded whole is read.
+    let words = "-----BEGIN API KEY-----\nthis holds no secret at all\n-----END API KEY-----\n";
+    clean(&format!("  key: {}\n", base64(words.as_bytes())));
+    let mut cut = base64(pem_block(167, "API KEY", 4).as_bytes()).into_bytes();
+    cut.truncate(200);
+    cut.extend_from_slice(b"AAAA");
+    let cut = String::from_utf8(cut).unwrap_or_default();
+    clean(&format!("  key: {cut}\n"));
+}
+
+#[test]
 fn base64_padding_is_redacted_with_the_token_and_an_assignment_is_not_padding() {
     let t = token(12, BASE64, 30);
     check(&format!("{t}==\n"), &format!("{R}\n"), &["high-entropy"]);
@@ -427,6 +458,11 @@ fn certificates_and_public_keys_are_no_hit() {
     let cert = base64(pem_block(75, "CERTIFICATE", 20).as_bytes());
     texts.push(format!("    client-certificate-data: {cert}\n"));
     texts.push(format!("  tls.crt: {}\n", base64(pem_block(76, "PUBLIC KEY", 3).as_bytes())));
+    // Public Diffie-Hellman and DSA parameters, bare and base64 as in an ingress `dhparam.pem` Secret.
+    for (label, seed) in ["DH PARAMETERS", "X9.42 DH PARAMETERS", "DSA PARAMETERS"].iter().zip(77..) {
+        texts.push(pem_block(seed, label, 8));
+        texts.push(format!("  dhparam.pem: {}\n", base64(pem_block(seed + 10, label, 8).as_bytes())));
+    }
     for text in texts {
         let (redacted, kinds) = scan_with(&Scanner::default(), &text);
         assert!(kinds.is_empty(), "{text:?}: {redacted:?}");
@@ -740,6 +776,16 @@ fn base64_of_pem_text_scans_in_linear_time() {
 }
 
 #[test]
+fn base64_of_pem_text_read_decoded_scans_in_linear_time() {
+    scales_linearly(&(base64(pem_block(83, "API KEY", 4).as_bytes()) + " "));
+}
+
+#[test]
+fn base64_of_pem_text_with_a_hit_in_it_scans_in_linear_time() {
+    scales_linearly(&(base64(format!("-----BEGIN API KEY-----\n{}\n", token(85, ALNUM, 40)).as_bytes()) + " "));
+}
+
+#[test]
 fn base64_pem_headers_scan_in_linear_time() {
     scales_linearly("LS0tLS1CRUdJTi");
     scales_linearly(&(base64(pem_block(81, "PRIVATE KEY", 12).as_bytes()) + " "));
@@ -835,6 +881,27 @@ mod props {
                 let twice = scanner.scan(&once.redacted).expect("scans");
                 prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
             }
+        })
+        .check();
+    }
+
+    /// Base64 of any mix of token bytes, separators and PEM lines after a PEM header, read decoded:
+    /// no panic, every hit a valid range, and redacting the output again changes nothing.
+    #[test]
+    fn base64_of_pem_text_scans_without_panicking_and_redacts_once() {
+        property(gens::vec(gens::usize_range(0..=PIECES.len().saturating_sub(1)), 0..=60), |_cx, pieces: Vec<usize>| {
+            let text: String = std::iter::once("-----BEGIN API KEY-----\n")
+                .chain(pieces.iter().map(|&i| PIECES.get(i).copied().unwrap_or_default()))
+                .collect();
+            let input = format!("k: {} {}", base64(text.as_bytes()), base64(text.as_bytes()).trim_end_matches('='));
+            let mut hits = Hits::new(usize::MAX);
+            Entropy::default().detect(input.as_bytes(), &mut hits);
+            for range in hits.into_ranges() {
+                prop_assert!(range.start < range.end && range.end <= input.len());
+            }
+            let once = entropy_only().scan(input.as_bytes()).expect("scans");
+            let twice = entropy_only().scan(&once.redacted).expect("scans");
+            prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
         })
         .check();
     }

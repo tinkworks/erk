@@ -252,7 +252,11 @@ test; each can also hide a secret of the same shape, which is the price:
   key is in it: after a certificate, after `EC PARAMETERS` (`openssl ecparam -genkey`) or after
   `Bag Attributes` (`openssl pkcs12 -nodes`). A token that starts with `LS0tLS1CRUdJTi`
   (`-----BEGIN`) or is over 512 bytes is decoded while it decodes to text, at most 64 KiB, and
-  searched for `PRIVATE KEY-----`.
+  searched for `PRIVATE KEY-----`. **Base64 of any other PEM text** that starts with
+  `LS0tLS1CRUdJTi` and decodes to text whole, within those 64 KiB, is read decoded as plain text
+  is, and redacted whole when that text has a hit: base64 of an `API KEY` block is caught as the
+  block is, while a certificate or public key in it is skipped as above. Longer base64 PEM text with
+  no private key in its first 64 KiB is left alone, and decoded text is not decoded again.
 - **URLs**: the host and path of a URL (`scheme://` up to `?` or `#`) are skipped, as they are full
   of IDs, but for a Telegram bot token in the path (`/bot<digits>:<token>`, redacted whole). Every
   query and fragment value is read like any other word, so `sig=` (an Azure SAS), `key=`, `code=`
