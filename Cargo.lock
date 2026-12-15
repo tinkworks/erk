@@ -90,6 +90,7 @@ dependencies = [
  "anyhow",
  "clap",
  "erk-core",
+ "erk-scan",
  "erk-testkit",
  "tokio",
 ]

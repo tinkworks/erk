@@ -1,4 +1,7 @@
 pub(crate) mod inspect;
+pub(crate) mod io;
+pub(crate) mod redact;
+pub(crate) mod scan;
 
 /// Parses `5s`, `250ms`, `2m` for clap.
 pub(crate) fn duration(s: &str) -> Result<std::time::Duration, String> {
