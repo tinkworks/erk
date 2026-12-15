@@ -4,10 +4,10 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-The scanner and the `scan` and `redact` commands below work on a file or on stdin. Streaming,
-matching your own known secrets and a release are not there yet. A failure to scan (an unreadable
-input, or an input over the scanner's limit) is reported on stderr with nothing written, so
-unscanned text never passes through these commands by mistake.
+The scanner, the `scan` and `redact` commands, and the `known` store commands below work.
+Streaming, matching enrolled known secrets during `scan`, and a release are not there yet. A
+failure to scan (an unreadable input, or an input over the scanner's limit) is reported on stderr
+with nothing written, so unscanned text never passes through these commands by mistake.
 
 erk will never be a guarantee. It is a best effort to find secrets, and a miss is possible.
 
@@ -34,6 +34,7 @@ It finds secrets by:
 | Command | What it does |
 | --- | --- |
 | `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
+| `erk known` | Enroll, list and remove your own known secrets, by keyed hashes only. |
 | `erk redact` | Redact a file or stdin and write the redacted text to stdout. |
 | `erk scan` | Report each secret in a file or stdin, without printing the text. |
 
@@ -56,6 +57,40 @@ ever prints a secret.
 Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
 found (for `redact` the redacted output is still written), and `2` on error, with the message
 on stderr and nothing on stdout.
+
+### Known secrets
+
+`erk known` enrolls your own secrets from the environment or a dotenv-style file and keeps only
+keyed hashes in a store; it never prints or stores a value in clear:
+
+```console
+erk known add --from-env MY_SECRET API_TOKEN
+erk known add --from-file secrets.env
+erk known list
+erk known remove MY_SECRET
+```
+
+`--from-env` takes one or more variable names; a missing variable is an error, and `--label`
+overrides the label only when there is a single variable. `--from-file` parses a dotenv-style file:
+blank lines and `#` comments are ignored, an optional `export ` prefix is allowed, values are split
+on the first `=` and surrounding whitespace and matching surrounding quotes are stripped (no
+interpolation; `\"` and `\\` are unescaped inside double quotes). A `--label` override needs
+exactly one entry. Values shorter than 16 bytes or longer than 4096 bytes are skipped and counted,
+never echoed. Labels are clear text, so do not put a secret in a label.
+
+The store is `<state-dir>/known.json` and its key is `<state-dir>/key`, created mode 0600 in a 0700
+directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand) selects the
+directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME` is set and non-empty, else
+`$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. The key is separate from the store
+and never leaves its file; lose it and the store is useless, so re-enroll from the sources.
+
+`add` prints the labels it added (skipped counts go to stderr), `list` prints sorted labels one per
+line, and `remove` prints the label it removed. `known` exits `0` on success, `1` when `remove`
+names an absent label (message on stderr), and `2` on error, with the message on stderr and nothing
+on stdout. No command prints or stores a secret in clear.
+
+erk is a best effort, not a guarantee: matching is exact bytes only, and a transformed, unenrolled
+or out-of-range secret is missed.
 
 ## Where it sits in the platform
 
