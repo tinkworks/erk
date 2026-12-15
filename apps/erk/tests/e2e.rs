@@ -310,7 +310,6 @@ fn a_test_named_like_a_release_test_without_the_harness_is_found() {
 // `set_version_` on a pull request that changes none of their inputs (`release_tests` in
 // scripts/ci/changes.sh): a release-script test takes one of those names, and no other test does.
 /// A fresh directory for one test, removed when it drops, on a failed assertion too (erk-testkit).
-#[cfg(unix)]
 fn scratch(name: &str) -> erk_testkit::Scratch {
     erk_testkit::Scratch::new(&format!("e2e-{name}"))
 }
@@ -2740,7 +2739,6 @@ fn assert_no_transcript_secret(out: &[u8], err: &[u8], secrets: &[String], conte
 }
 
 #[test]
-#[cfg(unix)]
 fn transcript_redact_redacts_nested_fields_keeps_structure_and_reports_line_and_field() {
     let sample = transcript_sample();
     let dir = scratch("transcript-redact");
@@ -2802,7 +2800,6 @@ fn transcript_redact_redacts_nested_fields_keeps_structure_and_reports_line_and_
 }
 
 #[test]
-#[cfg(unix)]
 fn transcript_scan_reports_line_and_field_and_clean_transcript_is_silent() {
     let sample = transcript_sample();
     let dir = scratch("transcript-scan");
