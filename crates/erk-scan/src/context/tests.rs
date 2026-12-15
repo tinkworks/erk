@@ -1058,12 +1058,21 @@ fn adversarial_connection_string_braces_and_quote_escapes_scan_in_linear_time() 
     scans_in_linear_time(&["Server=db;Pwd={", "Server=db;Pwd={a}}", "}}", "Server=db;Password=\"a\"\"", "\"\"", "host=db password=ab\\"]);
 }
 
+// The adversarial inputs are split over several tests, each scanning a few units to 1 MiB: this
+// keeps every test comfortably inside the 60 s linear-time cap on a slow CI runner while still
+// catching quadratic behavior in every unit.
+
 #[test]
-fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
-    scans_in_linear_time(&["x password=(", "x password=)a", "x password=[", "x password={{", "x password={{,"]);
+fn adversarial_generic_brackets_scan_in_linear_time() {
+    scans_in_linear_time(&["x password=(", "x password=)a", "x password=["]);
 }
 
-// The template inputs are two tests of their own, so each stays inside the per-test time limit in an
+#[test]
+fn adversarial_generic_templates_scan_in_linear_time() {
+    scans_in_linear_time(&["x password={{", "x password={{,"]);
+}
+
+// The template inputs are their own tests, so each stays inside the per-test time limit in an
 // unoptimized build: a scan with hits reads its output again (#53).
 
 #[test]
@@ -1074,23 +1083,19 @@ fn adversarial_unclosed_templates_scan_in_linear_time() {
 }
 
 #[test]
-fn adversarial_templates_back_to_back_scan_in_linear_time() {
-    // Templates back to back, statements and templates where the value runs to the line end.
-    scans_in_linear_time(&[
-        "x password={{ a }}{{ ",
-        "x password={{a}}",
-        "{{a}}",
-        "x password={% ",
-        "password: {{ ",
-        "password: {{ a }} ",
-        "\"password\": {{ ",
-        "PASSWORD={{ ",
-        "PASSWORD={{ a }} ",
-        "a.password=a #",
-        "password=\"a\" ",
-        "a.password: \"a\" ",
-        "x password=<%- ",
-    ]);
+fn adversarial_back_to_back_templates_scan_in_linear_time() {
+    // Templates back to back and statements.
+    scans_in_linear_time(&["x password={{ a }}{{ ", "x password={{a}}", "{{a}}", "x password={% "]);
+}
+
+#[test]
+fn adversarial_yaml_and_env_templates_scan_in_linear_time() {
+    scans_in_linear_time(&["password: {{ ", "password: {{ a }} ", "\"password\": {{ ", "PASSWORD={{ "]);
+}
+
+#[test]
+fn adversarial_properties_templates_scan_in_linear_time() {
+    scans_in_linear_time(&["PASSWORD={{ a }} ", "a.password=a #", "password=\"a\" ", "a.password: \"a\" ", "x password=<%- "]);
 }
 
 #[test]
@@ -1124,21 +1129,18 @@ fn scans_chain_in_linear_time(heads: &[&str], unit: &str) {
 }
 
 #[test]
-fn adversarial_quoted_keys_env_values_and_url_paths_scan_in_linear_time() {
-    scans_in_linear_time(&[
-        "\"password\": ",
-        "\"password\": |\n",
-        "DB_PASSWORD=a ",
-        "DB_PASSWORD=\"",
-        "{\\\"password\\\":\\\"",
-        "postgres://a:p/s@",
-        "postgres://a:1/@",
-        "://a@://a:",
-        "https://a@b:1/",
-        "https://a:1/",
-        "https://a:b/",
-        "PassWordPassWord",
-    ]);
+fn adversarial_quoted_keys_and_env_values_scan_in_linear_time() {
+    scans_in_linear_time(&["\"password\": ", "\"password\": |\n", "DB_PASSWORD=a ", "DB_PASSWORD=\""]);
+}
+
+#[test]
+fn adversarial_quoted_keys_and_database_urls_scan_in_linear_time() {
+    scans_in_linear_time(&["{\\\"password\\\":\\\"", "postgres://a:p/s@", "postgres://a:1/@", "://a@://a:"]);
+}
+
+#[test]
+fn adversarial_url_paths_and_mixed_case_keys_scan_in_linear_time() {
+    scans_in_linear_time(&["https://a@b:1/", "https://a:1/", "https://a:b/", "PassWordPassWord"]);
 }
 
 // --- the table ----------------------------------------------------------------------------------------

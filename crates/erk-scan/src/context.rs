@@ -128,7 +128,12 @@ fn skip_blank(input: &[u8], at: usize) -> usize {
 /// The position of the `\n` that ends the line holding `at`, or the input's end, reading at most
 /// [`MAX_QUOTED`] bytes.
 fn line_end(input: &[u8], at: usize) -> usize {
-    skip_bounded(input, at, MAX_QUOTED, |b| b != b'\n')
+    let limit = at.saturating_add(MAX_QUOTED).min(input.len());
+    let Some(rest) = input.get(at..limit) else { return at };
+    match rest.iter().position(|&b| b == b'\n') {
+        Some(offset) => at.saturating_add(offset),
+        None => limit,
+    }
 }
 
 /// `range` without trailing blanks and `\r`.

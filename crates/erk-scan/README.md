@@ -436,4 +436,4 @@ out.extend_from_slice(&stream.finish()?);
   an entropy token over 512 bytes), private key blocks at 64 KiB of body, base64 PEM tokens at
   64 KiB, JWTs at 4096 bytes per part and known secrets at 4096 bytes. The longest built-in hit is
   just over 64 KiB; the carry also keeps 64 KiB of lookbehind and lookahead margin. The chunk-carry
-  design is modelled in `docs/verification/StreamingCarry.tla`.
+  design is modeled in `docs/verification/StreamingCarry.tla`.

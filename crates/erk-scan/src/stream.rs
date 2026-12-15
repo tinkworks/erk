@@ -25,7 +25,7 @@
 //! shrinking a placeholder cannot shorten the context below a span. [`finish`](StreamScanner::finish)
 //! scans the final buffer (including the lead) and flushes it without the trail margin.
 //!
-//! This is the chunk-carry protocol modelled in `docs/verification/StreamingCarry.tla`, with the
+//! This is the chunk-carry protocol modeled in `docs/verification/StreamingCarry.tla`, with the
 //! model's `MaxSecret` abstracting the longest detector span and `Carry` covering that span plus
 //! lookaround.
 //!
