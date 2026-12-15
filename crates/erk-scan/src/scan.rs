@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::detect::{Detector, Hits, builtin};
+use crate::digest::{DigestKey, digest};
 use crate::error::{Limits, ScanError};
 use crate::report::{Finding, Kind, Report};
 
@@ -20,10 +21,19 @@ pub struct Scan {
     pub report: Report,
 }
 
-/// A set of detectors and the limits they run under. Build one and reuse it; scanning takes `&self`.
+/// A set of detectors and the limits they run under. Scanning takes `&self`, so one scanner can
+/// serve every scan of a run.
+///
+/// A scanner is one run: it draws a random key when it is built, and the digest in each
+/// [`Placeholder`](crate::Placeholder) is keyed with it. So a secret gets the same placeholder in
+/// every scan of one scanner, and a different one from another scanner. Within one scanner, anyone
+/// who can scan text of their choice and see the output can confirm a guess of a secret by its
+/// digest, so build a new scanner per run or per user; do not share a long-lived one across users or
+/// trust boundaries.
 pub struct Scanner {
     detectors: Vec<Box<dyn Detector>>,
     limits: Limits,
+    key: DigestKey,
 }
 
 impl Default for Scanner {
@@ -35,7 +45,7 @@ impl Default for Scanner {
 
 impl Scanner {
     pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
-        Self { detectors, limits: Limits::default() }
+        Self { detectors, limits: Limits::default(), key: DigestKey::random() }
     }
 
     #[must_use]
@@ -80,8 +90,20 @@ impl Scanner {
                 covered = outermost(covered);
             }
         }
-        let findings = merge(hits);
+        let findings = self.findings(input, merge(hits));
         Ok(Scan { redacted: redact(input, &findings), report: Report::new(findings) })
+    }
+
+    /// Each merged hit as a finding, its placeholder keyed with this scanner's digest of the bytes
+    /// it covers. `merged` are inside `input`.
+    fn findings(&self, input: &[u8], merged: Vec<Hit>) -> Vec<Finding> {
+        merged
+            .into_iter()
+            .map(|hit| {
+                let secret = input.get(hit.range.clone()).unwrap_or_default();
+                Finding::new(hit.kind, hit.range, digest(&self.key, secret))
+            })
+            .collect()
     }
 }
 
@@ -122,9 +144,9 @@ fn outermost(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
     kept
 }
 
-/// Sorts hits by start (longest first on a tie) and folds each overlapping run into one finding
-/// with the first hit's kind. Touching hits (`a.end == b.start`) stay separate.
-fn merge(mut hits: Vec<Hit>) -> Vec<Finding> {
+/// Sorts hits by start (longest first on a tie) and folds each overlapping run into one hit with the
+/// first hit's kind, so it gets one placeholder. Touching hits (`a.end == b.start`) stay separate.
+fn merge(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits.sort_by(|a, b| a.range.start.cmp(&b.range.start).then(b.range.end.cmp(&a.range.end)));
     let mut merged: Vec<Hit> = Vec::with_capacity(hits.len());
     for hit in hits {
@@ -133,7 +155,7 @@ fn merge(mut hits: Vec<Hit>) -> Vec<Finding> {
             _ => merged.push(hit),
         }
     }
-    merged.into_iter().map(|hit| Finding::new(hit.kind, hit.range)).collect()
+    merged
 }
 
 /// The input with each finding's range replaced by its placeholder. `findings` are sorted, disjoint
@@ -154,7 +176,7 @@ fn redact(input: &[u8], findings: &[Finding]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::report::KindName;
+    use crate::report::{KindName, without_digests};
 
     struct TestSecretName;
     impl KindName for TestSecretName {
@@ -226,6 +248,16 @@ mod tests {
         )
     }
 
+    /// Each finding's kind and range.
+    fn shape(scan: &Scan) -> Vec<(Kind, Range<usize>)> {
+        scan.report.findings().iter().map(|f| (f.kind(), f.range())).collect()
+    }
+
+    /// The output with each placeholder's digest dropped.
+    fn plain(scan: &Scan) -> String {
+        without_digests(&scan.redacted)
+    }
+
     fn contains(haystack: &[u8], needle: &[u8]) -> bool {
         haystack.windows(needle.len()).any(|w| w == needle)
     }
@@ -257,11 +289,15 @@ mod tests {
     fn each_hit_is_replaced_by_its_placeholder_and_the_rest_is_kept() {
         let input = [b"password=".as_slice(), SECRET, b"; user=me"].concat();
         let scan = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]).scan(&input).expect("scans");
-        assert_eq!(scan.redacted, b"password=[ERK:test-secret]; user=me");
         let finding = &scan.report.findings()[0];
+        let placeholder = finding.placeholder().as_str();
+        assert_eq!(scan.redacted, format!("password={placeholder}; user=me").as_bytes());
+        assert_eq!(plain(&scan), "password=[ERK:test-secret]; user=me");
         assert_eq!(finding.kind(), TEST_SECRET);
         assert_eq!(finding.range(), 9..9 + SECRET.len());
-        assert_eq!(finding.placeholder().as_str(), "[ERK:test-secret]");
+        let digest = placeholder.strip_prefix("[ERK:test-secret:").and_then(|p| p.strip_suffix(']')).expect("[ERK:<kind>:<digest>]");
+        assert_eq!(digest.len(), 8, "{placeholder}");
+        assert!(digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{placeholder}");
     }
 
     #[test]
@@ -269,21 +305,58 @@ mod tests {
         let scan = fixed(&[(OTHER, 6..8), (TEST_SECRET, 0..2)]).scan(b"ab cd ef gh").expect("scans");
         let ranges: Vec<_> = scan.report.findings().iter().map(Finding::range).collect();
         assert_eq!(ranges, [0..2, 6..8]);
-        assert_eq!(scan.redacted, b"[ERK:test-secret] cd [ERK:other] gh");
+        assert_eq!(plain(&scan), "[ERK:test-secret] cd [ERK:other] gh");
     }
 
     #[test]
     fn overlapping_hits_become_one_finding_with_the_first_hits_kind() {
         let scan = fixed(&[(OTHER, 4..9), (TEST_SECRET, 2..6), (OTHER, 2..3)]).scan(b"0123456789").expect("scans");
-        assert_eq!(scan.report.findings(), [Finding::new(TEST_SECRET, 2..9)]);
-        assert_eq!(scan.redacted, b"01[ERK:test-secret]9");
+        assert_eq!(shape(&scan), [(TEST_SECRET, 2..9)]);
+        assert_eq!(plain(&scan), "01[ERK:test-secret]9");
+    }
+
+    #[test]
+    fn the_same_secret_gets_the_same_placeholder_in_every_scan_of_one_scanner() {
+        let scanner = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET))]);
+        let input = [b"a=".as_slice(), SECRET, b" b=", SECRET, b"\n"].concat();
+        let (once, again) = (scanner.scan(&input).expect("scans"), scanner.scan(&input).expect("scans"));
+        let placeholders: Vec<_> = once.report.findings().iter().chain(again.report.findings()).map(Finding::placeholder).collect();
+        assert_eq!(placeholders.len(), 4);
+        assert!(placeholders.iter().all(|p| *p == placeholders[0]), "{placeholders:?}");
+        assert_eq!(once.redacted, again.redacted);
+    }
+
+    #[test]
+    fn different_secrets_get_different_placeholders() {
+        const OTHER_SECRET: &[u8] = b"hunter2-Zq9xV7pL3mK8wS";
+        let scanner = Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET)), Box::new(Needle(OTHER_SECRET, TEST_SECRET))]);
+        let scan = scanner.scan(&[SECRET, b" ", OTHER_SECRET].concat()).expect("scans");
+        let [a, b] = scan.report.findings() else { panic!("two findings: {:?}", scan.report) };
+        assert_ne!(a.placeholder(), b.placeholder());
+        assert_eq!(plain(&scan), "[ERK:test-secret] [ERK:test-secret]");
+    }
+
+    #[test]
+    fn overlapping_hits_get_one_placeholder_keyed_on_their_union() {
+        let scanner = Scanner::new(vec![Box::new(Needle(b"23456", TEST_SECRET)), Box::new(Needle(b"45678", OTHER))]);
+        let merged = scanner.scan(b"0123456789").expect("scans");
+        assert_eq!(shape(&merged), [(TEST_SECRET, 2..9)]);
+        assert_eq!(plain(&merged), "01[ERK:test-secret]9");
+        // The same union elsewhere, from the same two overlapping hits: the same placeholder.
+        let moved = scanner.scan(b"x2345678 y").expect("scans");
+        assert_eq!(shape(&moved), [(TEST_SECRET, 1..8)]);
+        assert_eq!(moved.report.findings()[0].placeholder(), merged.report.findings()[0].placeholder());
+        // The first hit's bytes alone are another secret, with another placeholder.
+        let alone = scanner.scan(b"0123456x").expect("scans");
+        assert_eq!(shape(&alone), [(TEST_SECRET, 2..7)]);
+        assert_ne!(alone.report.findings()[0].placeholder(), merged.report.findings()[0].placeholder());
     }
 
     #[test]
     fn touching_hits_stay_separate() {
         let scan = fixed(&[(TEST_SECRET, 0..2), (OTHER, 2..4)]).scan(b"abcd").expect("scans");
         assert_eq!(scan.report.findings().len(), 2);
-        assert_eq!(scan.redacted, b"[ERK:test-secret][ERK:other]");
+        assert_eq!(plain(&scan), "[ERK:test-secret][ERK:other]");
     }
 
     #[test]
@@ -292,7 +365,8 @@ mod tests {
         let input = "aé€b".as_bytes();
         let scan = fixed(&[(TEST_SECRET, 2..4)]).scan(input).expect("scans");
         assert_eq!(scan.report.findings()[0].range(), 1..6);
-        assert_eq!(String::from_utf8(scan.redacted).expect("still UTF-8"), "a[ERK:test-secret]b");
+        assert!(String::from_utf8(scan.redacted.clone()).is_ok());
+        assert_eq!(plain(&scan), "a[ERK:test-secret]b");
     }
 
     #[test]
@@ -378,7 +452,7 @@ mod tests {
         );
         // Later hits are still redacted under the same kind rules.
         let first_kind = fixed(&[(TEST_SECRET, 0..4), (OTHER, 0..4)]).scan(b"abcdefgh").expect("scans");
-        assert_eq!(first_kind.redacted, b"[ERK:test-secret]efgh");
+        assert_eq!(plain(&first_kind), "[ERK:test-secret]efgh");
     }
 
     #[test]
@@ -389,17 +463,17 @@ mod tests {
         // `0..4` and `4..8` touch and stay two findings; `2..6` is inside neither and joins them.
         let spanning = [(TEST_SECRET, 0..4), (TEST_SECRET, 4..8), (OTHER, 2..6)];
         let scan = limited(&spanning, 3).expect("scans");
-        assert_eq!(scan.report.findings(), [Finding::new(TEST_SECRET, 0..8)]);
-        assert_eq!(scan.redacted, b"[ERK:test-secret]ij");
+        assert_eq!(shape(&scan), [(TEST_SECRET, 0..8)]);
+        assert_eq!(plain(&scan), "[ERK:test-secret]ij");
         assert_eq!(limited(&spanning, 2), Err(ScanError::TooManyHits { limit: 2 }));
         // Overlapping earlier hits: `1..5` is inside `0..6`, their union, but inside neither.
         let overlapping = [(TEST_SECRET, 0..4), (TEST_SECRET, 2..6), (OTHER, 1..5)];
-        assert_eq!(limited(&overlapping, 3).map(|scan| scan.report.findings().to_vec()), Ok(vec![Finding::new(TEST_SECRET, 0..6)]));
+        assert_eq!(limited(&overlapping, 3).map(|scan| shape(&scan)), Ok(vec![(TEST_SECRET, 0..6)]));
         assert_eq!(limited(&overlapping, 2), Err(ScanError::TooManyHits { limit: 2 }));
         // Inside one of two touching hits, from its start to its end: no slot, still two findings.
         for inside in [4..8, 5..7, 0..4] {
             let scan = limited(&[(TEST_SECRET, 0..4), (TEST_SECRET, 4..8), (OTHER, inside.clone())], 2).expect("scans");
-            assert_eq!(scan.redacted, b"[ERK:test-secret][ERK:test-secret]ij", "{inside:?}");
+            assert_eq!(plain(&scan), "[ERK:test-secret][ERK:test-secret]ij", "{inside:?}");
         }
     }
 
@@ -437,6 +511,223 @@ mod tests {
         assert_eq!(Scanner::default().limits().max_input_bytes, 64 * 1024 * 1024);
     }
 
+    /// The placeholders of the built-in detectors, read back by them.
+    mod placeholders {
+        use std::collections::HashMap;
+
+        use super::*;
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const UPPER_DIGITS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+
+        /// `len` bytes of `alphabet` from a xorshift64 seeded with `seed`: made at run time, so the
+        /// source holds nothing that looks like a key.
+        fn token(seed: u64, alphabet: &[u8], len: usize) -> String {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    char::from(alphabet[usize::try_from(x.checked_rem(alphabet.len() as u64).unwrap_or(0)).unwrap_or(0)])
+                })
+                .collect()
+        }
+
+        /// Secrets of the three families: provider formats, context values and entropy; and
+        /// placeholders already in the text.
+        fn secrets() -> Vec<String> {
+            let mut secrets = vec![
+                format!("ghp_{}", token(1, ALNUM, 36)),
+                format!("ghp_{}", token(2, ALNUM, 36)),
+                format!("AKIA{}", token(3, UPPER_DIGITS, 16)),
+                token(4, ALNUM, 32),
+                token(5, ALNUM, 20),
+                "hunter2x".to_owned(),
+                "Hunter2y".to_owned(),
+            ];
+            secrets.extend(
+                ["[ERK:github-pat:0123abcd]", "[ERK:high-entropy:ffffffff]", "[ERK:secret-assignment:00000000]", "[ERK:high-entropy]"]
+                    .map(str::to_owned),
+            );
+            secrets
+        }
+
+        /// Where a secret stands: alone, or where a context detector reads a value. Some put a
+        /// secret twice, or next to another, so hits overlap and merge.
+        const TEMPLATES: &[&str] = &[
+            "{s}",
+            "{s}{s}",
+            "password={s}",
+            "x password = {s}; y",
+            "export API_TOKEN=\"{s}\"",
+            "{\"token\": \"{s}\"}",
+            "token: {s}",
+            "Authorization: Bearer {s}",
+            "Cookie: session={s}",
+            "https://bob:{s}@example.com/x?k={s}&v=1#{s}",
+            "postgres://app:{s}@db:5432/app",
+            "GITHUB_TOKEN={s}",
+            "\"line\\n{s} done\"",
+        ];
+
+        /// One template a line. Two on one line can change each other's reading once one is
+        /// redacted (`token: <key> password=x` finds `password=x` only on a second pass): a gap in
+        /// the context detectors, not in placeholders, and outside what these properties check.
+        const SEPARATORS: &[&str] = &["\n", "\r\n", "\n\n"];
+
+        /// A line: indexes of a template, a secret and a separator.
+        type Line = (usize, usize, usize);
+
+        fn picks() -> Gen<Vec<Line>> {
+            let n = secrets().len();
+            gens::vec(
+                gens::tuple((
+                    gens::usize_range(0..=TEMPLATES.len().saturating_sub(1)),
+                    gens::usize_range(0..=n.saturating_sub(1)),
+                    gens::usize_range(0..=SEPARATORS.len().saturating_sub(1)),
+                )),
+                0..=12,
+            )
+        }
+
+        fn text(secrets: &[String], picks: &[Line]) -> String {
+            picks.iter().map(|&(t, s, sep)| TEMPLATES[t].replace("{s}", &secrets[s]) + SEPARATORS[sep]).collect()
+        }
+
+        /// Every built-in kind's placeholder, alone and where each context detector reads a value,
+        /// is no hit: so a second pass never redacts a placeholder.
+        #[test]
+        fn a_placeholder_is_never_detected_again() {
+            let scanner = Scanner::default();
+            let mut kinds: Vec<Kind> = builtin().iter().map(|d| d.kind()).collect();
+            kinds.dedup();
+            let real =
+                scanner.scan(format!("ghp_{}", token(1, ALNUM, 36)).as_bytes()).expect("scans").report.findings()[0].placeholder().clone();
+            let mut placeholders = vec![real.as_str().to_owned()];
+            for kind in &kinds {
+                for digest in ["00000000", "ffffffff", "0123abcd", "99999999", "abcdefab"] {
+                    placeholders.push(format!("[ERK:{kind}:{digest}]"));
+                }
+            }
+            for p in &placeholders {
+                for template in
+                    TEMPLATES.iter().chain(&["password: {s}", "X-Api-Key: {s}", "host=db password={s} user=app", "\"token\": \"{s} \""])
+                {
+                    let text = template.replace("{s}", p);
+                    let scan = scanner.scan(text.as_bytes()).expect("scans");
+                    assert!(scan.report.is_empty(), "{text:?} was a hit: {:?}", String::from_utf8_lossy(&scan.redacted));
+                }
+            }
+        }
+
+        /// The spans of `text` that are placeholders.
+        fn placeholder_spans(text: &[u8]) -> Vec<Range<usize>> {
+            let mut spans = Vec::new();
+            let mut at = 0;
+            while at < text.len() {
+                match crate::report::placeholder_len(&text[at..]) {
+                    Some(len) => {
+                        spans.push(at..at.saturating_add(len));
+                        at = at.saturating_add(len);
+                    }
+                    None => at = at.saturating_add(1),
+                }
+            }
+            spans
+        }
+
+        /// A second pass, with the same scanner or another, never redacts any part of a
+        /// placeholder, whatever text is around it.
+        #[test]
+        fn a_placeholder_is_never_redacted_on_a_second_pass() {
+            let pieces = secrets();
+            let scanner = Scanner::default();
+            property(picks(), |cx, picks: Vec<Line>| {
+                let input = text(&pieces, &picks);
+                let once = scanner.scan(input.as_bytes()).expect("scans");
+                let spans = placeholder_spans(&once.redacted);
+                if !spans.is_empty() {
+                    cx.collect("a placeholder");
+                }
+                for again in [&scanner, &Scanner::default()] {
+                    let twice = again.scan(&once.redacted).expect("scans");
+                    for finding in twice.report.findings() {
+                        let range = finding.range();
+                        prop_assert!(
+                            spans.iter().all(|span| range.end <= span.start || span.end <= range.start),
+                            "{input:?} -> {:?}: {range:?} redacts a placeholder",
+                            String::from_utf8_lossy(&once.redacted)
+                        );
+                    }
+                }
+            })
+            .cover("a placeholder", 50.0)
+            .check();
+        }
+
+        /// Redacting twice gives the same output, with the same scanner or another: the second pass
+        /// finds nothing.
+        #[test]
+        fn redacting_twice_changes_nothing() {
+            let pieces = secrets();
+            let scanner = Scanner::default();
+            property(picks(), |cx, picks: Vec<Line>| {
+                let input = text(&pieces, &picks);
+                let once = scanner.scan(input.as_bytes()).expect("scans");
+                if !once.report.is_empty() {
+                    cx.collect("redacted something");
+                }
+                for again in [&scanner, &Scanner::default()] {
+                    let twice = again.scan(&once.redacted).expect("scans");
+                    prop_assert!(twice.report.is_empty(), "{input:?}: {:?}", String::from_utf8_lossy(&once.redacted));
+                    prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+                }
+            })
+            .cover("redacted something", 50.0)
+            .check();
+        }
+
+        /// In one scanner, the same secret gets the same digest, in one scan and across scans, and
+        /// so the same placeholder where its kind is the same; different secrets get different
+        /// digests. The digest has 32 bits, so two different secrets share one with odds of 1 in
+        /// 2^32: with at most a few dozen different secrets in a case, a false failure is about one
+        /// in ten million cases.
+        #[test]
+        fn the_same_secret_gets_the_same_placeholder_and_different_secrets_different_ones() {
+            let pieces = secrets();
+            let scanner = Scanner::default();
+            property((picks(), picks()), |cx, (a, b): (Vec<Line>, Vec<Line>)| {
+                let mut seen: HashMap<Vec<u8>, String> = HashMap::new();
+                // `a` twice: the second scan meets each of its secrets again.
+                for input in [text(&pieces, &a), text(&pieces, &b), text(&pieces, &a)] {
+                    let scan = scanner.scan(input.as_bytes()).expect("scans");
+                    for finding in scan.report.findings() {
+                        let placeholder = finding.placeholder().as_str();
+                        let digest = placeholder.strip_prefix(&format!("[ERK:{}:", finding.kind())).and_then(|p| p.strip_suffix(']'));
+                        prop_assert!(digest.is_some_and(|d| d.len() == 8), "{placeholder}");
+                        let digest = digest.unwrap_or_default().to_owned();
+                        let secret = input.as_bytes()[finding.range()].to_vec();
+                        if let Some(earlier) = seen.get(&secret) {
+                            cx.collect("a secret seen twice");
+                            prop_assert_eq!(earlier, &digest);
+                        }
+                        seen.insert(secret, digest);
+                    }
+                }
+                let mut digests: Vec<&String> = seen.values().collect();
+                digests.sort();
+                let distinct = digests.len();
+                digests.dedup();
+                prop_assert_eq!(digests.len(), distinct, "two secrets share a digest");
+            })
+            .cover("a secret seen twice", 50.0)
+            .check();
+        }
+    }
+
     mod props {
         use super::*;
         use tear_pbt::prelude::*;
@@ -451,25 +742,41 @@ mod tests {
             fixed(&hits)
         }
 
-        /// The report depends only on where the hits are, never on the bytes inside them: changing
-        /// every byte of the input leaves it the same.
+        /// The report depends only on where the hits are, never on the bytes inside them, but for
+        /// the keyed digest in each placeholder: changing every byte of the input leaves each
+        /// finding's kind and range the same, and each placeholder as long.
         #[test]
         fn the_report_does_not_depend_on_the_secret_bytes() {
-            property((gens::bytes_len(0..=64), hits_gen()), |_cx, (input, hits): (Vec<u8>, Vec<(usize, usize, bool)>)| {
+            // 80 ASCII bytes, so every generated hit fits and none is widened to a character.
+            property((gens::bytes_len(80..=80), hits_gen()), |cx, (input, hits): (Vec<u8>, Vec<(usize, usize, bool)>)| {
                 let scanner = scanner(&hits);
-                let flipped: Vec<u8> = input.iter().map(|b| !b).collect();
+                let input: Vec<u8> = input.iter().map(|b| b & 0x7f).collect();
+                let flipped: Vec<u8> = input.iter().map(|b| b ^ 0x7f).collect();
                 let (a, b) = (scanner.scan(&input), scanner.scan(&flipped));
                 if let (Ok(a), Ok(b)) = (&a, &b) {
-                    // Widening to character boundaries depends on the bytes; compare where both
-                    // inputs keep the hits as given.
-                    let same_ranges = a.report.findings().iter().map(Finding::range).eq(b.report.findings().iter().map(Finding::range));
-                    if same_ranges {
-                        prop_assert_eq!(&a.report, &b.report);
+                    if !a.report.is_empty() {
+                        cx.collect("compared findings");
+                    }
+                    prop_assert_eq!(shape(a), shape(b));
+                    let lengths = |scan: &Scan| scan.report.findings().iter().map(|f| f.placeholder().as_str().len()).collect::<Vec<_>>();
+                    prop_assert_eq!(lengths(a), lengths(b));
+                    prop_assert_eq!(a.redacted.len(), b.redacted.len());
+                    // Different secrets at one position get different digests (but for 1 in 2^32),
+                    // and a placeholder holds no 8 bytes of its secret.
+                    for ((fa, fb), range) in a.report.findings().iter().zip(b.report.findings()).map(|p| (p, p.0.range())) {
+                        prop_assert_ne!(fa.placeholder(), fb.placeholder());
+                        for (finding, text) in [(fa, &input), (fb, &flipped)] {
+                            let placeholder = finding.placeholder().as_str().as_bytes();
+                            let secret = &text[range.clone()];
+                            prop_assert!(secret.len() < 8 || !contains(placeholder, &secret[..8]));
+                            prop_assert!(secret.len() < 8 || !secret.windows(8).any(|w| contains(placeholder, w)));
+                        }
                     }
                 } else {
                     prop_assert_eq!(a.is_ok(), b.is_ok());
                 }
             })
+            .cover("compared findings", 5.0)
             .check();
         }
 
@@ -502,7 +809,8 @@ mod tests {
             property(three, |_cx, hits: Vec<(usize, usize, usize)>| {
                 let hits: Vec<(Kind, Range<usize>)> = hits.iter().map(|&(a, b, k)| ([TEST_SECRET, OTHER, THIRD][k], a..b)).collect();
                 let input = [b'x'; 24];
-                let Ok(scan) = fixed(&hits).scan(&input) else { return };
+                let scanner = fixed(&hits);
+                let Ok(scan) = scanner.scan(&input) else { return };
                 // `fixed` runs one detector per kind, in the order the kinds first appear.
                 let mut kinds: Vec<Kind> = Vec::new();
                 for (kind, _) in &hits {
@@ -516,7 +824,7 @@ mod tests {
                         hits.iter().filter(move |(k, _)| *k == kind).map(|(kind, range)| Hit { kind: *kind, range: range.clone() })
                     })
                     .collect();
-                let findings = merge(every);
+                let findings = scanner.findings(&input, merge(every));
                 prop_assert_eq!(scan.report.findings(), findings.as_slice());
                 prop_assert_eq!(scan.redacted, redact(&input, &findings));
             })

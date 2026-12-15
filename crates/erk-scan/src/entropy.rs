@@ -5,7 +5,7 @@
 //! The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, any byte that is not
 //! printable ASCII, and escapes: `\` with the character after it (`\n`, `\"`, `\\`), and the hex
 //! digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`, so a token in a JSON or C string starts after the
-//! escape and redacting it keeps the string valid. A placeholder (`[ERK:<kind>]`) is part of the word
+//! escape and redacting it keeps the string valid. A placeholder (`[ERK:<kind>:<digest>]`) is part of the word
 //! it is in, so redacted text is cut into the same words and redacting it twice changes nothing. The
 //! body of a PEM block of public material (a certificate, a public key, a CRL, a signature) is
 //! skipped through its matching `-----END` line, and so is a private key block that the
@@ -58,7 +58,7 @@
 use std::ops::Range;
 
 use crate::detect::{Detector, Hits};
-use crate::report::{Kind, KindName};
+use crate::report::{Kind, KindName, placeholder_len};
 
 pub(crate) struct HighEntropy;
 
@@ -558,17 +558,6 @@ fn shannon(bytes: &[u8]) -> f64 {
         })
         .sum()
 }
-
-/// The length of the placeholder (`[ERK:<kind>]`) that starts `bytes`, if one does.
-fn placeholder_len(bytes: &[u8]) -> Option<usize> {
-    let kind = bytes.strip_prefix(b"[ERK:")?;
-    let len =
-        kind.iter().take(MAX_KIND.saturating_add(1)).take_while(|&&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-').count();
-    ((1..=MAX_KIND).contains(&len) && kind.get(len) == Some(&b']')).then(|| len.saturating_add(b"[ERK:]".len()))
-}
-
-/// The longest kind name a placeholder is read with.
-const MAX_KIND: usize = 64;
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)

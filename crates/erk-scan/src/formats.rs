@@ -452,7 +452,7 @@ mod tests {
     fn scan(text: &str) -> (String, Vec<&'static str>) {
         let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
         let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
-        (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+        (crate::report::without_digests(&scan.redacted), kinds)
     }
 
     #[test]
@@ -540,12 +540,14 @@ mod tests {
     }
 
     #[test]
-    fn two_keys_of_one_format_are_two_findings_with_the_same_placeholder() {
+    fn one_key_twice_is_two_findings_with_one_placeholder() {
         let format = formats().into_iter().find(|f| f.kind.name() == "npm-token").expect("npm-token");
         let a = example(&format, b"npm_", 36);
-        let (redacted, kinds) = scan(&format!("{a} {a}"));
-        assert_eq!(redacted, "[ERK:npm-token] [ERK:npm-token]");
-        assert_eq!(kinds.len(), 2);
+        let scan = Scanner::default().scan(format!("{a} {a}").as_bytes()).expect("scans");
+        let placeholders: Vec<_> = scan.report.findings().iter().map(|f| f.placeholder().as_str()).collect();
+        assert_eq!(placeholders.len(), 2);
+        assert_eq!(placeholders[0], placeholders[1]);
+        assert_eq!(crate::report::without_digests(&scan.redacted), "[ERK:npm-token] [ERK:npm-token]");
     }
 
     fn jwt(header: usize, payload: usize, signature: usize) -> String {

@@ -1,4 +1,4 @@
-- Flags random-looking tokens that no format or key gives away, as `[ERK:high-entropy]`: base64,
+- Flags random-looking tokens that no format or key gives away, as `[ERK:high-entropy:3f9a0c21]`: base64,
   hex, and passwords with symbols (`=`, `.`, `:`, `/` and the rest included), each with its own
   minimum length and entropy threshold. Query values in URLs (an Azure SAS `sig=`, a `key=`) and
   Telegram bot tokens in a URL path are read; base64 of PEM text with a private key anywhere in it

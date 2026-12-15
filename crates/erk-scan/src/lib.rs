@@ -18,15 +18,19 @@
 //! - **The report** lists each [`Finding`]: its [`Kind`], its byte range in the input and its
 //!   [`Placeholder`]. It holds no bytes of the input. A [`Kind`] is made only from a [`KindName`]
 //!   type, whose name is an associated `const`, and the scanner (not the detector) stamps each hit
-//!   with its detector's kind; a placeholder is built from the kind alone. A name that can only
-//!   come from a `const` initializer cannot come from the input, so no part of a secret can reach
-//!   the report. (Milestone 1 keeps it that simple on purpose: the placeholder for the same secret
-//!   is the same every time because it depends on the kind only. Issue #6 adds a keyed digest of the
-//!   secret to the placeholder and so relaxes "built from the kind alone" deliberately. The digest
-//!   is keyed, so it still reveals nothing of the secret; the rule that changes is this one, not
-//!   the one that the report never holds a secret.)
+//!   with its detector's kind. A name that can only come from a `const` initializer cannot come
+//!   from the input, so no part of a secret can reach the report.
+//! - **A placeholder** is `[ERK:<kind>:<digest>]`, such as `[ERK:github-pat:3f9a0c21]`: the kind,
+//!   then eight hex digits of a keyed digest of the secret. The key is random, drawn when the
+//!   [`Scanner`] is built and never shown, so without it the digest reveals neither the secret nor
+//!   its length (every placeholder of a kind is as long). Within one scanner the digest links equal
+//!   secrets, and anyone who can scan chosen text with that scanner and see the output can confirm
+//!   a guess: do not share one long-lived [`Scanner`] across users or trust boundaries, but use a
+//!   new one per run or per user. One scanner is one run: the same secret gets the same placeholder in every scan of it, and two different
+//!   secrets share a digest with odds of 1 in 2^32 (some two of 1,000 different secrets, about 1 in
+//!   8,600). The detectors never read a placeholder as a secret, so redacting twice changes nothing.
 //! - **Overlapping hits** become one finding covering their union, with the kind of the hit that
-//!   starts first (the longest, on a tie).
+//!   starts first (the longest, on a tie), and one placeholder, whose digest is of the union.
 //!
 //! # Errors and limits
 //!
@@ -50,6 +54,7 @@
 
 mod context;
 mod detect;
+mod digest;
 mod entropy;
 mod error;
 mod formats;

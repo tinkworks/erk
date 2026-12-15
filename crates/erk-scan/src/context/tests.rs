@@ -5,7 +5,7 @@ use crate::{Limits, ScanError};
 fn scan(text: &str) -> (String, Vec<&'static str>) {
     let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
     let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
-    (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+    (crate::report::without_digests(&scan.redacted), kinds)
 }
 
 /// `text` redacts to `want` with findings of `kinds`, and redacting the result changes nothing.
@@ -14,8 +14,9 @@ fn check(text: &str, want: &str, kinds: &[&str]) {
     let (redacted, found) = scan(text);
     assert_eq!(redacted, want, "{text:?}");
     assert_eq!(found, kinds, "{text:?}");
-    let (again, _) = scan(&redacted);
-    assert_eq!(again, redacted, "redacting {text:?} twice changed it");
+    let once = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
+    let twice = Scanner::default().scan(&once).expect("scans").redacted;
+    assert_eq!(String::from_utf8_lossy(&twice), String::from_utf8_lossy(&once), "redacting {text:?} twice changed it");
 }
 
 /// `text` has no finding.
@@ -1181,6 +1182,7 @@ mod props {
         "<",
         "abc123",
         "hunter2",
+        "[ERK:json-secret:0a1b2c3d]",
         "Bearer ",
         "export ",
         "é",
