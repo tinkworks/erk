@@ -175,3 +175,128 @@ Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line
 collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
 scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
 (`password: correct horse battery staple`).
+
+## Entropy
+
+A secret with no known format and no telling key can still look random. `Scanner::default()` runs
+one more detector, after the format and context ones, that flags such tokens as `high-entropy`:
+`deploy with [ERK:high-entropy] today`. A value a format or context detector also finds keeps that
+detector's kind (`--password=…` stays a `secret-assignment`). It finds what the others
+miss at the price of false positives, so treat its findings as likely, not certain.
+
+The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, escapes and any byte that
+is not printable ASCII. An escape is `\` with the character after it (`\n`, `\"`, `\\`), plus the
+hex digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`, so a token in a JSON or C string starts after the
+escape and the redacted string still parses: `"line one\n[ERK:high-entropy] done"`.
+
+Each run of base64 bytes in a word (`A-Za-z0-9+/_-`, with up to two `=` of padding) is a token. A
+word with no random token is also read whole, as a password, when it holds a symbol outside base64
+(`!#$%&*.:?@^~`, or `=` that is not padding); after a name and `=` or `:` (`level=…`) only the value
+is read. A run of printable bytes that quotes, brackets, `,`, `;` or `|` cut into words with no hit is
+read whole too, when it holds two of `!#$%&*?@^~` and nothing that marks it as code (a regular
+expression range such as `a-z`, `${`, `$(`, a percent escape, `).`, `?.`, `!.`, `r#"`).
+
+A token is a hit when it is long enough, has the mix of characters its charset needs, and its Shannon
+entropy reaches a share of the most a token of its length can have over its charset
+(`log2(min(length, charset size))` bits per character):
+
+| Charset | Characters | Must have | Shortest | Share |
+| --- | --- | --- | --- | --- |
+| hex | `0-9a-f` or `0-9A-F` | a digit and a letter | 32 | 0.75 |
+| base64 | `A-Za-z0-9+/_-` (base64, base64url, alphanumeric) | a digit, a lower and an upper case letter | 20 | 0.82 |
+| symbols | every byte a word can hold: `A-Za-z0-9!#$%&*+-./:=?@^_~` (79), the whole word | the same, and a symbol outside base64 | 16 | 0.82 |
+
+The thresholds are one table in `src/entropy.rs` (`Thresholds::DEFAULT`). A test generates 1000
+random tokens per row below, each with the mix its charset needs, and checks how many are flagged:
+
+| Charset | Length | Flagged, at least |
+| --- | --- | --- |
+| base64 (alphanumeric) | 20 | 900 |
+| base64 (alphanumeric) | 32 | 970 |
+| base64 | 20 | 900 |
+| base64 | 40 | 970 |
+| hex | 48 | 970 |
+| symbols | 16 | 900 |
+| symbols | 32 | 970 |
+
+Random is not secret: these are random-looking shapes that are no secret, and no hit. Each has a
+test; each can also hide a secret of the same shape, which is the price:
+
+- **Hex of a digest's length**: 32, 40, 56, 64, 96 or 128 hex digits (MD5, git and SHA-1, SHA-2) are
+  skipped wherever they are, so in practice the hex charset flags runs of 33 or more digits of
+  another length. **These are also the lengths of the most common hex keys**: `openssl rand -hex 16`,
+  `-hex 20`, `-hex 32` and `-hex 64` print 32, 40, 64 and 128 digits, as do most AES and HMAC keys
+  and Rails' `secret_key_base`. Such a key with no key name next to it (`SECRET_KEY_BASE <hex>`, a
+  bare line in a file) is missed. What catches it is its key name, through the context detectors:
+  `secret_key_base=…`, `"hmac_key": "…"`, `API_SECRET: …`.
+- **Digests after a hash label**: `sha256:…`, `h1:…` (go.sum), `sha512-…` and `sha1-…`
+  (subresource integrity in `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), `sha512=…`.
+  With the rule above this covers `Cargo.lock`, `poetry.lock` and Docker digests.
+- **UUIDs** (`8-4-4-4-12` hex digits).
+- **Base64 images and data URIs**: a token right after `;base64,`, and base64 that starts like a
+  PNG, JPEG, GIF, WebP, PDF, SVG, XML, ICO, WOFF, gzip or zip file. Any other token over 512 bytes
+  is skipped too: a blob, not a credential.
+- **Certificates and public keys**: the body of a PEM block of public material (`CERTIFICATE`,
+  `TRUSTED CERTIFICATE`, `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST`,
+  `PUBLIC KEY`, `RSA PUBLIC KEY`, `PGP PUBLIC KEY BLOCK`, `PKCS7`, `CMS`, `PGP SIGNATURE`,
+  `SSH2 PUBLIC KEY`), through its matching `-----END` line, also inside a JSON string with `\n`
+  line ends; base64 of such a block (kubeconfig `client-certificate-data:`, a Kubernetes secret's
+  `tls.crt:`); and SSH public keys (`ssh-ed25519 AAAA…`, `ssh-rsa AAAA…`, `ecdsa-sha2-… AAAA…`).
+  A block of any other label (`EC PARAMETERS`, `ENCRYPTED`, `OPENSSH KEY`, `PGP MESSAGE`, a
+  custom one) is read line by line, and so is a public one with no matching `-----END` line or with
+  a line in its body that is no base64: a cut-off certificate hides nothing after it. A private key
+  block that the `private-key-block` detector finds is skipped here too, so it takes one hit, not
+  one per line; any other private key (`PGP PRIVATE KEY BLOCK`, a key in a JSON string) is read
+  line by line. **Base64 of PEM text with a private key** (as kubeconfig `client-key-data:` and a
+  Kubernetes secret's `tls.key:` or `tls.pem:` hold it) is a hit whatever its length, wherever the
+  key is in it: after a certificate, after `EC PARAMETERS` (`openssl ecparam -genkey`) or after
+  `Bag Attributes` (`openssl pkcs12 -nodes`). A token that starts with `LS0tLS1CRUdJTi`
+  (`-----BEGIN`) or is over 512 bytes is decoded while it decodes to text, at most 64 KiB, and
+  searched for `PRIVATE KEY-----`.
+- **URLs**: the host and path of a URL (`scheme://` up to `?` or `#`) are skipped, as they are full
+  of IDs, but for a Telegram bot token in the path (`/bot<digits>:<token>`, redacted whole). Every
+  query and fragment value is read like any other word, so `sig=` (an Azure SAS), `key=`, `code=`
+  and any other parameter are checked; a value with percent escapes is decoded first and redacted
+  whole. The context detectors also read a URL's user info (`https://user:<password>@host`) and
+  keys with a secret-like name (`?access_token=…`, `?api_key=…`). Text glued to a URL (`X=…#https://…`)
+  is read as usual. A placeholder in a URL leaves the rest of it read as before, so redacting
+  twice changes nothing.
+- **Names**: words joined by `-`, `_` or `/`, each in one case or capitalized, short and wordy
+  (`iPad`, `macOS`), or in camel case (`v0-rust-Linux-x64-0a1b2c3d`, `AR_x86_64_pc_windows_msvc`,
+  `/api/v1/repos/OWNER/NAME`, `iPad-Pro-13-inch-M5-16GB`); tokens whose letters and digits are at
+  least 60% words of three letters or more with a vowel (`ed25519PublicKeyFromPem`,
+  `protoViewerSha256Field`); and identifiers in camel case whose runs average three characters or
+  more with at least 40% of them in vowel-rich words (`lmkPressureX8664Sha256`,
+  `h264SpsProfileLevelId`). On random tokens that already pass the other tests, the 60% rule drops
+  about 1.6% at 20 characters, 0.3% at 32 and 0.2% at 40; the camel case and name rules together
+  drop at most 0.3% at 20 characters and 0.1% at 32 (a test checks these bounds).
+- **Paths, dotted names, versions and `key=value`** read as passwords: a word whose parts between
+  punctuation are all names, averaging three characters or more (`src/main/Foo2Bar.kt`,
+  `png.writeUInt32BE`, `v1.2.3-RC1`), unless it holds two of `!#$%&*?@^~`; a word that is half
+  digits or more (coordinates, SVG path data); percent-encoded text (`%20`, or two escapes); and
+  `mktemp` names (`/tmp/tmp.81TwxkbMwl`).
+- **Alphabets and counters**: a token in which at least a quarter of neighboring pairs are
+  consecutive characters (`ABC…XYZabc…xyz0123…`).
+- **GitHub node IDs** (`PR_kwDO…`, `PRRT_kwDO…`, `R_kgDO…`), **a provider key prefix on its own**
+  (`pypi-AgEIcHlwaS5vcmc`, as in the table above), **Android app directories**
+  (`/data/app/~~…==/<package>-…==/`) and **Swift mangled symbols** (`$s10Foundation…`, `_TtC…`):
+  a whole word that starts with `$s`, `$S`, `_$s`, `_T0` or `_Tt` and holds only letters, digits,
+  `_` and `$`, so `$STORE=<token>` is read. A token of letters and digits alone after such a prefix
+  (`_Tt<token>`) is still missed.
+
+**Passwords**: a generated password is caught when it is long enough and its symbols do not cut it
+apart. Measured on 10 000 random passwords of 16 to 32 characters per set (any finding / the whole
+password redacted): letters, digits and `!@#$%^&*`, 93% / 88%; the same and `-_=+.:?/~`, 92% / 89%;
+any printable punctuation, 52% / 44%. A password over every printable symbol is often cut by a
+quote, bracket or `,` into words of fewer than 16 characters, and the run is read whole only when it
+holds two of `!#$%&*?@^~` and no code marks: reading more runs flags code (`f.run(["up"])).toBe(0`) by
+the hundred in a typical repository. A password with no symbol is a base64 token, read from 20
+characters.
+
+Not handled yet: base64 data wrapped over several lines (each line is a token of its own) and base64
+of JSON that is no JWT (`eyJ…` with no dots), both flagged. Issue #28 adds tot's classifier where the
+rules end (`judge` in `src/entropy.rs`). The false-positive rate on the evaluation corpus is to be
+recorded once that corpus lands.
+
+Scanning is linear in the input, base64 PEM decoding included (at most 64 KiB per token); a test
+scans 1, 2 and 4 MiB of adversarial inputs under a time cap a quadratic scan cannot meet.

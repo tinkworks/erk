@@ -14,6 +14,7 @@ publish.workspace = true
 doctest = false
 
 [dev-dependencies]
+serde_json.workspace = true
 tear-pbt.workspace = true
 
 [lints]

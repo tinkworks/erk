@@ -355,7 +355,7 @@ fn pem_body_len(body: &[u8]) -> usize {
 
 impl PrivateKeyBlock {
     /// The end of the block that starts at `start`, if it is one.
-    fn block_end(input: &[u8], start: usize) -> Option<usize> {
+    pub(crate) fn block_end(input: &[u8], start: usize) -> Option<usize> {
         let label_start = start.saturating_add(BEGIN.len());
         let rest = input.get(label_start..)?;
         let window = rest.get(..rest.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?;
@@ -437,6 +437,18 @@ mod tests {
         format!("{}{}", String::from_utf8_lossy(prefix), body(format.class, len))
     }
 
+    /// A body of `len` bytes of `class` that does not look random: the first four bytes of the class
+    /// over and over. The tests scan with every detector, and the entropy detector rightly flags a
+    /// random body wherever it is (a key one byte off its format, a JWT missing a part); where a test
+    /// is about what a format detector does not match, or counts its hits, its body is this one.
+    fn quiet_body(class: Class, len: usize) -> String {
+        class.alphabet().iter().take(4).cycle().take(len).map(|&b| char::from(b)).collect()
+    }
+
+    fn quiet_example(format: &Format, prefix: &[u8], len: usize) -> String {
+        format!("{}{}", String::from_utf8_lossy(prefix), quiet_body(format.class, len))
+    }
+
     fn scan(text: &str) -> (String, Vec<&'static str>) {
         let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
         let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
@@ -487,9 +499,9 @@ mod tests {
     fn a_body_too_short_or_too_long_is_no_hit() {
         for format in formats() {
             let prefix = format.prefixes.first().copied().unwrap_or_default();
-            let short = example(&format, prefix, format.body.start.saturating_sub(1));
+            let short = quiet_example(&format, prefix, format.body.start.saturating_sub(1));
             // A letter (or digit) after the longest body: the run is one byte too long.
-            let long = format!("{}{}", example(&format, prefix, format.body.end.saturating_sub(1)), 'a');
+            let long = format!("{}{}", quiet_example(&format, prefix, format.body.end.saturating_sub(1)), 'a');
             for text in [short, long] {
                 let (redacted, kinds) = scan(&format!("x {text} y"));
                 assert!(kinds.is_empty(), "{}: {text:?} was a hit", format.kind);
@@ -502,7 +514,7 @@ mod tests {
     fn a_prefix_in_the_middle_of_a_word_is_no_hit() {
         for format in formats() {
             let prefix = format.prefixes.first().copied().unwrap_or_default();
-            let key = example(&format, prefix, format.body.start);
+            let key = quiet_example(&format, prefix, format.body.start);
             let text = format!("word{key} and _{key}");
             let (_, kinds) = scan(&text);
             assert!(kinds.is_empty(), "{}: {text:?}", format.kind);
@@ -540,6 +552,11 @@ mod tests {
         format!("eyJ{}.eyJ{}.{}", body(Class::UrlSafe, header), body(Class::UrlSafe, payload), body(Class::UrlSafe, signature))
     }
 
+    fn quiet_jwt(header: usize, payload: usize, signature: usize) -> String {
+        let part = |len| quiet_body(Class::UrlSafe, len);
+        format!("eyJ{}.eyJ{}.{}", part(header), part(payload), part(signature))
+    }
+
     #[test]
     fn a_jwt_is_redacted() {
         let token = jwt(20, 40, 43);
@@ -551,11 +568,11 @@ mod tests {
     #[test]
     fn a_jwt_missing_a_part_or_with_a_short_part_is_no_hit() {
         for text in [
-            format!("eyJ{}.eyJ{}", body(Class::UrlSafe, 20), body(Class::UrlSafe, 40)),
-            jwt(20, 40, 5),
-            jwt(2, 40, 43),
-            format!("eyJ{}.{}.{}", body(Class::UrlSafe, 20), body(Class::UrlSafe, 43), body(Class::UrlSafe, 43)),
-            format!("x{}", jwt(20, 40, 43)),
+            format!("eyJ{}.eyJ{}", quiet_body(Class::UrlSafe, 20), quiet_body(Class::UrlSafe, 40)),
+            quiet_jwt(20, 40, 5),
+            quiet_jwt(2, 40, 43),
+            format!("eyJ{}.{}.{}", quiet_body(Class::UrlSafe, 20), quiet_body(Class::UrlSafe, 43), quiet_body(Class::UrlSafe, 43)),
+            format!("x{}", quiet_jwt(20, 40, 43)),
         ] {
             let (_, kinds) = scan(&text);
             assert!(kinds.is_empty(), "{text:?}");
@@ -564,7 +581,7 @@ mod tests {
 
     #[test]
     fn a_jwt_part_over_the_limit_is_no_hit_and_scanning_stays_linear() {
-        let (_, kinds) = scan(&jwt(JWT_PART_LIMIT, 40, 43));
+        let (_, kinds) = scan(&quiet_jwt(JWT_PART_LIMIT, 40, 43));
         assert_eq!(kinds.len(), 0);
         let (_, kinds) = scan(&"eyJ".repeat(20_000));
         assert_eq!(kinds.len(), 0);
@@ -606,11 +623,15 @@ mod tests {
             "-----BEGIN RSA PRIVATE KEY-----\n\nsee the docs".to_owned(),
             pem("PUBLIC KEY", 3, true),
             pem("CERTIFICATE", 3, true),
-            pem("lowercase private key", 3, true),
         ] {
             let (_, kinds) = scan(&text);
             assert!(kinds.is_empty(), "{text:?}");
         }
+        // A label this detector does not read is no `private-key-block`, but its random body is still
+        // flagged, line by line, by the entropy detector.
+        let (redacted, kinds) = scan(&pem("lowercase private key", 3, true));
+        assert_eq!(kinds, ["high-entropy"; 3]);
+        assert!(!redacted.contains(&body(Class::Alnum, 64)));
     }
 
     #[test]
@@ -647,7 +668,7 @@ mod tests {
     #[test]
     fn a_format_detector_stops_only_after_the_hit_limit_is_exceeded() {
         let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
-        let key = example(&format, b"ghp_", 36);
+        let key = quiet_example(&format, b"ghp_", 36);
         let text = format!("{key} {key}");
         let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
         assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
@@ -655,9 +676,28 @@ mod tests {
     }
 
     #[test]
+    fn a_key_the_entropy_detector_also_finds_takes_one_hit_slot() {
+        // A random body: the entropy detector flags the key too, inside the format's hit.
+        let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
+        let key = example(&format, b"ghp_", 36);
+        let entropy = Scanner::new(crate::entropy::detectors()).scan(key.as_bytes()).expect("scans");
+        assert_eq!(entropy.report.findings().len(), 1, "the entropy detector flags the key");
+        let at = |text: &str, max_hits| {
+            Scanner::default()
+                .with_limits(crate::Limits { max_hits, ..crate::Limits::default() })
+                .scan(text.as_bytes())
+                .map(|s| s.report.findings().iter().map(|f| f.kind().name()).collect::<Vec<_>>())
+        };
+        assert_eq!(at(&format!("token {key}\n"), 1), Ok(vec!["github-pat"]));
+        let two = format!("{key} {key}");
+        assert_eq!(at(&two, 1), Err(crate::ScanError::TooManyHits { limit: 1 }));
+        assert_eq!(at(&two, 2), Ok(vec!["github-pat", "github-pat"]));
+    }
+
+    #[test]
     fn a_jwt_or_private_key_after_the_limit_is_used_up_fails_the_scan() {
         let key = pem("PRIVATE KEY", 3, true);
-        let token = jwt(20, 40, 43);
+        let token = quiet_jwt(20, 40, 43);
         for (text, kind) in [(format!("{token} {token}"), "jwt"), (format!("{key}\n{key}"), "private-key-block")] {
             let at =
                 |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
@@ -665,7 +705,7 @@ mod tests {
             assert!(at(2).is_ok(), "{kind}");
         }
         // The limit is used up by an earlier detector before PrivateKeyBlock runs.
-        let text = format!("{} {key}", example(&formats().into_iter().next().expect("a format"), b"AGE-SECRET-KEY-1", 58));
+        let text = format!("{} {key}", quiet_example(&formats().into_iter().next().expect("a format"), b"AGE-SECRET-KEY-1", 58));
         let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
         assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
         assert!(at(2).is_ok());
