@@ -19,8 +19,8 @@
 //! positives are held down only by rules that cannot hide a real secret (all in `README.md`): the
 //! key's last word must be a secret word (`password_hint`, `passwordless`, `token_count`,
 //! `max_tokens` and `eos_token` are not secret keys); placeholders, references and empty values are
-//! no hit, each only as the whole value and only in a form that provably holds no secret
-//! ([`is_placeholder`]); an unquoted value made only of names, dots and brackets that is a call, an
+//! no hit, each only as the whole value and only in a form that holds no secret, provably or by a
+//! strong convention ([`is_placeholder`]); an unquoted value made only of names, dots and brackets that is a call, an
 //! index or a field of the key's own name is code, no hit ([`is_code`]); an unquoted value after
 //! `key:` with more words after it on the line is prose, no hit.
 //!
@@ -152,14 +152,18 @@ fn after_escape(input: &[u8], start: usize, end: usize) -> usize {
 /// A value's range when it is a hit, and where scanning resumes.
 type Value = (Option<Range<usize>>, usize);
 
-/// Whether a value is read where `$NAME` is expanded: a shell or `.env` value, unquoted or in
-/// double quotes. Elsewhere (JSON, YAML, a header, a generic `key=value`) a leading `$` is part of
-/// the value: `"$PASSWORD"` is a secret. Even where it is expanded, only an environment variable
-/// name (`$DB_PASSWORD`) is a reference: a line-start `name=` may be a `.properties` or INI line,
-/// which reads `$ecretP4ss` literally.
+/// How a value's bytes are read when deciding whether it is a placeholder.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Interp {
+    /// A `.env` value of an environment-style key (`DB_PASSWORD=`, `[A-Z_][A-Z0-9_]*`), unquoted or
+    /// in double quotes: `$NAME` is a reference by convention. `#{x}` is literal there.
     Shell,
+    /// A value read as written: a shell or `.env` value of any other key, which may be a
+    /// `.properties` or INI line (`password=$HUNTER2X` holds `$HUNTER2X` in Java), a value in shell
+    /// single quotes, a `.properties` or INI line. Neither `$NAME` nor `#{x}` is a placeholder.
+    Verbatim,
+    /// Anything else (JSON, YAML, a header, a generic `key=value`): `$NAME` is part of the value
+    /// (`"$PASSWORD"` is a secret); `#{x}` is a template.
     Literal,
 }
 
@@ -194,19 +198,22 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
 ];
 
 /// True for a whole value that is a placeholder, a reference to a secret kept elsewhere, or a mask,
-/// not a secret. A value is skipped only when it provably holds no secret; anything else is
-/// redacted. Each form must be the whole value, so a secret after it (`${X}hunter2`,
-/// `[ERK:x]hunter2`) is still a hit. `NAME` is an environment variable name, `[A-Z_][A-Z0-9_]*`:
+/// not a secret. A value is skipped only when it holds no secret, provably or by a strong
+/// convention (references and simple templates); anything else is redacted. Each form must be the
+/// whole value, so a secret after it (`${X}hunter2`, `[ERK:x]hunter2`) is still a hit. `NAME` is an
+/// environment variable name, `[A-Z_][A-Z0-9_]*`:
 ///
 /// - one of [`PLACEHOLDER_WORDS`] (any case);
 /// - erk's own `[ERK:<kind>]`, so redacting twice changes nothing;
-/// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere (a default after `:-` may be a secret, so it is
-///   a hit; so is `${db.password}` or `${Hunter2x}`);
-/// - in shell and `.env` values only ([`Interp::Shell`]): `$NAME`. `$ecretP4ss` and `$hunter` are
-///   no variable names, and a command substitution (`$(…)`, a backtick command) may hold the secret
-///   literally (`$(echo -n 'hunter2' | base64)`): all are hits;
-/// - a template in its simplest form ([`is_template`]): `{{ x }}`, `{{ .Values.pw | b64enc }}`,
-///   `<%= x %>`, `#{x}`, `%(x)s`, `%s`;
+/// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere, by convention (a default after `:-` may be a
+///   secret, so it is a hit; so is `${db.password}` or `${Hunter2x}`);
+/// - in `.env` values of an environment-style key only ([`Interp::Shell`]): `$NAME`, by convention.
+///   `password=$HUNTER2X` may be a `.properties` line, which reads it literally; `$ecretP4ss` and
+///   `$hunter` are no variable names; a command substitution (`$(…)`, a backtick command) may hold
+///   the secret literally (`$(echo -n 'hunter2' | base64)`): all are hits;
+/// - a template in its simplest form ([`is_template`]), by convention: `{{ x }}`,
+///   `{{- .Values.pw | b64enc -}}`, `<%= x %>`, `%(x)s`, `%s`, and `#{x}` except in shell and
+///   `.env` values, which read it literally;
 /// - a value in angle brackets with none inside (`<password>`), but not an ERB tag (`<% … %>`);
 /// - `your_…`/`your-…`;
 /// - one mask character repeated (`****`, `xxxx`, `....`).
@@ -219,7 +226,7 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
         || is_erk_placeholder(value)
         || is_braced_reference(value)
         || (interp == Interp::Shell && value.strip_prefix(b"$").is_some_and(is_env_var))
-        || is_template(value)
+        || (is_template(value) && !(interp != Interp::Literal && value.starts_with(b"#{")))
         || lower == b"%s"
         || (lower.len() >= 2
             && first == Some(b'<')
@@ -260,29 +267,48 @@ fn is_braced_reference(value: &[u8]) -> bool {
     is_env_var(name)
 }
 
-/// Template openers and their closers. A generic value that starts with one is read through its
-/// closer ([`generic_end`]); only a simple one is a placeholder ([`is_template`]).
-const TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{", b"}}"), (b"{%", b"%}"), (b"<%", b"%>"), (b"#{", b"}")];
+/// Template openers and their closers, the longest first. A template in a value is read through its
+/// closer, blanks and all ([`template_at`]); only a simple one is a placeholder ([`is_template`]).
+const TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{{", b"}}}"), (b"{{", b"}}"), (b"{%", b"%}"), (b"<%", b"%>"), (b"#{", b"}")];
 
-/// Templates that are placeholders when their body is a simple expression ([`is_simple_expression`]).
-/// `{% … %}` is a statement and `<% … %>` runs code: neither is a value, so neither is a placeholder.
-const SIMPLE_TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{", b"}}"), (b"<%=", b"%>"), (b"#{", b"}")];
+/// A template that is a placeholder when its body is a simple expression ([`is_simple_expression`]).
+struct SimpleTemplate {
+    open: &'static [u8],
+    /// A marker the body may start with.
+    lead: &'static [u8],
+    close: &'static [u8],
+    /// A marker the body may end with.
+    trail: &'static [u8],
+}
+
+/// The markers are Jinja, Go and ERB whitespace control (`{{- x -}}`, `<%= x -%>`) and ERB's
+/// unescaped output (`<%== x %>`). `{% … %}` is a statement and `<% … %>` runs code: neither is a
+/// value, so neither is a placeholder.
+const SIMPLE_TEMPLATES: &[SimpleTemplate] = &[
+    SimpleTemplate { open: b"{{", lead: b"-", close: b"}}", trail: b"-" },
+    SimpleTemplate { open: b"<%=", lead: b"=", close: b"%>", trail: b"-" },
+    SimpleTemplate { open: b"#{", lead: b"", close: b"}", trail: b"" },
+];
 
 /// The longest template that is a placeholder; a longer one is redacted.
 const MAX_TEMPLATE: usize = 256;
 
 /// A whole value that is one template in its simplest form, at most [`MAX_TEMPLATE`] bytes: a
 /// [`SIMPLE_TEMPLATES`] opener, a simple expression and its closer (`{{ vault_token }}`,
-/// `{{ .Values.pw | b64enc }}`, `<%= pw %>`, `#{pw}`), or `%(name)s`. A template with anything more
+/// `{{- .Values.pw | b64enc -}}`, `<%= pw %>`, `#{pw}`), or `%(name)s`. A template with anything more
 /// (a literal, quotes, a comma, `=`, parentheses: `{{ x | default('hunter2') }}`) may hold the
 /// secret, so it is a hit.
 fn is_template(value: &[u8]) -> bool {
     if value.len() > MAX_TEMPLATE {
         return false;
     }
-    let simple = SIMPLE_TEMPLATES
-        .iter()
-        .any(|(open, close)| value.strip_prefix(*open).and_then(|r| r.strip_suffix(*close)).is_some_and(is_simple_expression));
+    let simple = SIMPLE_TEMPLATES.iter().any(|&SimpleTemplate { open, lead, close, trail }| {
+        value.strip_prefix(open).and_then(|r| r.strip_suffix(close)).is_some_and(|body| {
+            let body = if lead.is_empty() { body } else { body.strip_prefix(lead).unwrap_or(body) };
+            let body = if trail.is_empty() { body } else { body.strip_suffix(trail).unwrap_or(body) };
+            is_simple_expression(body)
+        })
+    });
     let printf = value
         .strip_prefix(b"%(")
         .and_then(|r| r.split_last())
@@ -398,7 +424,14 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
     }
     let lower = key.to_ascii_lowercase();
     let dsn_password = [b"password".as_slice(), b"passwd", b"pwd"].contains(&lower.as_slice());
-    let words = words(key);
+    // A number at the end counts the key, it does not name it: `password2`, `db_password_2`.
+    let mut words = words(key);
+    while words.last().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit())) {
+        words.pop();
+    }
+    if let Some(last) = words.last_mut() {
+        last.truncate(last.trim_end_matches(|c: char| c.is_ascii_digit()).len());
+    }
     let last = words.last()?.as_str();
     let prev = words.len().checked_sub(2).and_then(|i| words.get(i)).map_or("", String::as_str);
     let secret = if SECRET_WORDS.contains(&last) {
@@ -416,7 +449,8 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
     // `userPassWord`, `PassPhrase`. A last word that is itself a secret word (`maxToken`,
     // `nextPageToken`) was decided above.
     let decided = SECRET_WORDS.contains(&last) || SECRET_AFTER_A_WORD.contains(&last) || last == "key";
-    let run = lower.rsplit(|b| !b.is_ascii_alphanumeric()).next().unwrap_or_default();
+    let named = lower.iter().rposition(u8::is_ascii_alphabetic).map_or(0, |p| p.saturating_add(1));
+    let run = lower.get(..named).unwrap_or_default().rsplit(|b| !b.is_ascii_alphanumeric()).next().unwrap_or_default();
     let run = std::str::from_utf8(run).unwrap_or_default();
     let mixed = !decided
         && (SECRET_WORDS.contains(&run) || SECRET_SUFFIXES.iter().any(|s| run.ends_with(s)))
@@ -606,7 +640,9 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         if !info.secret {
             return None;
         }
-        let (value, resume) = yaml_value(input, end.saturating_add(1), column);
+        // A dotted key (`spring.datasource.password: …`) is a `.properties` line as often as YAML.
+        let dotted = input.get(start..end).is_some_and(|k| k.contains(&b'.'));
+        let (value, resume) = yaml_value(input, end.saturating_add(1), column, dotted);
         return Some(Found { syntax: Syntax::Yaml, value, resume });
     }
     let p = skip_blank(input, end);
@@ -623,8 +659,16 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     }
     let plain_equals = p == end && get(input, p) == Some(b'=') && after == p.saturating_add(1);
     if plain_equals && matches!(lead, Lead::LineStart { .. } | Lead::Export) && input.get(start..end).is_some_and(is_env_name) {
-        let (value, resume) = env_value(input, after);
+        let dotenv = input.get(start..end).is_some_and(is_env_var);
+        let (value, resume) = env_value(input, after, dotenv);
         return Some(Found { syntax: Syntax::Env, value, resume });
+    }
+    // Any other key at the start of a line before a bare `=` is a `.properties` or INI line
+    // (`spring.datasource.password=…`, `password = …`). A flag (`--password=…`) is none.
+    let bare_equals = get(input, p) == Some(b'=') && after == p.saturating_add(1);
+    if bare_equals && matches!(lead, Lead::LineStart { .. }) && get(input, start) != Some(b'-') {
+        let (value, resume) = properties_value(input, v, &info.field);
+        return Some(Found { syntax: Syntax::Generic, value, resume });
     }
     // `key:value` with nothing between is a URL, a URN or a `user:password` pair, not this.
     if sep == Sep::Colon && !get(input, after).is_some_and(|b| is_blank(b) || QUOTES.contains(&b)) {
@@ -637,7 +681,8 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
 /// An unquoted value after a quoted key whose opening quote is at `quote`. At the start of a line
 /// after `: ` (YAML, or pretty-printed JSON) it is a block scalar or the rest of the line before a
 /// ` #` comment and a trailing `,`; elsewhere (`{"password": x}`) it is read as a generic value.
-/// Objects, arrays and aliases are no hit; numbers are.
+/// Objects, arrays and aliases are no hit; numbers are. A template is read before the test for an
+/// object, so `"password": {{ x | default("hunter2") }}` is a hit ([`template_at`]).
 fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize, info: &KeyInfo) -> Value {
     let v = skip_blank(input, after);
     let column = match lead(input, quote) {
@@ -646,7 +691,9 @@ fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize,
     };
     let line_start = column.is_some();
     match get(input, v) {
-        None | Some(b'\r' | b'\n' | b'{' | b'[' | b'*') => return (None, v),
+        None | Some(b'\r' | b'\n') => return (None, v),
+        _ if starts_template(input, v) => {}
+        Some(b'{' | b'[' | b'*') => return (None, v),
         Some(b'|' | b'>') if line_start => {
             if let Some(found) = block_scalar(input, v, column.unwrap_or_default()) {
                 return found;
@@ -655,9 +702,8 @@ fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize,
         _ => {}
     }
     if line_start && sep == Sep::Colon {
-        let end = line_end(input, v);
-        let line = input.get(v..end).unwrap_or_default();
-        let comment = line.windows(2).position(|w| matches!(w, [b' ' | b'\t', b'#'])).map_or(end, |c| v.saturating_add(c));
+        let comment = line_value_end(input, v, true, false);
+        let end = line_end(input, comment);
         let mut range = trim_end(input, v..comment);
         if range.end > range.start && before(input, range.end) == Some(b',') {
             range = trim_end(input, range.start..range.end.saturating_sub(1));
@@ -752,41 +798,120 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
     (accept(input, trim_end(input, first..end), Interp::Literal), end)
 }
 
-/// A shell or `.env` value after `=` at `after`. Blanks after the `=` are skipped (dotenv trims
-/// them); then double quotes (backslash escapes), single quotes (no escapes), both may span lines;
-/// or an unquoted value that runs, as in dotenv, to the line end or to a blank followed by `#` (a
-/// comment); `\` at a line end continues it on the next line. A comment starts only after a value:
-/// a `#` first, after blanks or not, is part of the value (python-dotenv and Java `.properties`
-/// both read `KEY= #x` as `#x`). `#`, `;`, `&`, `|`, `<`, `>` and blanks inside are part of it:
-/// dotenv reads them literally, and where the line is a shell command (`PGPASSWORD=x psql`)
-/// redacting the rest of it hides only the command. `$NAME` and `${NAME}` are references
-/// ([`Interp::Shell`]): no hit; `$(…)` and backticks may hold the secret, so they are hits.
-fn env_value(input: &[u8], after: usize) -> Value {
+/// A shell or `.env` value after `=` at `after`, of a key that is `dotenv` (`[A-Z_][A-Z0-9_]*`) or
+/// not. Blanks after the `=` are skipped (dotenv trims them); then double quotes (backslash
+/// escapes), single quotes (no escapes), both may span lines; or an unquoted value that runs to the
+/// line end ([`line_value_end`]); `\` at a line end continues it on the next line. `#`, `;`, `&`,
+/// `|`, `<`, `>` and blanks inside are part of it: dotenv reads them literally, and where the line is
+/// a shell command (`PGPASSWORD=x psql`) redacting the rest of it hides only the command.
+///
+/// Only a `dotenv` key's value is read as dotenv: a blank followed by `#` after the value starts a
+/// comment, and `$NAME` and `${NAME}` are references ([`Interp::Shell`]), no hit. Any other key
+/// (`password=`, `db_password=`) may be a `.properties` or INI line, which has no trailing comments
+/// and reads `$` literally: its value runs to the line end, `$NAME` is a hit, and a quoted value
+/// with more after its closing quote runs to the line end too ([`quoted_line_value`]). A comment
+/// never starts the value: python-dotenv and Java both read `KEY= #x` as `#x`. `$(…)` and backticks
+/// may hold the secret, so they are hits.
+fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
     let v = skip_blank(input, after);
+    let interp = if dotenv { Interp::Shell } else { Interp::Verbatim };
     match get(input, v) {
-        Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Shell),
-        Some(b'\'') => quoted_value(input, v, Escape::None, true, Interp::Literal),
+        Some(b'"') if dotenv => quoted_value(input, v, Escape::Backslash, true, interp),
+        Some(b'\'') if dotenv => quoted_value(input, v, Escape::None, true, Interp::Verbatim),
+        Some(b'"') => quoted_line_value(input, v, Escape::Backslash, true, interp),
+        Some(b'\'') => quoted_line_value(input, v, Escape::None, true, interp),
         _ => {
-            let mut at = v;
-            while let Some(b) = get(input, at) {
-                match b {
-                    b'\\' => {
-                        let crlf = get(input, at.saturating_add(1)) == Some(b'\r') && get(input, at.saturating_add(2)) == Some(b'\n');
-                        at = at.saturating_add(if crlf { 3 } else { 2 });
-                    }
-                    b'\r' | b'\n' => break,
-                    b' ' | b'\t' => {
-                        let next = skip_blank(input, at);
-                        if get(input, next) == Some(b'#') {
-                            break;
-                        }
-                        at = next;
-                    }
-                    _ => at = at.saturating_add(1),
-                }
+            let end = line_value_end(input, v, dotenv, true);
+            (accept(input, trim_end(input, v..end), interp), end)
+        }
+    }
+}
+
+/// The end of an unquoted value at `v` that runs to its line end. Templates in it are read through
+/// their closers, blanks and `#` included, and a statement or an unclosed template runs to the line
+/// end ([`template_at`]). With `continuation`, a `\` at a line end continues the value on the next
+/// line. With `comments` (dotenv, YAML), a blank followed by `#` after the value ends it; a `#`
+/// first, after blanks or not, is part of the value. A lone `\r` does not end the line.
+fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) -> usize {
+    let mut at = v;
+    loop {
+        match template_at(input, at) {
+            Some(TemplateEnd::Closed(end)) => {
+                at = end;
+                continue;
             }
-            let end = at.min(input.len());
-            (accept(input, trim_end(input, v..end), Interp::Shell), end)
+            Some(TemplateEnd::Line(end)) => return end,
+            None => {}
+        }
+        let Some(b) = get(input, at) else { break };
+        match b {
+            b'\\' if continuation => {
+                let crlf = get(input, at.saturating_add(1)) == Some(b'\r') && get(input, at.saturating_add(2)) == Some(b'\n');
+                at = at.saturating_add(if crlf { 3 } else { 2 });
+            }
+            b'\n' => break,
+            b' ' | b'\t' if comments && at > v => {
+                let next = skip_blank(input, at);
+                if get(input, next) == Some(b'#') {
+                    break;
+                }
+                at = next;
+            }
+            _ => at = at.saturating_add(1),
+        }
+    }
+    at.min(input.len())
+}
+
+/// A quoted value on a line that may hold more after its closing quote, where quotes may be
+/// literal: a `.properties` or INI line reads `password="abc" #x` as all of `"abc" #x`. When only
+/// blanks, `;` or `,` follow the closing quote on its line, the value is the inside of the quotes,
+/// read with `interp`; otherwise it is everything from the opening quote to that line end, read
+/// verbatim. A cut-off value is read as by [`quoted_value`].
+fn quoted_line_value(input: &[u8], open: usize, escape: Escape, multiline: bool, interp: Interp) -> Value {
+    let q = quoted(input, open, escape, multiline);
+    if !q.closed {
+        return quoted_value(input, open, escape, multiline, interp);
+    }
+    let end = line_end(input, q.end);
+    let rest = input.get(q.end..end).unwrap_or_default();
+    if rest.iter().all(|&b| is_blank(b) || b"\r;,".contains(&b)) {
+        return (accept(input, q.inner, interp), q.end);
+    }
+    (accept(input, trim_end(input, open..end), Interp::Verbatim), end)
+}
+
+/// The value of a `.properties` or INI line (`spring.datasource.password=…`, `password = …` at the
+/// start of a line). Java and Python's configparser have no trailing comments and read the rest of
+/// the line, `#`, blanks and all, so the value runs to the line end, continued after a `\` at it
+/// ([`line_value_end`]), and is read verbatim. A quoted value is read as in code, unless more follows
+/// its closing quote ([`quoted_line_value`]). The line may be code: a value that is code
+/// ([`is_code`]) is no hit when nothing but blanks and `;` follow it on its line, after its string
+/// argument and closer if it has one (`os.environ["X"]`; not `os.environ["X"] + "hunter2"`).
+fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
+    match get(input, v) {
+        Some(q) if QUOTES.contains(&q) => quoted_line_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
+        _ => {
+            let run = generic_end(input, v);
+            let end = line_value_end(input, v, false, true);
+            let range = trim_end(input, v..end);
+            let code_end = if get(input, run).is_some_and(|q| QUOTES.contains(&q)) {
+                // The string argument and the closer of a call or an index.
+                let arg = quoted(input, run, Escape::Backslash, false);
+                (arg.closed && get(input, arg.end).is_some_and(|b| b == b')' || b == b']')).then(|| arg.end.saturating_add(1))
+            } else {
+                Some(run)
+            };
+            let trivial = |from: usize| input.get(from..range.end).is_some_and(|r| r.iter().all(|&b| is_blank(b) || b == b';'));
+            if let Some(code_end) = code_end
+                && run > v
+                && code_end <= range.end
+                && trivial(code_end)
+                && is_code(input, v..run, field)
+            {
+                return (None, code_end);
+            }
+            (accept(input, range, Interp::Verbatim), end)
         }
     }
 }
@@ -795,9 +920,15 @@ fn env_value(input: &[u8], after: usize) -> Value {
 /// the key; quoted scalars may span lines; a plain scalar is the rest of the line before a ` #`
 /// comment and is no hit if it has a blank inside (prose looks like that, secrets do not). A `#`
 /// first is part of the value, not a comment: the line may be a `.properties` `key: value`, which
-/// reads `password: #x` as `#x`. Aliases (`*x`) and flow collections (`{`, `[`) are no hit; a tag
-/// or anchor (`!x`, `&x`) is skipped.
-fn yaml_value(input: &[u8], after: usize, column: usize) -> Value {
+/// reads `password: #x` as `#x`. A template (`{{ … }}`, `{% … %}`, `<% … %>`, a Helm `Secret`'s
+/// usual form) is read first, through its closer, to the line end before a ` #` comment, blanks
+/// and all ([`line_value_end`]); a statement runs to the line end. Aliases (`*x`) and flow
+/// collections (`{`, `[`) are no hit; a tag or anchor (`!x`, `&x`) is skipped.
+///
+/// A `dotted` key (`spring.datasource.password: …`) is read as a `.properties` line: after any
+/// block scalar, the value runs to the line end, `#` and blanks included, and a quoted one with
+/// more after its closing quote does too ([`quoted_line_value`]).
+fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value {
     let mut v = skip_blank(input, after);
     for _ in 0..2 {
         if matches!(get(input, v), Some(b'!' | b'&')) {
@@ -806,21 +937,26 @@ fn yaml_value(input: &[u8], after: usize, column: usize) -> Value {
     }
     match get(input, v) {
         None | Some(b'\r' | b'\n') => (None, v),
-        Some(b'|' | b'>') => block_scalar(input, v, column).unwrap_or_else(|| yaml_plain(input, v)),
+        Some(b'|' | b'>') => block_scalar(input, v, column).unwrap_or_else(|| yaml_plain(input, v, dotted)),
+        Some(b'"') if dotted => quoted_line_value(input, v, Escape::Backslash, true, Interp::Literal),
+        Some(b'\'') if dotted => quoted_line_value(input, v, Escape::Doubling, true, Interp::Literal),
         Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Literal),
         Some(b'\'') => quoted_value(input, v, Escape::Doubling, true, Interp::Literal),
+        _ if dotted || starts_template(input, v) => yaml_plain(input, v, dotted),
         Some(b'*' | b'{' | b'[') => (None, v.saturating_add(1)),
-        Some(_) => yaml_plain(input, v),
+        Some(_) => yaml_plain(input, v, false),
     }
 }
 
-fn yaml_plain(input: &[u8], v: usize) -> Value {
-    let end = line_end(input, v);
-    let line = input.get(v..end).unwrap_or_default();
-    let comment = line.windows(2).position(|w| matches!(w, [b' ' | b'\t', b'#'])).map_or(end, |c| v.saturating_add(c));
-    let range = trim_end(input, v..comment);
-    let prose = input.get(range.clone()).is_some_and(|value| value.iter().any(|&b| is_blank(b)));
-    (if prose { None } else { accept(input, range, Interp::Literal) }, end)
+/// A plain scalar at `v`, or a value that starts with a template, or any value of a `dotted` key.
+/// Only a plain scalar with no template in front is prose when it has a blank inside.
+fn yaml_plain(input: &[u8], v: usize, dotted: bool) -> Value {
+    let stop = line_value_end(input, v, !dotted, false);
+    let end = line_end(input, stop);
+    let range = trim_end(input, v..stop);
+    let prose = !dotted && !starts_template(input, v) && input.get(range.clone()).is_some_and(|value| value.iter().any(|&b| is_blank(b)));
+    let interp = if dotted { Interp::Verbatim } else { Interp::Literal };
+    (if prose { None } else { accept(input, range, interp) }, end)
 }
 
 /// A block scalar whose `|` or `>` is at `v`: the lines after it that are blank or indented more
@@ -904,32 +1040,71 @@ fn braced_value(input: &[u8], open: usize) -> Value {
 /// string's `&`, and quotes. Brackets are read by [`generic_end`].
 const GENERIC_STOP: &[u8] = b",;&\"'`";
 
+/// Where a template that starts in a value ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TemplateEnd {
+    /// Just after its closer: the value may go on.
+    Closed(usize),
+    /// At the end of its line (the `\n` or the input's end), and so does the value.
+    Line(usize),
+}
+
+/// Whether a template opener ([`TEMPLATES`]) is at `at`.
+fn starts_template(input: &[u8], at: usize) -> bool {
+    input.get(at..).is_some_and(|rest| TEMPLATES.iter().any(|(open, _)| rest.starts_with(open)))
+}
+
+/// The template that starts at `at`, if one does ([`TEMPLATES`]). An output template (`{{ … }}`,
+/// `<%= … %>`, `#{…}`) is read through its closer, blanks and all, however long; one with no closer
+/// on its line runs to the line end. A statement (`{% … %}`, or `<% … %>` without `=`) may wrap a
+/// literal in a condition (`{% if prod %}hunter2{% else %}…{% endif %}`), so it runs to the line
+/// end. The closer search stops at the line end, and the value ends no earlier, so no byte is read
+/// again for the next value.
+fn template_at(input: &[u8], at: usize) -> Option<TemplateEnd> {
+    let rest = input.get(at..)?;
+    let &(open, close) = TEMPLATES.iter().find(|(open, _)| rest.starts_with(open))?;
+    let statement = open == b"{%" || (open == b"<%" && get(input, at.saturating_add(2)) != Some(b'='));
+    let mut p = at.saturating_add(open.len());
+    if !statement {
+        loop {
+            match get(input, p) {
+                None | Some(b'\n') => break,
+                Some(_) if input.get(p..).is_some_and(|r| r.starts_with(close)) => {
+                    return Some(TemplateEnd::Closed(p.saturating_add(close.len())));
+                }
+                Some(_) => p = p.saturating_add(1),
+            }
+        }
+    }
+    Some(TemplateEnd::Line(line_end(input, p.min(input.len()))))
+}
+
 /// The end of an unquoted generic value at `v`: the first blank, line end or [`GENERIC_STOP`] byte.
 /// Brackets opened inside the value are part of it with their closers (`hunter(2)`, `p@ss[w0rd]`); a
 /// closer with none open ends the value when the value could end after it (a blank, a separator,
 /// another closer: `f(password=x)`), and is part of it otherwise (`abc)def`). A backslash ends it
 /// before a string escape (`\n`, `\"`: the value is inside a quoted string) and escapes any other
-/// byte. A template at the start ([`TEMPLATES`]: `{{ vault_token }}`) is read through its closer,
-/// blanks and all, however long; one with no closer on its line runs to the line end. Either way the
-/// whole template is the value, so a long or unclosed one is redacted whole, never cut to `{{`.
+/// byte. A template anywhere in it ([`template_at`]: `{{ vault_token }}`) is read through its closer,
+/// blanks and all, and the value goes on after it (`{{ a }}{{ b }}` is one value); a statement or a
+/// template with no closer on its line runs to the line end. Either way the whole template is in the
+/// value, so a long, unclosed or conditional one is redacted whole, never cut to `{{`. A value with a
+/// template in it that ends at a blank before another template (`{{ a }} {% if p %}…`) is part of a
+/// template line, and runs to the line end too.
 fn generic_end(input: &[u8], v: usize) -> usize {
     let mut at = v;
-    let rest = input.get(v..).unwrap_or_default();
-    if let Some((open, close)) = TEMPLATES.iter().find(|(open, _)| rest.starts_with(open)) {
-        // The search stops at the closer or the line end, and the value ends no earlier, so no byte
-        // is read again for the next value.
-        let mut p = v.saturating_add(open.len());
-        loop {
-            match get(input, p) {
-                None | Some(b'\r' | b'\n') => return trim_end(input, v..p).end,
-                Some(_) if input.get(p..).is_some_and(|r| r.starts_with(close)) => break,
-                Some(_) => p = p.saturating_add(1),
-            }
-        }
-        at = p.saturating_add(close.len());
-    }
     let mut open: Vec<u8> = Vec::new();
-    while let Some(b) = get(input, at) {
+    let mut templated = false;
+    loop {
+        match template_at(input, at) {
+            Some(TemplateEnd::Closed(end)) => {
+                at = end;
+                templated = true;
+                continue;
+            }
+            Some(TemplateEnd::Line(end)) => return trim_end(input, v..end).end,
+            None => {}
+        }
+        let Some(b) = get(input, at) else { break };
         match b {
             b'(' | b'[' | b'{' => open.push(b),
             b')' | b']' | b'}' => {
@@ -954,6 +1129,9 @@ fn generic_end(input: &[u8], v: usize) -> usize {
                     continue;
                 }
             },
+            _ if is_blank(b) && templated && starts_template(input, skip_blank(input, at)) => {
+                return trim_end(input, v..line_end(input, at)).end;
+            }
             _ if b.is_ascii_whitespace() || GENERIC_STOP.contains(&b) => break,
             _ => {}
         }
@@ -964,7 +1142,7 @@ fn generic_end(input: &[u8], v: usize) -> usize {
 
 /// A generic value at `v`: quoted (backslash escapes; one line, but backticks may span lines) or an
 /// unquoted run ([`generic_end`]). An unquoted run is no hit when it is code ([`is_code`]) or, after a
-/// colon, when more words follow it on the line (prose).
+/// colon, when more words follow it on the line (prose), unless it starts with a template.
 fn generic_value(input: &[u8], v: usize, sep: Sep, field: &[u8]) -> Value {
     match get(input, v) {
         Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
@@ -973,7 +1151,8 @@ fn generic_value(input: &[u8], v: usize, sep: Sep, field: &[u8]) -> Value {
             if end == v {
                 return (None, end);
             }
-            if sep == Sep::Colon && !get(input, skip_blank(input, end)).is_none_or(|b| b"\r\n,;)]}".contains(&b)) {
+            let prose = sep == Sep::Colon && !starts_template(input, v);
+            if prose && !get(input, skip_blank(input, end)).is_none_or(|b| b"\r\n,;)]}".contains(&b)) {
                 return (None, end);
             }
             let code = is_code(input, v..end, field);
