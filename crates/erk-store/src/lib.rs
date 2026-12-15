@@ -19,7 +19,7 @@ use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use erk_scan::{EnrollError, Entry, KEY_LEN, Key, Record, RecordError, enroll};
+use erk_scan::{EnrollError, Entry, KEY_LEN, Key, Matcher, MatcherError, Record, RecordError, enroll};
 use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +54,8 @@ pub enum StoreError {
     DuplicateLabel,
     /// A stored entry failed validation.
     InvalidRecord(RecordError),
+    /// The entries could not build a matcher.
+    Matcher(MatcherError),
     /// The label or secret failed enrollment validation.
     Enroll(EnrollError),
     /// The store could not be encoded as JSON (not expected for these fields).
@@ -78,6 +80,7 @@ impl fmt::Display for StoreError {
             }
             Self::DuplicateLabel => f.write_str("store already has an entry with that label"),
             Self::InvalidRecord(err) => write!(f, "store entry is malformed: {err}"),
+            Self::Matcher(err) => write!(f, "store entries cannot build a matcher: {err}"),
             Self::Enroll(err) => write!(f, "cannot enroll secret: {err}"),
             Self::Encode => f.write_str("could not encode the store"),
         }
@@ -89,6 +92,7 @@ impl std::error::Error for StoreError {
         match self {
             Self::Io(err) => Some(err),
             Self::InvalidRecord(err) => Some(err),
+            Self::Matcher(err) => Some(err),
             Self::Enroll(err) => Some(err),
             _ => None,
         }
@@ -165,13 +169,21 @@ impl Store {
         self.entries.iter().map(|entry| entry.label.as_str()).collect()
     }
 
-    /// The in-memory entries, sorted by label, for building a matcher in issue #10.
+    /// The in-memory entries, sorted by label.
     ///
     /// Entries hold only labels, lengths, keyed tags and filter values, never secret bytes. The
     /// store's key is not exposed.
     #[must_use]
     pub fn entries(&self) -> &[Entry] {
         &self.entries
+    }
+
+    /// A matcher for this store's enrolled entries, keyed with the store's key.
+    ///
+    /// The matcher holds only the entries' labels and keyed tags; the key is not exposed and no
+    /// secret bytes exist in the store. Errors name the rule and quote no record or secret.
+    pub fn matcher(&self) -> Result<Matcher, StoreError> {
+        Matcher::new(&self.key, &self.entries).map_err(StoreError::Matcher)
     }
 
     fn persist(&self) -> Result<(), StoreError> {

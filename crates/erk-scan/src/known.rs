@@ -32,8 +32,34 @@ use ring::hmac;
 use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 
+use crate::detect::{Detector, Hits};
+use crate::report::{Kind, KindName};
+
 mod matcher;
 pub use matcher::{KnownHit, Matcher, MatcherError};
+
+/// The kind name of every known-secret hit: `known`.
+///
+/// A known hit gets the same redaction and report as any other finding, with placeholder
+/// `[ERK:known:<digest>]` and the entry's user-chosen label in the [`Finding`](crate::Finding),
+/// never in the placeholder.
+pub struct Known;
+
+impl KindName for Known {
+    const NAME: &'static str = "known";
+}
+
+impl Detector for Matcher {
+    fn kind(&self) -> Kind {
+        Kind::of::<Known>()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        for hit in self.find(input) {
+            hits.push_labeled(hit.range, hit.label);
+        }
+    }
+}
 
 /// The fixed window length, in bytes, slid over input text by the matcher.
 pub const WINDOW_LEN: usize = 16;
@@ -649,6 +675,213 @@ mod tests {
         let rendered = serde_json::to_vec(&record).expect("serialize");
         for window in secret.windows(4) {
             assert!(!rendered.windows(window.len()).any(|w| w == window), "record holds part of the secret");
+        }
+    }
+
+    /// A low-entropy runtime-built secret no built-in detector finds: only a known matcher does.
+    fn phrase_secret() -> Vec<u8> {
+        format!("{} phrase {} for matching", "ab".repeat(3), "cd".repeat(2)).into_bytes()
+    }
+
+    fn matcher_scanner(key: &Key, labels_and_secrets: &[(&str, &[u8])], matcher_first: bool) -> crate::Scanner {
+        let entries: Vec<Entry> = labels_and_secrets.iter().map(|&(label, secret)| enroll(key, label, secret).expect("enroll")).collect();
+        let matcher = Matcher::new(key, &entries).expect("matcher");
+        let known: Box<dyn Detector> = Box::new(matcher);
+        let mut detectors: Vec<Box<dyn Detector>> = Vec::new();
+        if matcher_first {
+            detectors.push(known);
+            detectors.extend(crate::builtin());
+        } else {
+            detectors.extend(crate::builtin());
+            detectors.push(known);
+        }
+        crate::Scanner::new(detectors)
+    }
+
+    #[test]
+    fn a_known_hit_has_kind_known_label_and_placeholder_without_the_secret() {
+        let key = fixed_key();
+        let secret = phrase_secret();
+        let scanner = matcher_scanner(&key, &[("my-label", &secret)], false);
+        let mut input = b"prefix \xff ".to_vec();
+        let start = input.len();
+        input.extend_from_slice(&secret);
+        let end = input.len();
+        input.extend_from_slice(b" suffix");
+        let scan = scanner.scan(&input).expect("scans");
+        let [finding] = scan.report.findings() else { panic!("one finding: {:?}", scan.report) };
+        assert_eq!(finding.kind(), Kind::of::<Known>());
+        assert_eq!(finding.kind().name(), "known");
+        assert_eq!(finding.label(), Some("my-label"));
+        assert_eq!(finding.range(), start..end);
+        let placeholder = finding.placeholder().as_str();
+        let digest = placeholder.strip_prefix("[ERK:known:").and_then(|p| p.strip_suffix(']')).expect("[ERK:known:<digest>]");
+        assert_eq!(digest.len(), 8, "{placeholder}");
+        assert!(digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)), "{placeholder}");
+        assert!(!placeholder.contains("my-label"), "the label stays out of the placeholder: {placeholder}");
+        let expected = [b"prefix \xff ".as_slice(), placeholder.as_bytes(), b" suffix"].concat();
+        assert_eq!(scan.redacted, expected);
+        assert!(!scan.redacted.windows(secret.len()).any(|w| w == secret.as_slice()), "secret remains in the output");
+
+        // Report debug and fields hold no window of the secret.
+        let mut rendered = format!("{:?}", scan.report);
+        rendered.push_str(&format!("{:?} {} {:?} {:?}", finding, finding.kind(), finding.placeholder(), finding.range()));
+        for window in secret.windows(4) {
+            assert!(!rendered.as_bytes().windows(window.len()).any(|w| w == window), "report holds part of the secret: {rendered}");
+        }
+
+        // Same placeholder within one scanner for the same secret at another position, and redacting
+        // twice changes nothing.
+        let mut alone = b"x".to_vec();
+        alone.extend_from_slice(&secret);
+        let again = scanner.scan(&alone).expect("scans");
+        assert_eq!(again.report.findings()[0].placeholder(), finding.placeholder());
+        let twice = scanner.scan(&scan.redacted).expect("scans");
+        assert!(twice.report.is_empty(), "{:?}", twice.report);
+        assert_eq!(twice.redacted, scan.redacted);
+    }
+
+    #[test]
+    fn the_same_secret_under_two_labels_gives_one_deterministic_finding() {
+        let key = fixed_key();
+        let secret = phrase_secret();
+        let alpha_first = matcher_scanner(&key, &[("alpha", &secret), ("beta", &secret)], false);
+        let beta_first = matcher_scanner(&key, &[("beta", &secret), ("alpha", &secret)], true);
+        for scanner in [&alpha_first, &beta_first] {
+            let scan = scanner.scan(&secret).expect("scans");
+            let [finding] = scan.report.findings() else { panic!("one finding: {:?}", scan.report) };
+            assert_eq!(finding.kind(), Kind::of::<Known>());
+            assert_eq!(finding.label(), Some("alpha"));
+            assert_eq!(finding.range(), 0..secret.len());
+        }
+    }
+
+    #[test]
+    fn a_known_secret_that_is_a_format_key_gets_the_representative_kind_and_label() {
+        let key = fixed_key();
+        let format_key = format!("ghp_{}", "aB3".repeat(12)).into_bytes();
+        // Built-in detectors first (as in `builtin()` plus a matcher): the format hit has the same
+        // range and runs first, so the finding is `github-pat` with no label.
+        let builtin_first = matcher_scanner(&key, &[("my-known", &format_key)], false);
+        let scan = builtin_first.scan(&format_key).expect("scans");
+        let [finding] = scan.report.findings() else { panic!("one finding: {:?}", scan.report) };
+        assert_eq!(finding.kind().name(), "github-pat");
+        assert_eq!(finding.label(), None);
+        assert!(!scan.redacted.windows(format_key.len()).any(|w| w == format_key.as_slice()));
+
+        // A matcher first (or starting earlier/longer) is the representative: kind `known` with
+        // its label, and the format hit inside it takes no slot.
+        let matcher_first = matcher_scanner(&key, &[("my-known", &format_key)], true);
+        let scan = matcher_first.scan(&format_key).expect("scans");
+        let [finding] = scan.report.findings() else { panic!("one finding: {:?}", scan.report) };
+        assert_eq!(finding.kind(), Kind::of::<Known>());
+        assert_eq!(finding.label(), Some("my-known"));
+        assert!(!scan.redacted.windows(format_key.len()).any(|w| w == format_key.as_slice()));
+    }
+
+    #[test]
+    fn an_empty_matcher_leaves_the_builtin_scan_behavior_identical() {
+        let key = fixed_key();
+        let empty = Matcher::new(&key, &[]).expect("empty matcher");
+        let mut detectors = crate::builtin();
+        detectors.push(Box::new(empty));
+        let with_empty = crate::Scanner::new(detectors);
+        let default = crate::Scanner::default();
+        let clean: &[u8] = b"plain text, nothing to find\n";
+        let a = with_empty.scan(clean).expect("scans");
+        let b = default.scan(clean).expect("scans");
+        assert_eq!(a.report.findings(), b.report.findings());
+        assert_eq!(a.redacted, b.redacted);
+        let format_key = format!("ghp_{}", "aB3".repeat(12));
+        let input = format!("token {format_key}\n");
+        let a = with_empty.scan(input.as_bytes()).expect("scans");
+        let b = default.scan(input.as_bytes()).expect("scans");
+        let shape = |scan: &crate::Scan| -> Vec<(Kind, std::ops::Range<usize>, Option<String>)> {
+            scan.report.findings().iter().map(|f| (f.kind(), f.range(), f.label().map(str::to_owned))).collect()
+        };
+        assert_eq!(shape(&a), shape(&b));
+        assert_eq!(a.report.findings()[0].kind().name(), "github-pat");
+        assert_eq!(a.report.findings()[0].label(), None);
+        assert_eq!(crate::report::without_digests(&a.redacted), crate::report::without_digests(&b.redacted));
+    }
+
+    mod props {
+        use super::*;
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        /// Upper-case letters no report field or kind name spells (Finding, Kind, Placeholder, Some,
+        /// ERK): every fourth secret byte is one, so a four-byte window of a generated secret cannot
+        /// appear in static report text by accident.
+        const SAFE_UPPER: &[u8] = b"ABCDGHIJLMNOQTUVWXYZ";
+
+        /// Random 16..=64 byte secrets in arbitrary surrounding bytes through a known matcher:
+        /// the secret is found with kind `known`, its label and a fixed-shape placeholder, gone
+        /// from the output, absent from every report field (four-byte windows included), and
+        /// redacting twice changes nothing.
+        #[test]
+        fn a_generated_known_secret_is_redacted_reported_and_idempotent() {
+            let surrounding = gens::bytes_len(0..=24);
+            property(
+                (gens::bytes_len(MIN_SECRET_LEN..=64), surrounding.clone(), surrounding),
+                |cx, (mut secret, prefix, suffix): (Vec<u8>, Vec<u8>, Vec<u8>)| {
+                    for (i, byte) in secret.iter_mut().enumerate() {
+                        if i.checked_rem(4) == Some(0) {
+                            let at = i.checked_div(4).unwrap_or(0).checked_rem(SAFE_UPPER.len()).unwrap_or(0);
+                            if let Some(&safe) = SAFE_UPPER.get(at) {
+                                *byte = safe;
+                            }
+                        }
+                    }
+                    let key = fixed_key();
+                    let entry = enroll(&key, "generated", &secret).expect("enroll");
+                    let matcher = Matcher::new(&key, &[entry]).expect("matcher");
+                    let scanner = crate::Scanner::new(vec![Box::new(matcher)]);
+                    let mut input = Vec::new();
+                    input.extend_from_slice(&prefix);
+                    let start = input.len();
+                    input.extend_from_slice(&secret);
+                    let end = input.len();
+                    input.extend_from_slice(&suffix);
+                    let scan = scanner.scan(&input).expect("scans");
+                    let findings = scan.report.findings();
+                    cx.collect("known hit");
+                    // A hit can be widened over a multi-byte character at either end.
+                    prop_assert!(findings.iter().any(|finding| finding.range().start <= start && finding.range().end >= end));
+                    prop_assert!(!scan.redacted.windows(secret.len()).any(|window| window == secret.as_slice()));
+                    for finding in findings {
+                        prop_assert_eq!(finding.kind(), Kind::of::<Known>());
+                        prop_assert_eq!(finding.label(), Some("generated"));
+                        let placeholder = finding.placeholder().as_str();
+                        let digest = placeholder.strip_prefix("[ERK:known:").and_then(|p| p.strip_suffix(']'));
+                        prop_assert!(
+                            digest.is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                            "{placeholder}"
+                        );
+                    }
+                    let mut fields = vec![format!("{:?}", scan.report)];
+                    for finding in findings {
+                        fields.push(format!("{finding:?}"));
+                        fields.push(finding.kind().to_string());
+                        fields.push(finding.placeholder().as_str().to_owned());
+                        fields.push(format!("{:?}", finding.range()));
+                    }
+                    for window in secret.windows(4) {
+                        for field in &fields {
+                            prop_assert!(
+                                !field.as_bytes().windows(window.len()).any(|w| w == window),
+                                "report field {field:?} holds {:?} of the secret",
+                                String::from_utf8_lossy(window)
+                            );
+                        }
+                    }
+                    let twice = scanner.scan(&scan.redacted).expect("scans");
+                    prop_assert!(twice.report.is_empty());
+                    prop_assert_eq!(twice.redacted, scan.redacted);
+                },
+            )
+            .cover("known hit", 99.0)
+            .check();
         }
     }
 }

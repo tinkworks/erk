@@ -29,12 +29,18 @@ enum Command {
     Known(cmd::known::Args),
     /// Redact FILE (or stdin) and write the redacted text to stdout.
     ///
+    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
+    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
+    ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found (the
     /// redacted output is still written), 2 on error (nothing on stdout).
     ///
     /// erk is a best effort, not a guarantee: a secret no detector knows passes through.
     Redact(cmd::redact::Args),
     /// Scan FILE (or stdin) and report each secret found, without printing the text.
+    ///
+    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
+    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found,
     /// 2 on error (nothing on stdout).

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use erk_scan::{EnrollError, Key, Record, RecordError, enroll};
+use erk_scan::{EnrollError, Key, KnownHit, Record, RecordError, enroll};
 use erk_testkit::Scratch;
 use serde_json::json;
 
@@ -280,6 +280,28 @@ fn a_different_key_cannot_unmask_or_load_the_store() {
     assert!(matches!(&err, StoreError::InvalidRecord(RecordError::InvalidLength)), "got {err:?}");
     let shown = format!("{err:?} {err}");
     assert!(!shown.contains("ZZZZZZZZ"));
+}
+
+#[test]
+fn store_matcher_finds_an_enrolled_secret_with_its_label() {
+    let scratch = Scratch::new("store-matcher");
+    let (mut store, _, _) = open_new(&scratch);
+    store.add("label-one", SECRET).expect("add");
+    let matcher = store.matcher().expect("matcher");
+    assert!(!matcher.is_empty());
+    let input = [b"before ".as_slice(), SECRET, b" after"].concat();
+    assert_eq!(matcher.find(&input), vec![KnownHit { label: "label-one".to_owned(), range: 7..7usize.saturating_add(SECRET.len()) }]);
+    drop(store);
+    let reopened = Store::open(scratch.join("store.json"), scratch.join("key")).expect("reopen");
+    assert_eq!(
+        reopened.matcher().expect("reopened matcher").find(SECRET),
+        vec![KnownHit { label: "label-one".to_owned(), range: 0..SECRET.len() }]
+    );
+
+    let empty_scratch = Scratch::new("store-matcher-empty");
+    let (empty, _, _) = open_new(&empty_scratch);
+    assert!(empty.matcher().expect("empty matcher").is_empty());
+    assert_eq!(empty.matcher().expect("empty matcher").find(SECRET), Vec::<KnownHit>::new());
 }
 
 fn open_record_error(scratch: &Scratch, record: &Record) -> StoreError {

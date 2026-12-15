@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use erk_scan::{Limits, Report, Scan, Scanner};
+use erk_scan::{Limits, Report, Scan, Scanner, builtin};
+use erk_store::Store;
 
 /// Reads the whole input, bounded one byte past the scanner's limit so an oversized input
 /// fails in the scanner (exit 2) instead of being read without bound. `-` or no file is stdin.
@@ -24,9 +25,54 @@ pub(crate) fn read_input(file: Option<&Path>) -> Result<(Option<String>, Vec<u8>
     Ok((Some(path.to_string_lossy().into_owned()), bytes))
 }
 
-/// Scans `input` with the built-in detectors. A scan error names no byte of the input.
-pub(crate) fn scan(input: &[u8]) -> Result<Scan, String> {
-    Scanner::default().scan(input).map_err(|e| format!("erk: {e}"))
+/// Builds the scanner for a run from `state_dir` without creating or changing anything.
+///
+/// With neither `<state-dir>/known.json` nor `<state-dir>/key`, the built-in detectors run as
+/// before. With a store, its entries become a known-secret matcher after the built-in detectors;
+/// an empty store leaves the default scanner. A store file whose key file is missing is an error:
+/// the key cannot be recreated and the known secrets would be silently unmatched, so we fail
+/// closed instead. Errors quote no secret or file content.
+fn scanner_for(state_dir: &Path) -> Result<Scanner, String> {
+    let store_path = state_dir.join("known.json");
+    let key_path = state_dir.join("key");
+    let store_exists = path_exists(&store_path)?;
+    let key_exists = path_exists(&key_path)?;
+    if !store_exists && !key_exists {
+        return Ok(Scanner::default());
+    }
+    if store_exists && !key_exists {
+        return Err(format!(
+            "erk: known store {} has no key file {}; known secrets cannot be matched (re-enroll or remove the store)",
+            store_path.display(),
+            key_path.display()
+        ));
+    }
+    let store = Store::open(&store_path, &key_path).map_err(|err| format!("erk: {err}"))?;
+    if store.entries().is_empty() {
+        return Ok(Scanner::default());
+    }
+    let matcher = store.matcher().map_err(|err| format!("erk: {err}"))?;
+    let mut detectors = builtin();
+    detectors.push(Box::new(matcher));
+    Ok(Scanner::new(detectors))
+}
+
+fn path_exists(path: &Path) -> Result<bool, String> {
+    match std::fs::metadata(path) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(format!("erk: {}: {err}", path.display())),
+    }
+}
+
+/// Scans `input` with the built-in detectors and any enrolled known secrets in `state_dir`, or
+/// with only the built-in detectors when there is no state directory. A scan error names no byte
+/// of the input.
+pub(crate) fn scan(input: &[u8], state_dir: Option<&Path>) -> Result<Scan, String> {
+    match state_dir {
+        Some(dir) => scanner_for(dir)?.scan(input).map_err(|e| format!("erk: {e}")),
+        None => Scanner::default().scan(input).map_err(|e| format!("erk: {e}")),
+    }
 }
 
 /// `0` when nothing was found, `1` when at least one secret was found.
@@ -42,8 +88,10 @@ pub(crate) fn write_stdout(bytes: &[u8]) -> Result<(), String> {
 
 /// The fixed-shape JSON summary both commands print with `--json`:
 /// `{"source":...,"findings":[{"kind":...,"placeholder":...,"start":...,"end":...}],"count":N}`
-/// with byte offsets from each finding. `source` is `null` for stdin. No secret can appear:
-/// a kind and a placeholder are made only by the scanner, and the source is escaped.
+/// with byte offsets from each finding. A known-secret finding adds `"label":"..."`, escaped and
+/// placed after `placeholder`; findings of other kinds omit the field. `source` is `null` for
+/// stdin. No secret can appear: a kind and a placeholder are made only by the scanner, a label is
+/// the user's text at enrollment, and the source and label are escaped.
 pub(crate) fn json_summary(source: Option<&str>, report: &Report) -> String {
     let mut out = String::from("{\"source\":");
     match source {
@@ -64,6 +112,10 @@ pub(crate) fn json_summary(source: Option<&str>, report: &Report) -> String {
         escape_json(&mut out, &finding.kind().to_string());
         out.push_str("\",\"placeholder\":\"");
         escape_json(&mut out, finding.placeholder().as_str());
+        if let Some(label) = finding.label() {
+            out.push_str("\",\"label\":\"");
+            escape_json(&mut out, label);
+        }
         let _ = write!(out, "\",\"start\":{},\"end\":{}}}", range.start, range.end);
     }
     let _ = write!(out, "],\"count\":{}}}", report.findings().len());

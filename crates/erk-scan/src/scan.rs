@@ -14,11 +14,12 @@ use crate::report::{Finding, Kind, Report};
 /// finds something new fails with [`ScanError::Unsettled`].
 pub const MAX_PASSES: usize = 8;
 
-/// A detector's range with the detector's kind.
+/// A detector's range with the detector's kind and optional user label (known hits only).
 #[derive(Clone)]
 struct Hit {
     kind: Kind,
     range: Range<usize>,
+    label: Option<String>,
 }
 
 /// What one scan produced: the redacted input and the report of what was redacted.
@@ -100,7 +101,7 @@ impl Scanner {
             if found.is_empty() {
                 return Ok(Scan { redacted, report: Report::new(findings) });
             }
-            hits.extend(found.into_iter().map(|hit| Hit { kind: hit.kind, range: to_input(&spans, hit.range) }));
+            hits.extend(found.into_iter().map(|hit| Hit { kind: hit.kind, range: to_input(&spans, hit.range), label: hit.label }));
         }
     }
 
@@ -118,17 +119,18 @@ impl Scanner {
                 return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
             }
             let kind = detector.kind();
-            let (ranges, before) = sink.into_parts();
+            let parts = sink.into_parts();
+            let (ranges, labels, before) = (parts.ranges, parts.labels, parts.covered);
             // The outermost hits so far: a later hit inside one of them takes no slot of the limit.
             covered = before;
             let added = !ranges.is_empty();
-            for range in ranges {
+            for (range, label) in ranges.into_iter().zip(labels) {
                 if range.start >= range.end || range.end > text.len() {
                     return Err(ScanError::InvalidHit { kind, range, input_len: text.len() });
                 }
                 let range = widen_to_chars(text, range);
                 covered.push(range.clone());
-                hits.push(Hit { kind, range });
+                hits.push(Hit { kind, range, label });
             }
             if added {
                 covered = outermost(covered);
@@ -144,7 +146,7 @@ impl Scanner {
             .into_iter()
             .map(|hit| {
                 let secret = input.get(hit.range.clone()).unwrap_or_default();
-                Finding::new(hit.kind, hit.range, digest(&self.key, secret))
+                Finding::new(hit.kind, hit.range, digest(&self.key, secret), hit.label)
             })
             .collect()
     }
@@ -188,7 +190,11 @@ fn outermost(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// Sorts hits by start (longest first on a tie) and folds each overlapping run into one hit with the
-/// first hit's kind, so it gets one placeholder. Touching hits (`a.end == b.start`) stay separate.
+/// first hit's kind and label, so it gets one placeholder. Touching hits (`a.end == b.start`) stay
+/// separate. The sort is stable, so hits with the same range keep detector order (and, within one
+/// detector, push order); a labeled known hit that merges into an earlier or longer hit of another
+/// kind adds no label, and a non-known hit that merges into a labeled known representative keeps
+/// the known label.
 fn merge(mut hits: Vec<Hit>) -> Vec<Hit> {
     hits.sort_by(|a, b| a.range.start.cmp(&b.range.start).then(b.range.end.cmp(&a.range.end)));
     let mut merged: Vec<Hit> = Vec::with_capacity(hits.len());
@@ -279,6 +285,23 @@ mod tests {
                     hits.push(start..start.saturating_add(n));
                 }
             }
+        }
+    }
+
+    /// A labeled hit, as a known-secret matcher reports it; nothing in redacted text, as the
+    /// built-in detectors do.
+    struct LabeledHit(Kind, Range<usize>, &'static str);
+
+    impl Detector for LabeledHit {
+        fn kind(&self) -> Kind {
+            self.0
+        }
+
+        fn detect(&self, input: &[u8], hits: &mut Hits) {
+            if input.windows(5).any(|w| w == b"[ERK:") {
+                return;
+            }
+            hits.push_labeled(self.1.clone(), self.2.to_owned());
         }
     }
 
@@ -385,6 +408,73 @@ mod tests {
         let scan = fixed(&[(OTHER, 4..9), (TEST_SECRET, 2..6), (OTHER, 2..3)]).scan(b"0123456789").expect("scans");
         assert_eq!(shape(&scan), [(TEST_SECRET, 2..9)]);
         assert_eq!(plain(&scan), "01[ERK:test-secret]9");
+    }
+
+    #[test]
+    fn overlapping_hits_follow_the_representative_hits_kind_and_label() {
+        // A labeled hit that starts first and longest is the representative: union keeps its label.
+        let scan =
+            Scanner::new(vec![Box::new(LabeledHit(OTHER, 2..7, "first")), Box::new(Fixed(TEST_SECRET, std::iter::once(4..9).collect()))])
+                .scan(b"0123456789")
+                .expect("scans");
+        assert_eq!(shape(&scan), [(OTHER, 2..9)]);
+        assert_eq!(scan.report.findings()[0].label(), Some("first"));
+        assert_eq!(plain(&scan), "01[ERK:other]9");
+
+        // A labeled hit longer but starting later merges into the earlier hit: no label.
+        let scan =
+            Scanner::new(vec![Box::new(Fixed(TEST_SECRET, std::iter::once(2..5).collect())), Box::new(LabeledHit(OTHER, 4..9, "later"))])
+                .scan(b"0123456789")
+                .expect("scans");
+        assert_eq!(shape(&scan), [(TEST_SECRET, 2..9)]);
+        assert_eq!(scan.report.findings()[0].label(), None);
+
+        // A labeled hit inside an earlier other-kind hit takes no slot and loses its label.
+        let scan =
+            Scanner::new(vec![Box::new(Fixed(TEST_SECRET, std::iter::once(2..9).collect())), Box::new(LabeledHit(OTHER, 4..6, "inside"))])
+                .scan(b"0123456789")
+                .expect("scans");
+        assert_eq!(shape(&scan), [(TEST_SECRET, 2..9)]);
+        assert_eq!(scan.report.findings()[0].label(), None);
+
+        // A labeled hit starting earlier absorbs a later other-kind hit and keeps its label.
+        let scan =
+            Scanner::new(vec![Box::new(LabeledHit(OTHER, 2..7, "kept")), Box::new(Fixed(TEST_SECRET, std::iter::once(4..9).collect()))])
+                .scan(b"0123456789")
+                .expect("scans");
+        assert_eq!(shape(&scan), [(OTHER, 2..9)]);
+        assert_eq!(scan.report.findings()[0].label(), Some("kept"));
+    }
+
+    /// Pushes a labeled hit on the last byte only after a placeholder is present, so the hit is
+    /// first found on a later fixed-point pass.
+    struct LateLabeled;
+
+    impl Detector for LateLabeled {
+        fn kind(&self) -> Kind {
+            OTHER
+        }
+
+        fn detect(&self, input: &[u8], hits: &mut Hits) {
+            if !input.windows(5).any(|w| w == b"[ERK:") || input.last() != Some(&b'z') {
+                return;
+            }
+            let at = input.len().saturating_sub(1);
+            hits.push_labeled(at..at.saturating_add(1), "late".to_owned());
+        }
+    }
+
+    #[test]
+    fn a_labeled_hit_found_in_a_later_pass_keeps_its_label() {
+        let scanner = Scanner::new(vec![Box::new(Needle(b"qq", TEST_SECRET)), Box::new(LateLabeled)]);
+        let scan = scanner.scan(b"qqz").expect("scans");
+        assert_eq!(shape(&scan), [(TEST_SECRET, 0..2), (OTHER, 2..3)]);
+        assert_eq!(scan.report.findings()[0].label(), None);
+        assert_eq!(scan.report.findings()[1].label(), Some("late"));
+        assert_eq!(plain(&scan), "[ERK:test-secret][ERK:other]");
+        let twice = scanner.scan(&scan.redacted).expect("scans");
+        assert!(twice.report.is_empty());
+        assert_eq!(twice.redacted, scan.redacted);
     }
 
     #[test]
@@ -1007,7 +1097,11 @@ mod tests {
                 let every: Vec<Hit> = kinds
                     .iter()
                     .flat_map(|&kind| {
-                        hits.iter().filter(move |(k, _)| *k == kind).map(|(kind, range)| Hit { kind: *kind, range: range.clone() })
+                        hits.iter().filter(move |(k, _)| *k == kind).map(|(kind, range)| Hit {
+                            kind: *kind,
+                            range: range.clone(),
+                            label: None,
+                        })
                     })
                     .collect();
                 let findings = scanner.findings(&input, merge(every));

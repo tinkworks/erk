@@ -102,7 +102,7 @@ fn run_inner(args: &Args) -> Result<u8, String> {
     }
 }
 
-fn resolve_state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
     if let Some(dir) = explicit {
         return Ok(dir.to_path_buf());
     }
@@ -123,6 +123,18 @@ fn resolve_state_dir(explicit: Option<&Path>) -> Result<PathBuf, String> {
 fn env_dir(name: &str) -> Option<PathBuf> {
     let value = std::env::var_os(name)?;
     if value.is_empty() { None } else { Some(PathBuf::from(value)) }
+}
+
+/// The state directory for `scan` and `redact`: an explicit `--state-dir`, else the platform
+/// default; `Ok(None)` when there is no default directory at all, so those commands can still run
+/// with the built-in detectors and no known-secret store. A store that exists at a resolved
+/// directory is still opened and validated (errors fail closed).
+pub(crate) fn resolve_optional_state_dir(explicit: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    match resolve_state_dir(explicit) {
+        Ok(dir) => Ok(Some(dir)),
+        Err(_) if explicit.is_none() => Ok(None),
+        Err(message) => Err(message),
+    }
 }
 
 fn open_store(state_dir: &Path) -> Result<Store, String> {
