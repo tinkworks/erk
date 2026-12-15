@@ -3,8 +3,8 @@
 Finds and removes secrets from text before it leaves your machine: transcripts, diffs, logs.
 
 A library and a CLI. waaagh (the agent orchestrator) and mek's clients and server link it. It must
-work on a stream. Status: nothing works yet; the repository is the template's build setup plus a plan
-(milestones in the issue tracker).
+work on a stream. Status: milestone 1 (scanner, redaction, eval, CLI) is done; known-secret matching,
+streaming, verification and integrations are in progress (milestones 2-6 in the issue tracker).
 
 ## Purpose
 
@@ -29,9 +29,10 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
 
 ## Next
 
-- Write the scanner and redaction core (milestone 1).
+- Known-secret matching (milestone 2; design in `docs/known-secrets.md`).
+- Streaming scanner and transcript, diff and hook inputs (milestone 3).
+- Verification: property tests, fuzz targets, TLA+ and Lean (milestone 4).
 - Measure erk's own benchmark rows (`docs/benchmarks.md`; the template's rows are deleted).
-- Add the repository secrets the `bazel` job needs so it can pass.
 
 ## Working rules
 
@@ -146,7 +147,7 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 - `crates/erk-classify` — CI change classifier (the path rules of `ci/paths.txt`, shared with `changes.sh` and `prepush.sh`; a test keeps the matchers in step), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`), and of an strace log of a test run (`trace.rs`, `reads.yml` on main).
 - `crates/erk-scan` — the scanner and redaction core: `Scanner::scan` (bytes in, redacted bytes and a `Report` out), `Detector`, `Limits`, `ScanError`; `formats.rs` holds the provider-key detectors and `context.rs` the context ones (key=value, headers, URLs, connection strings), both listed in the crate README. No I/O, no async.
 - `crates/erk-eval` — the eval: recall and precision per detector and false positives per MB over the corpus (`corpus/seed.jsonl`), compared with `docs/evals-baseline.json`; `make eval` (docs/evals.md).
-- `apps/erk` — CLI (only `inspect`, the template's event-bus demo, until erk's own commands land); one module per subcommand under `src/cmd/`.
+- `apps/erk` — CLI (`inspect`, `scan`, `redact`); one module per subcommand under `src/cmd/`.
 - `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).
 - `scripts/prepush.sh` — the pre-push gate: CI's commands for what changed (hook: `make hooks`).
 - `fuzz/` — cargo-fuzz targets for the network parsers: own workspace, pinned nightly (docs/fuzzing.md).
