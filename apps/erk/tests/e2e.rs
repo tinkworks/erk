@@ -1104,6 +1104,8 @@ fn leak_check_fails_a_run_that_leaves_a_dir_or_a_process() {
 }
 
 /// Runs the built `erk` with `args`, feeding `stdin`; returns (exit code, stdout, stderr).
+/// A child that exits before reading stdin (an error exit, say) closes the pipe: that is not a
+/// failure to write the test's input.
 fn run_erk(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_erk"))
@@ -1113,7 +1115,12 @@ fn run_erk(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
         .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn erk");
-    child.stdin.as_mut().expect("stdin").write_all(stdin).expect("write stdin");
+    if let Err(err) = child.stdin.as_mut().expect("stdin").write_all(stdin)
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("write stdin: {err}");
+    }
+    drop(child.stdin.take());
     let out = child.wait_with_output().expect("erk output");
     (out.status.code(), out.stdout, out.stderr)
 }
