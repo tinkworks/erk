@@ -28,7 +28,9 @@
 //!   a guess: do not share one long-lived [`Scanner`] across users or trust boundaries, but use a
 //!   new one per run or per user. One scanner is one run: the same secret gets the same placeholder in every scan of it, and two different
 //!   secrets share a digest with odds of 1 in 2^32 (some two of 1,000 different secrets, about 1 in
-//!   8,600). The detectors never read a placeholder as a secret, so redacting twice changes nothing.
+//!   8,600). The detectors never read a placeholder as a secret, and a scan reads its own output
+//!   again until a pass finds nothing new (a redaction can show a detector a secret it missed), so
+//!   redacting twice changes nothing.
 //! - **Overlapping hits** become one finding covering their union, with the kind of the hit that
 //!   starts first (the longest, on a tie), and one placeholder, whose digest is of the union.
 //!
@@ -47,6 +49,8 @@
 //!   remove another's.
 //! - [`ScanError::InvalidHit`]: a detector returned a range that is empty or outside the input, a
 //!   bug in that detector. The error names the detector's kind and the range, not the input.
+//! - [`ScanError::Unsettled`]: the last of [`MAX_PASSES`] passes over the scan's own output still
+//!   found a new secret, so redacting the output again could change it.
 //!
 //! Scanning does no I/O, starts no threads and needs no async runtime.
 
@@ -64,4 +68,4 @@ mod scan;
 pub use detect::{Detector, Hits, builtin};
 pub use error::{Limits, ScanError};
 pub use report::{Finding, Kind, KindName, Placeholder, Report};
-pub use scan::{Scan, Scanner};
+pub use scan::{MAX_PASSES, Scan, Scanner};

@@ -30,7 +30,14 @@ the secret without revealing it.
 - **Overlapping hits become one placeholder.** The finding covers their union and is named by the
   hit that starts first; its digest is of the whole union. Touching hits stay two.
 - **Redacting twice changes nothing.** No detector reads a placeholder as a secret, alone or as the
-  value of a key, a header or a URL; nor `[ERK:<kind>]`, the shape before digests.
+  value of a key, a header or a URL; nor `[ERK:<kind>]`, the shape before digests. A redaction
+  changes the text around it, though, and can show a detector a secret it missed: in
+  `token: ghp_… password=hunter2x`, `password=…` reads as a value only once the key is a
+  placeholder. So a scan reads its own output again, and again, until a pass finds nothing new, and
+  returns that output. A hit that covers part of a placeholder covers its whole secret. Text with
+  no secret is read once and text with secrets twice; a third pass is rare. Each pass is linear,
+  and a scan whose eighth pass (`MAX_PASSES`) still finds something new fails with
+  `ScanError::Unsettled` and no output.
 
 The digest is made in one function (`digest` in `src/digest.rs`). Matching known secrets by keyed
 hashes (issue #8) will replace it with its own documented scheme.

@@ -939,6 +939,32 @@ fn the_new_value_rules_fail_closed_at_the_hit_limit() {
     assert_eq!(at(4).map(|s| s.report.findings().len()), Ok(4));
 }
 
+// --- regressions: secrets found only on a second pass (#53) -------------------------------------------
+// Each input redacted to text that a second scan redacted further. `check` scans twice.
+
+#[test]
+fn a_value_after_a_redacted_key_is_found_in_the_same_scan() {
+    // `password=…` read as a value only once the key before it was a placeholder.
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    check(
+        &format!("token: {key} password=hunter2x\n"),
+        "token: [ERK:github-pat] password=[ERK:secret-assignment]\n",
+        &["github-pat", ASSIGN],
+    );
+}
+
+#[test]
+fn a_value_that_reads_longer_once_redacted_is_redacted_whole() {
+    // The connection string password `host=` ran to the quote only once it was a placeholder.
+    check("password=host=\"", "password=[ERK:env-secret]", &[ENV]);
+}
+
+#[test]
+fn a_header_value_that_becomes_an_assignment_once_redacted_is_redacted_whole() {
+    // The header's value `;` became a placeholder, and `X-Api-Key: [ERK:…]\password` an assignment.
+    check("\"X-Api-Key: ;\\password", "\"X-Api-Key: [ERK:secret-assignment]", &[ASSIGN]);
+}
+
 // --- limits -------------------------------------------------------------------------------------------
 
 /// Two secrets of each kind, with the detector that finds them.
@@ -1035,9 +1061,20 @@ fn adversarial_connection_string_braces_and_quote_escapes_scan_in_linear_time() 
 #[test]
 fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
     scans_in_linear_time(&["x password=(", "x password=)a", "x password=[", "x password={{", "x password={{,"]);
+}
+
+// The template inputs are two tests of their own, so each stays inside the per-test time limit in an
+// unoptimized build: a scan with hits reads its output again (#53).
+
+#[test]
+fn adversarial_unclosed_templates_scan_in_linear_time() {
     // Templates read through a closer far away, or never closed on a 1 MiB line.
     let long = format!("x password={{{{ {} }}}}a ", "a".repeat(4096));
     scans_in_linear_time(&[&long, "x password={{ ", "x password={{ }}", "x password=#{", "x password={%%}", "{{ a.b | c }}"]);
+}
+
+#[test]
+fn adversarial_templates_back_to_back_scan_in_linear_time() {
     // Templates back to back, statements and templates where the value runs to the line end.
     scans_in_linear_time(&[
         "x password={{ a }}{{ ",
