@@ -1,9 +1,11 @@
 //! Keyed hashes for known-secret matching (design in `docs/known-secrets.md`).
 //!
 //! This module holds the pure computation: a [`Key`] and an [`Entry`] for each enrolled secret,
-//! made by [`enroll`] from a label and the secret bytes, and the serializable [`Record`] that the
-//! store writes. It does no I/O and never keeps the secret: an entry holds only a length, two
-//! keyed tags and a keyed rolling-filter value, all computed with HMAC-SHA256 from `ring`.
+//! made by [`enroll`] from a label and the secret bytes, the serializable [`Record`] that the
+//! store writes, and the [`Matcher`] that slides the fixed window over bytes and verifies both
+//! tags before reporting a [`KnownHit`]. It does no I/O and never keeps the secret: an entry holds
+//! only a length, two keyed tags and a keyed rolling-filter value, all computed with
+//! HMAC-SHA256 from `ring`.
 //!
 //! - **Key.** 32 bytes from [`Key::generate`] (the OS RNG) or [`Key::from_bytes`]. The key has
 //!   no `Debug`, `Display` or public byte accessor, so it cannot be printed or logged by accident.
@@ -29,6 +31,9 @@ use std::fmt;
 use ring::hmac;
 use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
+
+mod matcher;
+pub use matcher::{KnownHit, Matcher, MatcherError};
 
 /// The fixed window length, in bytes, slid over input text by the matcher.
 pub const WINDOW_LEN: usize = 16;
@@ -214,9 +219,9 @@ pub fn enroll(key: &Key, label: &str, secret: &[u8]) -> Result<Entry, EnrollErro
     let len = secret.len();
     let offset = len.checked_sub(WINDOW_LEN).and_then(|n| n.checked_div(2)).unwrap_or(0);
     let window = secret.get(offset..).and_then(|rest| rest.get(..WINDOW_LEN)).unwrap_or_default();
-    let len_le = u32::try_from(len).unwrap_or(0).to_le_bytes();
-    let secret_tag = hmac_tag(key, &[SECRET_DOMAIN, &len_le, secret]);
-    let window_tag = hmac_tag(key, &[WINDOW_DOMAIN, window]);
+    let signing = signing_key(key);
+    let secret_tag = secret_tag(&signing, len, secret);
+    let window_tag = window_tag(&signing, window);
     let filter = filter_value(key, window);
     Ok(Entry { label: label.to_owned(), len, window_tag, secret_tag, filter })
 }
@@ -276,9 +281,17 @@ impl Entry {
     }
 }
 
+/// The HMAC signing key for a store key, built once per enrollment or matcher.
+pub(super) fn signing_key(key: &Key) -> hmac::Key {
+    hmac::Key::new(hmac::HMAC_SHA256, &key.bytes)
+}
+
 fn hmac_tag(key: &Key, parts: &[&[u8]]) -> [u8; TAG_LEN] {
-    let signing = hmac::Key::new(hmac::HMAC_SHA256, &key.bytes);
-    let mut context = hmac::Context::with_key(&signing);
+    tag_with(&signing_key(key), parts)
+}
+
+fn tag_with(signing: &hmac::Key, parts: &[&[u8]]) -> [u8; TAG_LEN] {
+    let mut context = hmac::Context::with_key(signing);
     for part in parts {
         context.update(part);
     }
@@ -290,27 +303,49 @@ fn hmac_tag(key: &Key, parts: &[&[u8]]) -> [u8; TAG_LEN] {
     out
 }
 
+/// The keyed tag of a 16-byte window, shared by enrollment and matching.
+pub(super) fn window_tag(signing: &hmac::Key, window: &[u8]) -> [u8; TAG_LEN] {
+    tag_with(signing, &[WINDOW_DOMAIN, window])
+}
+
+/// The keyed tag of a whole secret and its length, shared by enrollment and matching.
+pub(super) fn secret_tag(signing: &hmac::Key, len: usize, secret: &[u8]) -> [u8; TAG_LEN] {
+    let len_le = u32::try_from(len).unwrap_or(0).to_le_bytes();
+    tag_with(signing, &[SECRET_DOMAIN, &len_le, secret])
+}
+
 fn first_u64_be(tag: &[u8; TAG_LEN]) -> u64 {
     let bytes: [u8; 8] = tag.get(..8).and_then(|s| s.try_into().ok()).unwrap_or([0; 8]);
     u64::from_be_bytes(bytes)
 }
 
-fn filter_base(key: &Key) -> u64 {
+/// The filter's base `a` derived from `key`.
+pub(super) fn filter_base(key: &Key) -> u64 {
     let tag = hmac_tag(key, &[FILTER_BASE_DOMAIN]);
     let reduced = first_u64_be(&tag).checked_rem(BASE_SPAN).unwrap_or(0);
     reduced.checked_add(2).unwrap_or(2)
 }
 
-fn filter_offset(key: &Key) -> u64 {
+/// The filter's offset `c` derived from `key`.
+pub(super) fn filter_offset(key: &Key) -> u64 {
     let tag = hmac_tag(key, &[FILTER_OFFSET_DOMAIN]);
     first_u64_be(&tag).checked_rem(FIELD_PRIME).unwrap_or(0)
 }
 
+/// `value mod (2^61 - 1)`, folded with the Mersenne prime's end-around carry.
 fn reduce_mod_field(value: u128) -> u64 {
-    u64::try_from(value.checked_rem(u128::from(FIELD_PRIME)).unwrap_or(0)).unwrap_or(0)
+    let prime = u128::from(FIELD_PRIME);
+    let mut acc = value;
+    loop {
+        let folded = (acc & prime).checked_add(acc >> 61).unwrap_or(prime);
+        if folded < prime {
+            return u64::try_from(folded).unwrap_or(0);
+        }
+        acc = folded.saturating_sub(prime);
+    }
 }
 
-fn add_mod_field(left: u64, right: u64) -> u64 {
+pub(super) fn add_mod_field(left: u64, right: u64) -> u64 {
     u128::from(left).checked_add(u128::from(right)).map_or(0, reduce_mod_field)
 }
 
@@ -318,15 +353,42 @@ fn mul_mod_field(left: u64, right: u64) -> u64 {
     u128::from(left).checked_mul(u128::from(right)).map_or(0, reduce_mod_field)
 }
 
+/// The window's polynomial `sum(i in 0..W: b[i] * a^(W-1-i)) mod p`, without the offset `c`.
+pub(super) fn filter_polynomial(base: u64, window: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    for &byte in window {
+        sum = add_mod_field(mul_mod_field(sum, base), u64::from(byte));
+    }
+    sum
+}
+
+/// `a^(WINDOW_LEN - 1) mod p`, the weight of a window's outgoing first byte when sliding.
+pub(super) fn leading_weight(base: u64) -> u64 {
+    let mut weight = 1u64;
+    let mut step = 0usize;
+    let steps = WINDOW_LEN.saturating_sub(1);
+    while step < steps {
+        weight = mul_mod_field(weight, base);
+        step = step.saturating_add(1);
+    }
+    weight
+}
+
+/// Slides the window polynomial one byte: removes `outgoing` at `leading` weight, shifts by
+/// `base` and appends `incoming`.
+pub(super) fn slide_filter(previous: u64, outgoing: u8, incoming: u8, base: u64, leading: u64) -> u64 {
+    let removed = mul_mod_field(u64::from(outgoing), leading);
+    let without =
+        u128::from(previous).checked_add(u128::from(FIELD_PRIME)).and_then(|sum| sum.checked_sub(u128::from(removed))).unwrap_or(0);
+    let shifted = reduce_mod_field(without);
+    let next = u128::from(shifted).checked_mul(u128::from(base)).and_then(|product| product.checked_add(u128::from(incoming))).unwrap_or(0);
+    reduce_mod_field(next)
+}
+
 /// `(c + sum(i in 0..W: b[i] * a^(W-1-i))) mod p`, computed with Horner's rule.
 fn filter_value(key: &Key, window: &[u8]) -> u64 {
     let a = filter_base(key);
-    let c = filter_offset(key);
-    let mut sum = 0u64;
-    for &byte in window {
-        sum = add_mod_field(mul_mod_field(sum, a), u64::from(byte));
-    }
-    add_mod_field(sum, c)
+    add_mod_field(filter_polynomial(a, window), filter_offset(key))
 }
 
 fn hex(bytes: &[u8]) -> String {
