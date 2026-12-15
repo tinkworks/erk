@@ -280,7 +280,9 @@ mod tests {
 
     #[test]
     fn the_rows_of_changes_test_sh() {
-        check("rust=false", &["docs/ci.md"]);
+        check("rust=false", &["docs/diagram.svg"]);
+        check("rust=true", &["docs/evals.md"]); // the eval reads every docs markdown file
+        check("rust=true", &["docs/verification/notes.md"]);
         check("rust=false", &["CHANGELOG.md", "LICENSE-MIT"]);
         check("rust=true", &["CONTRIBUTING.md"]);
         check("rust=false", &[".github/workflows/audit.yml", ".github/workflows/new.yml"]);
@@ -295,7 +297,7 @@ mod tests {
         check("rust=true", &["fuzz/Cargo.toml"]); // strip:fuzz
         check("rust=false", &[".github/workflows/hosts.yml", "changelog.d/x.fixed.md"]);
         check("rust=false", &["_typos.toml", ".shellcheckrc"]);
-        check("rust=false", &[".bazelrc", "bazel/crate.bzl", ".github/workflows/bazel.yml", "docs/bazel.md"]); // strip:bazel
+        check("rust=false", &[".bazelrc", "bazel/crate.bzl", ".github/workflows/bazel.yml"]); // strip:bazel
         check("rust=false", &["scripts/template/init.py", "scripts/template/update.sh"]);
         check("rust=false", &["scripts/repo/labels.sh", ".github/labels.tsv", ".github/home-repository"]);
         check("rust=true", &["ci/tools.txt"]);

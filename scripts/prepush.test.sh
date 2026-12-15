@@ -31,7 +31,7 @@ expect_plan() {
 expect_plan "" normal ""
 # repo-rules reads any file, so a change to prose still plans it.
 expect_plan "repo-rules" normal docs/logo.svg
-expect_plan "repo-rules" normal docs/guide.md changelog.d/x.fixed.md
+expect_plan "repo-rules" normal docs/guide.svg changelog.d/x.fixed.md
 expect_plan "repo-rules test" normal README.md
 expect_plan "repo-rules test" normal docs/benchmarks.md
 expect_plan "repo-rules test" normal .github/workflows/release.yml
@@ -77,7 +77,7 @@ expect_plan "script-tests repo-rules" normal .githooks/pre-push
 
 # --quick: fmt, host clippy, tests, and still only what the change affects.
 expect_plan "fmt clippy test" quick crates/erk-attest/src/lib.rs Cargo.lock
-expect_plan "" quick docs/guide.md
+expect_plan "" quick docs/guide.svg
 expect_plan "test" quick README.md
 
 # --all, or no merge-base ("*"): everything, whatever changed.

@@ -375,14 +375,14 @@ mod tests {
 
     #[test]
     fn the_audit_finds_skippable_and_undeclared_reads() {
-        let tracked = sorted(&["README.md", "apps/erk/src/main.rs", "docs/a.md", "docs/benchmarks.md", "sql/x.sql"]);
+        let tracked = sorted(&["README.md", "apps/erk/src/main.rs", "docs/a.svg", "docs/benchmarks.md", "sql/x.sql"]);
         let declared = [Read { source: "e.rs".to_owned(), line: 1, input: Input::Path("docs/benchmarks.md".to_owned()) }];
         let trace = [
             traced("README.md", Access::Open),          // tracked, Rust, undeclared
             traced("docs", Access::Probe),              // a directory stat'ed on the way: nothing
-            traced("docs/a.md", Access::Open),          // a change to it skips the reader
+            traced("docs/a.svg", Access::Open),         // a change to it skips the reader
             traced("docs/benchmarks.md", Access::Open), // declared
-            traced("docs/new.md", Access::Probe),       // not there yet, and skippable
+            traced("docs/new.svg", Access::Probe),      // not there yet, and skippable
             traced("sql", Access::Open),                // walked whole: its files count
             traced("gen/out/index.html", Access::Open), // accepted
         ];
@@ -391,8 +391,8 @@ mod tests {
             got,
             [
                 "undeclared README.md: read by e2e::t",
-                "skippable docs/a.md: read by e2e::t",
-                "skippable docs/new.md: read by e2e::t",
+                "skippable docs/a.svg: read by e2e::t",
+                "skippable docs/new.svg: read by e2e::t",
                 "undeclared sql: read by e2e::t",
             ]
         );
@@ -402,11 +402,11 @@ mod tests {
     /// input that a trace of today's run never opened.
     #[test]
     fn a_walked_directory_counts_a_file_not_there_yet() {
-        let tracked = sorted(&["docs/a.md"]);
+        let tracked = sorted(&["docs/a.svg"]);
         let mut t = traced("docs", Access::Open);
         t.tests.insert("e2e::u".to_owned());
         let found = audit(&checkout_rules(), &[t], &[], &tracked, &[]);
-        assert_eq!(found.iter().map(render).collect::<Vec<_>>(), ["skippable docs (a change to docs/a.md): read by e2e::t and 1 more"]);
+        assert_eq!(found.iter().map(render).collect::<Vec<_>>(), ["skippable docs (a change to docs/a.svg): read by e2e::t and 1 more"]);
         let tracked = sorted(&["docs/benchmarks.md"]);
         let found = audit(&checkout_rules(), &[traced("docs", Access::Open)], &[], &tracked, &[]);
         assert_eq!(found[0].problem, Problem::Skippable(format!("docs/{}", crate::reads::NEW_FILE)));

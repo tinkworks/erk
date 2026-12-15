@@ -163,6 +163,7 @@ mod tests {
             ("release", "Cargo.lock"),
             ("rust", "Cargo.lock"),
             ("rust", "crates/erk-core/src/quota.rs"),
+            ("rust", "docs/ci.md"),
             ("tla", "docs/verification/JobLease.cfg"),
         ]
         .map(|(j, p)| (j.to_owned(), p.to_owned()));

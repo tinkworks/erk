@@ -11,10 +11,15 @@ use crate::corpus::Positive;
 
 /// Counts for one detector (or, for `overall`, for all of them).
 ///
-/// - `positives`: labeled secrets of this kind. `detected`: those a finding overlaps (for a
-///   detector, a finding of its own kind; overall, a finding of any kind).
-/// - `true_findings`: findings that overlap a labeled secret (a detector's own kind only).
-///   `false_findings`: every other finding, in a positive's surroundings or in ordinary text.
+/// A finding that overlaps a labeled secret counts for the detector the label expects, whichever
+/// detector named it: a context detector (`secret-assignment`) may take a span from the specific
+/// one (`github-pat`), and the secret is caught either way. So a detector's row is "of the secrets
+/// labeled for it, how many were caught", and the specific detector's own recall is not separable.
+///
+/// - `positives`: labeled secrets of this kind. `detected`: those a finding of any kind overlaps.
+/// - `true_findings`: findings that overlap a secret labeled with this kind.
+///   `false_findings`: findings named with this kind that overlap no labeled secret, in a
+///   positive's surroundings or in ordinary text.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Counts {
     pub positives: u64,
@@ -60,24 +65,19 @@ pub fn evaluate(scanner: &Scanner, positives: &[Positive], negatives: &[(PathBuf
         let row = r.detectors.entry(p.kind.clone()).or_default();
         bump(&mut row.positives);
         bump(&mut r.overall.positives);
-        let hit = |own_kind_only: bool| {
-            scan.report.findings().iter().any(|f| overlaps(&f.range(), &p.secret) && (!own_kind_only || f.kind().name() == p.kind))
-        };
-        if hit(true) {
+        let on_secret = |f: &erk_scan::Finding| overlaps(&f.range(), &p.secret);
+        if scan.report.findings().iter().any(on_secret) {
             bump(&mut r.detectors.entry(p.kind.clone()).or_default().detected);
-        }
-        if hit(false) {
             bump(&mut r.overall.detected);
         }
         for f in scan.report.findings() {
-            let on_secret = overlaps(&f.range(), &p.secret);
-            let row = r.detectors.entry(f.kind().name().to_owned()).or_default();
-            if on_secret && f.kind().name() == p.kind {
-                bump(&mut row.true_findings);
+            if on_secret(f) {
+                bump(&mut r.detectors.entry(p.kind.clone()).or_default().true_findings);
+                bump(&mut r.overall.true_findings);
             } else {
-                bump(&mut row.false_findings);
+                bump(&mut r.detectors.entry(f.kind().name().to_owned()).or_default().false_findings);
+                bump(&mut r.overall.false_findings);
             }
-            bump(if on_secret { &mut r.overall.true_findings } else { &mut r.overall.false_findings });
         }
     }
     for (_, text) in negatives {
@@ -191,11 +191,20 @@ mod tests {
     }
 
     #[test]
-    fn a_finding_of_another_kind_is_not_the_detectors_recall() {
+    fn a_finding_of_another_kind_on_the_secret_is_the_labeled_detectors_hit() {
+        // A context detector names the finding, as secret-assignment does for a github-pat.
         let positives = [positive("test-pat", "t=ghp_abcdefgh", 2..14)];
         let r = evaluate(&scanner(Kind::of::<Other>()), &positives, &[]).expect("valid");
-        assert_eq!(r.overall.detected, 1);
-        assert_eq!(r.overall.true_findings, 1);
+        let want = Counts { positives: 1, detected: 1, true_findings: 1, false_findings: 0 };
+        assert_eq!(r.detectors["test-pat"], want);
+        assert_eq!(r.overall, want);
+        assert!(!r.detectors.contains_key("test-other"), "no row for a kind that only ever named a labeled secret");
+    }
+
+    #[test]
+    fn a_finding_of_another_kind_off_the_secret_is_that_kinds_false_finding() {
+        let positives = [positive("test-pat", "ghp_abcdefgh t=zzz_abcdefgh", 15..27)];
+        let r = evaluate(&scanner(Kind::of::<Other>()), &positives, &[]).expect("valid");
         assert_eq!(r.detectors["test-pat"], Counts { positives: 1, ..Counts::default() });
         assert_eq!(r.detectors["test-other"], Counts { false_findings: 1, ..Counts::default() });
     }

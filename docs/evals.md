@@ -2,8 +2,8 @@
 
 `make eval` runs erk's scanner over a corpus and prints, per detector and overall:
 
-- **recall**: of the secrets in the corpus, the share a detector found;
-- **precision**: of the findings, the share that were on a secret of the detector's own kind;
+- **recall**: of the secrets labeled for a detector, the share any finding covered;
+- **precision**: of the findings counted for a detector, the share that were on a labeled secret;
 - **false positives per MB**: findings in ordinary text, per megabyte of it.
 
 erk is a best effort, not a guarantee. These numbers describe a small synthetic corpus; they say
@@ -34,7 +34,10 @@ formats, not that erk finds secrets in real text.
   synthetic, never a real key, and are not written anywhere: the repository holds prefixes and
   lengths only, so nothing in it looks like a leaked key to a secret scanner. The generator is
   seeded, so every run makes the same ones. A positive is *found* when a finding overlaps the
-  secret's byte range; a detector's recall counts only findings of its own kind.
+  secret's byte range, and the finding counts for the detector the label expects, whatever
+  detector named it: a context detector such as `secret-assignment` may name a `github-pat` secret,
+  and the secret is caught all the same, so the specific detector's recall does not fall. A finding
+  that is not on a labeled secret counts against the detector that named it.
 - **Negatives** are the repository's own prose and code: the top-level docs, `docs/`, crate
   READMEs, and the Rust sources, except `erk-scan` and `erk-eval`, whose tests and specs hold
   secret-shaped strings on purpose. Every finding in them is a false positive. Every finding in a
@@ -61,5 +64,7 @@ CI (the `test` job) runs `cargo run -p erk-eval -- check`, which compares with t
   same goes for a changed corpus. A change that trades one number for another is reviewed in that
   diff.
 
-A docs-only pull request does not run the Rust jobs, and docs are negatives, so a doc that gets
-flagged is first caught on `main`.
+The eval reads the corpus, the baseline, and every `docs/**/*.md`, `AGENTS.md`, README and crate
+README as negatives. `ci/paths.txt` marks all of them `rust`, so a pull request that changes any
+of them runs the `ci` job's eval step: a doc that gets flagged fails the pull request, not `main`.
+Keep `ci/paths.txt` in step with `NEGATIVE_FILES` and `NEGATIVE_DIRS` in `crates/erk-eval/src/corpus.rs`.
