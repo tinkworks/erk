@@ -113,10 +113,12 @@ fn follows_word(input: &[u8], at: usize) -> bool {
 
 impl Format {
     fn find(&self, input: &[u8], hits: &mut Hits) {
+        // Each prefix's next occurrence, so one that is far off is searched for once, not per hit.
+        let mut next = vec![Next::Unknown; self.prefixes.len()];
         let mut at = 0;
-        while at < input.len() && !hits.is_full() {
-            let Some(found) = self.next_prefix(input, at) else { return };
-            let (start, prefix_len) = found;
+        // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
+        while at < input.len() && !hits.overflowed() {
+            let Some((start, prefix_len)) = self.next_prefix(input, at, &mut next) else { return };
             at = start.saturating_add(1);
             if follows_word(input, start) {
                 continue;
@@ -135,26 +137,49 @@ impl Format {
         }
     }
 
-    /// The start and length of the first prefix at or after `from`.
-    fn next_prefix(&self, input: &[u8], from: usize) -> Option<(usize, usize)> {
+    /// The start and length of the first prefix at or after `from`. `next` holds, per prefix, where
+    /// it was last found; `from` never decreases between calls, so each prefix is searched once
+    /// over the input in all.
+    fn next_prefix(&self, input: &[u8], from: usize, next: &mut [Next]) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
-        for prefix in self.prefixes {
-            let Some(&first) = prefix.first() else { continue };
-            let mut at = from;
-            while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
-                let start = at.saturating_add(offset);
-                if best.is_some_and(|(b, _)| start >= b) {
-                    break;
-                }
-                if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
-                    best = Some((start, prefix.len()));
-                    break;
-                }
-                at = start.saturating_add(1);
+        for (prefix, cached) in self.prefixes.iter().zip(next.iter_mut()) {
+            let found = match *cached {
+                Next::Absent => None,
+                Next::At(start) if start >= from => Some(start),
+                Next::At(_) | Next::Unknown => find_from(input, from, prefix),
+            };
+            *cached = found.map_or(Next::Absent, Next::At);
+            if let Some(start) = found
+                && best.is_none_or(|(b, _)| start < b)
+            {
+                best = Some((start, prefix.len()));
             }
         }
         best
     }
+}
+
+/// Where a prefix was last found.
+#[derive(Clone, Copy)]
+enum Next {
+    Unknown,
+    /// There is none at or after the position it was last searched from.
+    Absent,
+    At(usize),
+}
+
+/// The start of the first `prefix` at or after `from`.
+fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
+    let &first = prefix.first()?;
+    let mut at = from;
+    while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
+        let start = at.saturating_add(offset);
+        if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
+            return Some(start);
+        }
+        at = start.saturating_add(1);
+    }
+    None
 }
 
 /// A [`Format`] as a [`Detector`].
@@ -261,7 +286,7 @@ impl Detector for Jwt {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         let mut at = 0;
-        while !hits.is_full() {
+        while !hits.overflowed() {
             let Some(offset) = input.get(at..).and_then(|rest| find(rest, b"eyJ")) else { return };
             let start = at.saturating_add(offset);
             at = start.saturating_add(1);
@@ -368,7 +393,7 @@ impl Detector for PrivateKeyBlock {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         let mut at = 0;
-        while !hits.is_full() {
+        while !hits.overflowed() {
             let Some(offset) = input.get(at..).and_then(|rest| find(rest, BEGIN)) else { return };
             let start = at.saturating_add(offset);
             at = start.saturating_add(1);
@@ -592,6 +617,58 @@ mod tests {
     fn repeated_private_key_headers_scan_in_linear_time() {
         let text = "-----BEGIN PRIVATE KEY-----\n".repeat(20_000);
         let _ = scan(&text);
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "timing is the feature: a quadratic scan takes minutes here, a linear one milliseconds")]
+    fn a_large_input_of_only_a_later_prefix_scans_in_linear_time() {
+        // The first prefix never occurs, so a per-hit search for it would rescan the rest each time.
+        let size = 1 << 20;
+        let started = std::time::Instant::now();
+        for (prefix, kind) in [("ASIA ", "aws-access-key-id"), ("shpss_ ", "shopify-token")] {
+            let text = prefix.repeat(size / prefix.len());
+            let (redacted, kinds) = scan(&text);
+            assert!(kinds.is_empty(), "{kind}");
+            assert_eq!(redacted, text);
+        }
+        // The quadratic scan took over a minute here; linear takes milliseconds.
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn keys_of_a_later_prefix_are_still_found_among_many_misses() {
+        let format = formats().into_iter().find(|f| f.kind.name() == "aws-access-key-id").expect("aws");
+        let key = example(&format, b"ASIA", 16);
+        let (redacted, kinds) = scan(&format!("{}{key} {key}", "ASIA ".repeat(1000)));
+        assert_eq!(kinds.len(), 2);
+        assert!(!redacted.contains(&key));
+    }
+
+    #[test]
+    fn a_format_detector_stops_only_after_the_hit_limit_is_exceeded() {
+        let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
+        let key = example(&format, b"ghp_", 36);
+        let text = format!("{key} {key}");
+        let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+        assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
+        assert!(at(2).is_ok());
+    }
+
+    #[test]
+    fn a_jwt_or_private_key_after_the_limit_is_used_up_fails_the_scan() {
+        let key = pem("PRIVATE KEY", 3, true);
+        let token = jwt(20, 40, 43);
+        for (text, kind) in [(format!("{token} {token}"), "jwt"), (format!("{key}\n{key}"), "private-key-block")] {
+            let at =
+                |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+            assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }), "{kind}");
+            assert!(at(2).is_ok(), "{kind}");
+        }
+        // The limit is used up by an earlier detector before PrivateKeyBlock runs.
+        let text = format!("{} {key}", example(&formats().into_iter().next().expect("a format"), b"AGE-SECRET-KEY-1", 58));
+        let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+        assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
+        assert!(at(2).is_ok());
     }
 
     #[test]
