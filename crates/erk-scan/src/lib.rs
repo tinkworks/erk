@@ -24,7 +24,7 @@
 //!   cannot come from the input, so no part of a secret can reach the report.
 //! - **A placeholder** is `[ERK:<kind>:<digest>]`, such as `[ERK:github-pat:3f9a0c21]`: the kind,
 //!   then eight hex digits of a keyed digest of the secret. A known hit from a
-//!   [`Matcher`](known::Matcher) has kind `known`, placeholder `[ERK:known:<digest>]` and the
+//!   [`Matcher`] has kind `known`, placeholder `[ERK:known:<digest>]` and the
 //!   entry's label in the report rather than in the placeholder. The key is random, drawn when the
 //!   [`Scanner`] is built and never shown, so without it the digest reveals neither the secret nor
 //!   its length (every placeholder of a kind is as long). Within one scanner the digest links equal
