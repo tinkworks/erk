@@ -3131,3 +3131,566 @@ fn scan_and_redact_help_document_transcript_behavior_and_best_effort_limit() {
         assert!(text.contains('0') && text.contains('1') && text.contains('2'), "{command} help exit codes: {text}");
     }
 }
+
+/// A runtime-built GitHub-shaped token with a distinct tag, never a source literal secret.
+fn structured_token(tag: &str) -> String {
+    format!("ghp_{}", tag.repeat(12))
+}
+
+#[test]
+fn log_scan_reports_line_and_column_and_redact_preserves_lines_crlf_and_long_lines() {
+    let first = structured_token("aB1");
+    let second = structured_token("cD2");
+    let long_prefix = "x".repeat(300 * 1024);
+    let input = format!("alpha\nbeta\r\ntoken {first} tail\r\n{long_prefix} {second}");
+    let second_col = long_prefix.len() + 2;
+
+    let (code, out, err) = run_erk(&["scan", "--log"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &first, "scan --log");
+    assert_no_secret_in_output(&out, &err, &second, "scan --log");
+    let text = String::from_utf8_lossy(&out);
+    let report: Vec<&str> = text.lines().collect();
+    assert_eq!(report.len(), 2, "one report line per hit: {text}");
+    assert!(report[0].starts_with("-:3:7 github-pat [ERK:github-pat:"), "line 3 report: {}", report[0]);
+    assert!(report[0].ends_with(']'), "placeholder closed: {}", report[0]);
+    assert!(report[1].starts_with(&format!("-:4:{second_col} github-pat [ERK:github-pat:")), "line 4 report: {}", report[1]);
+    assert!(report[1].ends_with(']'), "placeholder closed: {}", report[1]);
+
+    let (code, out, err) = run_erk(&["redact", "--log"], input.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &first, "redact --log");
+    assert_no_secret_in_output(&out, &err, &second, "redact --log");
+    let out_text = String::from_utf8(out.clone()).expect("redacted log is UTF-8");
+    assert_eq!(out_text.matches('\n').count(), input.matches('\n').count(), "newline count preserved");
+    assert!(
+        out_text.ends_with(']'),
+        "final line keeps no newline and ends with a placeholder: {}",
+        &out_text[out_text.len().saturating_sub(40)..]
+    );
+    let out_lines: Vec<&str> = out_text.split('\n').collect();
+    let in_lines: Vec<&str> = input.split('\n').collect();
+    assert_eq!(out_lines.len(), in_lines.len(), "physical line count preserved");
+    assert_eq!(out_lines[0], in_lines[0], "clean line byte-identical");
+    assert_eq!(out_lines[1], in_lines[1], "clean CRLF line byte-identical");
+    assert!(out_lines[2].starts_with("token [ERK:github-pat:") && out_lines[2].ends_with(" tail\r"), "CRLF hit line: {:?}", out_lines[2]);
+    assert!(
+        out_lines[3].starts_with(&format!("{long_prefix} [ERK:github-pat:")) && out_lines[3].ends_with(']'),
+        "long hit line kept whole"
+    );
+
+    let (code, again, err) = run_erk(&["redact", "--log"], &out);
+    assert_eq!(code, Some(0), "second redact stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "second redact stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(again, out, "redacting a redacted log changes nothing");
+    let (code, scan_again, err) = run_erk(&["scan", "--log"], &out);
+    assert_eq!(code, Some(0), "second scan stderr: {}", String::from_utf8_lossy(&err));
+    assert!(scan_again.is_empty(), "second scan is clean: {}", String::from_utf8_lossy(&scan_again));
+}
+
+#[test]
+fn log_clean_input_and_json_summary_shape_and_source_escaping() {
+    let clean = b"nothing here\nsecond line\n";
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--log"], clean);
+        assert_eq!(code, Some(0), "{command} clean: {}", String::from_utf8_lossy(&err));
+        if command == "scan" {
+            assert!(out.is_empty(), "clean scan prints nothing: {}", String::from_utf8_lossy(&out));
+        } else {
+            assert_eq!(out, clean, "clean redact is byte-identical");
+        }
+    }
+
+    let secret = structured_token("jK8");
+    let input = format!("one\nx {secret}\n");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--log", "--json"], input.as_bytes());
+        assert_eq!(code, Some(1), "{command} --log --json: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{command} json stderr: {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, "log json");
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+        assert_eq!(summary["source"], serde_json::Value::Null);
+        assert_eq!(summary["count"], 1);
+        let findings = summary["findings"].as_array().expect("findings array");
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding["path"], serde_json::Value::Null);
+        assert_eq!(finding["line"], 2);
+        assert_eq!(finding["column"], 3);
+        assert_eq!(finding["kind"], "github-pat");
+        assert!(finding["placeholder"].as_str().is_some_and(|p| p.starts_with("[ERK:github-pat:") && p.ends_with(']')));
+        assert!(finding.get("label").is_none(), "builtin finding has no label");
+        assert!(finding.get("start").is_none() && finding.get("end").is_none(), "structured findings use line/column");
+    }
+
+    let dir = scratch("log-json");
+    let path = dir.join("a\"b\\c.log");
+    std::fs::write(&path, format!("clean\nvalue {secret}\n")).expect("write log");
+    let path_str = path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk(&["scan", "--log", "--json", path_str], b"");
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "log json file");
+    let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+    assert_eq!(summary["source"], path_str);
+    assert_eq!(summary["findings"][0]["line"], 2);
+    assert_eq!(summary["findings"][0]["column"], 7);
+    assert_eq!(summary["findings"][0]["path"], serde_json::Value::Null);
+
+    let (code, out, err) = run_erk(&["redact", "--log", "--json"], b"clean\n");
+    assert_eq!(code, Some(0), "clean json stderr: {}", String::from_utf8_lossy(&err));
+    let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid clean JSON");
+    assert_eq!(summary["count"], 0);
+    assert_eq!(summary["findings"], serde_json::json!([]));
+}
+
+fn diff_line_report(path: &str, line: usize, column: usize, kind: &str) -> String {
+    format!("-:{path}:{line}:{column} {kind} [ERK:{kind}:")
+}
+
+fn sample_multi_file_diff() -> (String, Vec<String>) {
+    let ctx = structured_token("aB1");
+    let del = structured_token("cD2");
+    let add = structured_token("eF3");
+    let add2 = structured_token("gH4");
+    let new = structured_token("iJ5");
+    let gone = structured_token("kL6");
+    let diff = [
+        "diff --git a/src/app.txt b/src/app.txt".to_owned(),
+        "--- a/src/app.txt".to_owned(),
+        "+++ b/src/app.txt".to_owned(),
+        "@@ -10,4 +10,5 @@".to_owned(),
+        format!(" ctx {ctx}"),
+        format!("-old {del}"),
+        format!("+new {add}"),
+        format!("+plus {add2}"),
+        " end clean".to_owned(),
+        " tail clean".to_owned(),
+        "diff --git a/new.txt b/new.txt".to_owned(),
+        "--- /dev/null".to_owned(),
+        "+++ b/new.txt".to_owned(),
+        "@@ -0,0 +1,2 @@".to_owned(),
+        "+first line".to_owned(),
+        format!("+value {new}"),
+        "diff --git a/gone.txt b/gone.txt".to_owned(),
+        "--- a/gone.txt".to_owned(),
+        "+++ /dev/null".to_owned(),
+        "@@ -1,2 +0,0 @@".to_owned(),
+        "-first line".to_owned(),
+        format!("-old {gone}"),
+        "\\ No newline at end of file".to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+    (diff, vec![ctx, del, add, add2, new, gone])
+}
+
+#[test]
+fn diff_scan_reports_path_line_and_column_for_add_delete_and_context_lines() {
+    let (diff, secrets) = sample_multi_file_diff();
+    let (code, out, err) = run_erk(&["scan", "--diff"], diff.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    for secret in &secrets {
+        assert_no_secret_in_output(&out, &err, secret, "scan --diff");
+    }
+    let text = String::from_utf8_lossy(&out);
+    let report: Vec<&str> = text.lines().collect();
+    let expected = [
+        diff_line_report("src/app.txt", 10, 5, "github-pat"),
+        diff_line_report("src/app.txt", 11, 5, "github-pat"),
+        diff_line_report("src/app.txt", 11, 5, "github-pat"),
+        diff_line_report("src/app.txt", 12, 6, "github-pat"),
+        diff_line_report("new.txt", 2, 7, "github-pat"),
+        diff_line_report("gone.txt", 2, 5, "github-pat"),
+    ];
+    assert_eq!(report.len(), expected.len(), "report lines: {text}");
+    for (line, prefix) in report.iter().zip(&expected) {
+        assert!(line.starts_with(prefix), "report line {line:?} lacks {prefix:?}");
+        assert!(line.ends_with(']'), "placeholder closed: {line}");
+    }
+
+    let (code, out, err) = run_erk(&["redact", "--diff"], diff.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    for secret in &secrets {
+        assert_no_secret_in_output(&out, &err, secret, "redact --diff");
+    }
+    let out_text = String::from_utf8(out.clone()).expect("redacted diff is UTF-8");
+    let in_lines: Vec<&str> = diff.split('\n').collect();
+    let out_lines: Vec<&str> = out_text.split('\n').collect();
+    assert_eq!(out_lines.len(), in_lines.len(), "line count and prefixes preserved");
+    for (i, (before, after)) in in_lines.iter().zip(&out_lines).enumerate() {
+        let line_no = i + 1;
+        if matches!(line_no, 5 | 6 | 7 | 8 | 16 | 22) {
+            assert_eq!(before.as_bytes().first(), after.as_bytes().first(), "prefix preserved on line {line_no}");
+            assert!(after.contains("[ERK:github-pat:"), "redacted line {line_no}: {after}");
+            assert!(!after.contains("github_pat_") && after.len() >= before.len().min(1), "structure on line {line_no}");
+        } else {
+            assert_eq!(before, after, "line {line_no} is byte-identical");
+        }
+    }
+    assert!(out_lines[21].starts_with("-old [ERK:github-pat:") && out_lines[21].ends_with(']'), "deleted line redacted");
+    assert_eq!(out_lines[22], "\\ No newline at end of file", "no-newline marker preserved");
+
+    let (code, again, err) = run_erk(&["redact", "--diff"], &out);
+    assert_eq!(code, Some(0), "second redact stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "second redact stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(again, out, "redacting a redacted diff changes nothing");
+    let (code, scan_again, err) = run_erk(&["scan", "--diff"], &out);
+    assert_eq!(code, Some(0), "second scan stderr: {}", String::from_utf8_lossy(&err));
+    assert!(scan_again.is_empty(), "second scan is clean: {}", String::from_utf8_lossy(&scan_again));
+
+    // Clean diff: silent scan, byte-identical redaction, exit 0.
+    let clean = "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n old\n";
+    let (code, scan_clean, err) = run_erk(&["scan", "--diff"], clean.as_bytes());
+    assert_eq!(code, Some(0), "clean diff scan: {}", String::from_utf8_lossy(&err));
+    assert!(scan_clean.is_empty(), "clean diff scan prints nothing");
+    let (code, redact_clean, err) = run_erk(&["redact", "--diff"], clean.as_bytes());
+    assert_eq!(code, Some(0), "clean diff redact: {}", String::from_utf8_lossy(&err));
+    assert_eq!(redact_clean, clean.as_bytes());
+}
+
+#[test]
+fn diff_json_summary_has_path_line_column_and_source() {
+    let (diff, secrets) = sample_multi_file_diff();
+    let dir = scratch("diff-json");
+    let path = dir.join("a\"b\\c.diff");
+    std::fs::write(&path, &diff).expect("write diff");
+    let path_str = path.to_str().expect("utf-8 path");
+    for (args, expected_source) in
+        [(vec!["scan", "--diff", "--json"], serde_json::Value::Null), (vec!["redact", "--diff", "--json"], serde_json::Value::Null)]
+    {
+        let (code, out, err) = run_erk(&args, diff.as_bytes());
+        assert_eq!(code, Some(1), "{args:?}: {}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty(), "{args:?} stderr: {}", String::from_utf8_lossy(&err));
+        for secret in &secrets {
+            assert_no_secret_in_output(&out, &err, secret, "diff json stdin");
+        }
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+        assert_eq!(summary["source"], expected_source);
+        assert_eq!(summary["count"], 6);
+        let findings = summary["findings"].as_array().expect("findings array");
+        let expected = [
+            ("src/app.txt", 10u64, 5u64),
+            ("src/app.txt", 11, 5),
+            ("src/app.txt", 11, 5),
+            ("src/app.txt", 12, 6),
+            ("new.txt", 2, 7),
+            ("gone.txt", 2, 5),
+        ];
+        assert_eq!(findings.len(), expected.len());
+        for (finding, (want_path, want_line, want_col)) in findings.iter().zip(&expected) {
+            assert_eq!(finding["path"], *want_path);
+            assert_eq!(finding["line"], *want_line);
+            assert_eq!(finding["column"], *want_col);
+            assert_eq!(finding["kind"], "github-pat");
+            assert!(finding["placeholder"].as_str().is_some_and(|p| p.starts_with("[ERK:github-pat:") && p.ends_with(']')));
+            assert!(finding.get("label").is_none());
+            assert!(finding.get("start").is_none() && finding.get("end").is_none());
+        }
+    }
+    let (code, out, err) = run_erk(&["scan", "--diff", "--json", path_str], b"");
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+    assert_eq!(summary["source"], path_str);
+    assert_eq!(summary["findings"][0]["path"], "src/app.txt");
+}
+
+#[test]
+#[cfg(unix)]
+fn diff_redacted_output_applies_with_git_apply_and_handles_a_huge_line() {
+    let secret = structured_token("mN7");
+    let huge_secret = structured_token("pQ8");
+    let dir = scratch("diff-git-apply");
+    let preimage = "alpha\nbeta\ngamma\n";
+    std::fs::write(dir.join("notes.txt"), preimage).expect("write preimage");
+    git(&dir, &["init", "-q"]);
+    git(&dir, &["add", "notes.txt"]);
+    git(&dir, &["commit", "-qm", "preimage"]);
+
+    let huge = format!("{} {huge_secret}", "y".repeat(300 * 1024));
+    let diff = [
+        "diff --git a/notes.txt b/notes.txt".to_owned(),
+        "--- a/notes.txt".to_owned(),
+        "+++ b/notes.txt".to_owned(),
+        "@@ -1,3 +1,5 @@".to_owned(),
+        " alpha".to_owned(),
+        "-beta".to_owned(),
+        "+beta updated".to_owned(),
+        format!("+token {secret}"),
+        format!("+{huge}"),
+        " gamma".to_owned(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let (code, out, err) = run_erk(&["redact", "--diff"], diff.as_bytes());
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "git apply redact");
+    assert_no_secret_in_output(&out, &err, &huge_secret, "git apply redact huge");
+    let out_text = String::from_utf8(out.clone()).expect("redacted diff is UTF-8");
+    let in_lines: Vec<&str> = diff.split('\n').collect();
+    let out_lines: Vec<&str> = out_text.split('\n').collect();
+    assert_eq!(out_lines.len(), in_lines.len(), "diff line count preserved");
+    assert_eq!(out_lines[3], "@@ -1,3 +1,5 @@", "hunk header unchanged");
+    assert_eq!(out_lines[4], " alpha");
+    assert_eq!(out_lines[5], "-beta");
+    assert_eq!(out_lines[6], "+beta updated");
+    assert_eq!(out_lines[9], " gamma");
+    assert!(out_lines[7].starts_with("+token [ERK:github-pat:"), "secret line redacted: {}", out_lines[7]);
+    let huge_line = out_lines[8];
+    assert!(huge_line.starts_with('+') && huge_line.len() > 300 * 1024, "huge line not truncated: {} bytes", huge_line.len());
+    assert!(huge_line.ends_with(']'), "huge line secret redacted at end");
+
+    let redacted_path = dir.join("redacted.diff");
+    std::fs::write(&redacted_path, &out).expect("write redacted diff");
+    git(&dir, &["apply", "--check", "redacted.diff"]);
+    git(&dir, &["apply", "redacted.diff"]);
+    let applied = std::fs::read_to_string(dir.join("notes.txt")).expect("read applied file");
+    assert!(applied.contains("alpha\nbeta updated\n"), "non-secret change applied: {applied}");
+    assert!(applied.contains("[ERK:github-pat:"), "placeholders applied");
+    assert!(applied.contains("gamma\n"), "context preserved");
+    assert!(!applied.contains(&secret) && !applied.contains(&huge_secret), "no secret applied to the file");
+    assert!(applied.lines().any(|l| l.len() > 300 * 1024), "huge line applied whole");
+}
+
+#[test]
+#[expect(clippy::too_many_lines, reason = "one table of malformed diff cases plus file and empty-input checks")]
+fn diff_errors_fail_closed_and_name_only_path_and_line() {
+    let secret = structured_token("rS9");
+    let marker = "not-a-secret-marker";
+
+    let cases: Vec<(&str, Vec<String>, usize)> = vec![
+        (
+            "hunk count mismatch",
+            vec![
+                "diff --git a/f.txt b/f.txt".to_owned(),
+                "--- a/f.txt".to_owned(),
+                "+++ b/f.txt".to_owned(),
+                "@@ -1,3 +1,3 @@".to_owned(),
+                format!(" line {secret}"),
+                marker.to_owned(),
+            ],
+            6,
+        ),
+        (
+            "extra content line",
+            vec![
+                "diff --git a/f.txt b/f.txt".to_owned(),
+                "--- a/f.txt".to_owned(),
+                "+++ b/f.txt".to_owned(),
+                "@@ -1 +1 @@".to_owned(),
+                " line".to_owned(),
+                format!("+extra {marker} {secret}"),
+            ],
+            6,
+        ),
+        (
+            "hunk ended early",
+            vec![
+                "diff --git a/f.txt b/f.txt".to_owned(),
+                "--- a/f.txt".to_owned(),
+                "+++ b/f.txt".to_owned(),
+                "@@ -1,2 +1,2 @@".to_owned(),
+                format!(" only {secret}"),
+            ],
+            5,
+        ),
+        (
+            "malformed hunk header",
+            vec![
+                "diff --git a/f.txt b/f.txt".to_owned(),
+                "--- a/f.txt".to_owned(),
+                "+++ b/f.txt".to_owned(),
+                "@@ -a,1 +1,1 @@".to_owned(),
+                format!(" line {secret}"),
+            ],
+            4,
+        ),
+        (
+            "content on /dev/null",
+            vec![
+                "diff --git a/f.txt b/f.txt".to_owned(),
+                "--- a/f.txt".to_owned(),
+                "+++ /dev/null".to_owned(),
+                "@@ -0,0 +1 @@".to_owned(),
+                format!("+line {marker} {secret}"),
+            ],
+            5,
+        ),
+        ("not a diff", vec![format!("{marker} {secret}")], 1),
+        ("hunk without file headers", vec!["@@ -1 +1 @@".to_owned(), format!(" line {secret}")], 1),
+    ];
+
+    for (name, lines, want_line) in &cases {
+        let input = format!("{}\n", lines.join("\n"));
+        for command in ["scan", "redact"] {
+            for extra in [&[][..], &["--json"][..]] {
+                let mut args = vec![command, "--diff"];
+                args.extend_from_slice(extra);
+                let (code, out, err) = run_erk(&args, input.as_bytes());
+                assert_eq!(code, Some(2), "{name} {command} {extra:?}: stderr {}", String::from_utf8_lossy(&err));
+                assert!(out.is_empty(), "{name} {command} {extra:?}: stdout on error: {}", String::from_utf8_lossy(&out));
+                let stderr = String::from_utf8_lossy(&err);
+                let line_marker = format!("line {want_line}");
+                assert!(stderr.contains(&line_marker), "{name} {command} {extra:?}: stderr lacks {line_marker:?}: {stderr}");
+                assert!(!stderr.contains(marker), "{name} {command} {extra:?}: stderr quoted content: {stderr}");
+                assert!(!stderr.contains(&secret), "{name} {command} {extra:?}: stderr leaked secret: {stderr}");
+            }
+        }
+    }
+
+    // File source errors name the path and line, never content.
+    let dir = scratch("diff-errors");
+    let bad = format!("diff --git a/f.txt b/f.txt\n--- a/f.txt\n+++ b/f.txt\n@@ -a,1 +1,1 @@\n line {marker} {secret}\n");
+    let path = dir.join("bad.diff");
+    std::fs::write(&path, &bad).expect("write malformed diff");
+    let path_str = path.to_str().expect("utf-8 path");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--diff", path_str], b"");
+        assert_eq!(code, Some(2), "{command} malformed file: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on error");
+        let stderr = String::from_utf8_lossy(&err);
+        assert!(stderr.contains(path_str) && stderr.contains("line 4"), "{command} file error: {stderr}");
+        assert!(!stderr.contains(marker) && !stderr.contains(&secret), "{command} error leaked content: {stderr}");
+    }
+
+    // Empty input is clean, including JSON.
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--diff"], b"");
+        assert_eq!(code, Some(0), "{command} empty: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty() && err.is_empty(), "{command} empty wrote output");
+        let (code, out, err) = run_erk(&[command, "--diff", "--json"], b"");
+        assert_eq!(code, Some(0), "{command} empty json: {}", String::from_utf8_lossy(&err));
+        let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid empty summary");
+        assert_eq!(summary["count"], 0);
+        assert_eq!(summary["findings"], serde_json::json!([]));
+        assert_eq!(summary["source"], serde_json::Value::Null);
+    }
+}
+
+#[test]
+fn log_and_diff_match_known_secrets_with_state_dir_and_fail_closed_on_store_errors() {
+    let dir = known_scratch("structured-known");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("lm");
+    let label = "structured-label";
+    let env = [("ERK_E2E_KNOWN_STRUCTURED", secret.as_str())];
+    let (code, _, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_STRUCTURED", "--label", label], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let log = format!("value {secret} end\n");
+    let diff = [
+        "diff --git a/file.txt b/file.txt".to_owned(),
+        "--- a/file.txt".to_owned(),
+        "+++ b/file.txt".to_owned(),
+        "@@ -1 +1 @@".to_owned(),
+        "-old".to_owned(),
+        format!("+value {secret} end"),
+    ]
+    .join("\n")
+        + "\n";
+
+    let (code, out, err) = run_erk_env(&["scan", "--log", "--state-dir", state], log.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "log scan known: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("-:1:7 known [ERK:known:"), "log known report: {text}");
+    assert!(text.contains(&format!("] label {label}\n")), "log label suffix: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "log scan known");
+
+    let (code, out, err) = run_erk_env(&["redact", "--log", "--state-dir", state], log.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "log redact known: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("value [ERK:known:") && text.ends_with("] end\n"), "log redacted: {text}");
+    assert!(!text.contains(label), "label stays out of log output: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "log redact known");
+
+    let (code, out, err) = run_erk_env(&["scan", "--diff", "--state-dir", state], diff.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "diff scan known: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("-:file.txt:1:7 known [ERK:known:"), "diff known report: {text}");
+    assert!(text.contains(&format!("] label {label}\n")), "diff label suffix: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "diff scan known");
+
+    let (code, out, err) = run_erk_env(&["redact", "--diff", "--state-dir", state], diff.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "diff redact known: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("+value [ERK:known:") && text.contains("] end\n"), "diff redacted: {text}");
+    assert!(!text.contains(label), "label stays out of diff output: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "diff redact known");
+
+    for (mode, input) in [("--log", log.as_bytes()), ("--diff", diff.as_bytes())] {
+        for command in ["scan", "redact"] {
+            let (code, out, err) = run_erk_env(&[command, mode, "--json", "--state-dir", state], input, &[]);
+            assert_eq!(code, Some(1), "{command} {mode} known json: {}", String::from_utf8_lossy(&err));
+            assert!(err.is_empty(), "{command} {mode} json stderr: {}", String::from_utf8_lossy(&err));
+            assert_no_secret_in_output(&out, &err, &secret, "structured known json");
+            let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+            assert_eq!(summary["count"], 1);
+            let finding = &summary["findings"][0];
+            assert_eq!(finding["line"], 1);
+            assert_eq!(finding["column"], 7);
+            assert_eq!(finding["kind"], "known");
+            assert!(finding["placeholder"].as_str().is_some_and(|p| p.starts_with("[ERK:known:")));
+            assert_eq!(finding["label"], label);
+            if mode == "--log" {
+                assert_eq!(finding["path"], serde_json::Value::Null);
+            } else {
+                assert_eq!(finding["path"], "file.txt");
+            }
+        }
+    }
+
+    let absent = dir.join("absent-state");
+    let absent_str = absent.to_str().expect("utf-8 path");
+    for (mode, input) in [("--log", log.as_bytes()), ("--diff", diff.as_bytes())] {
+        let (code, out, err) = run_erk_env(&["scan", mode, "--state-dir", absent_str], input, &[]);
+        assert_eq!(code, Some(0), "{mode} without store: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{mode} matched a known phrase without a store");
+        assert!(!absent.exists(), "{mode} created the state directory");
+    }
+
+    let key_path = dir.join("key");
+    let key_bytes = std::fs::read(&key_path).expect("read key");
+    std::fs::remove_file(&key_path).expect("remove key");
+    for (mode, input) in [("--log", log.as_bytes()), ("--diff", diff.as_bytes())] {
+        for command in ["scan", "redact"] {
+            let (code, out, err) = run_erk_env(&[command, mode, "--state-dir", state], input, &[]);
+            assert_eq!(code, Some(2), "{command} {mode} missing key: {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{command} {mode} wrote stdout on missing key");
+            assert!(!err.is_empty(), "{command} {mode} said nothing on stderr");
+            assert_no_secret_in_output(&out, &err, &secret, "structured missing key");
+            assert!(!key_path.exists(), "{command} {mode} recreated the key");
+        }
+    }
+    std::fs::write(&key_path, &key_bytes).expect("restore key");
+    std::fs::write(dir.join("known.json"), b"not json").expect("write malformed store");
+    for (mode, input) in [("--log", log.as_bytes()), ("--diff", diff.as_bytes())] {
+        let (code, out, err) = run_erk_env(&["scan", mode, "--state-dir", state], input, &[]);
+        assert_eq!(code, Some(2), "{mode} malformed store: {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{mode} wrote stdout on malformed store");
+        assert!(!String::from_utf8_lossy(&err).contains("not json"), "{mode} quoted the store: {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, "structured malformed store");
+    }
+}
+
+#[test]
+fn diff_and_log_flags_conflict_and_help_documents_them() {
+    for command in ["scan", "redact"] {
+        for pair in [["--diff", "--log"], ["--diff", "--transcript"], ["--log", "--transcript"]] {
+            let (code, out, err) = run_erk(&[command, pair[0], pair[1]], b"");
+            assert_eq!(code, Some(2), "{command} {pair:?}: stderr {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{command} {pair:?} wrote stdout on usage error");
+            assert!(!err.is_empty(), "{command} {pair:?} said nothing on stderr");
+        }
+        let (code, out, _) = run_erk(&[command, "--help"], b"");
+        assert_eq!(code, Some(0), "{command} --help");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("--diff") && text.contains("--log"), "{command} help mentions --diff/--log: {text}");
+        assert!(text.contains("best effort, not a guarantee"), "{command} help best effort: {text}");
+        assert!(text.contains('0') && text.contains('1') && text.contains('2'), "{command} help exit codes: {text}");
+    }
+}

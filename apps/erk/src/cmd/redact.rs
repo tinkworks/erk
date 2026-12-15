@@ -17,8 +17,22 @@ pub(crate) struct Args {
     /// goes to stderr so stdout stays a usable transcript; with `--json` only the summary goes to
     /// stdout and nothing to stderr. Invalid JSON or UTF-8 exits 2 naming only the input path and
     /// line, with nothing on stdout.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["diff", "log"])]
     pub(crate) transcript: bool,
+    /// Redact a unified diff, scanning only hunk content lines and preserving the diff structure.
+    ///
+    /// Headers, paths, prefixes and line endings stay byte-identical, so the redacted diff still
+    /// applies; lines without hits are unchanged. Hunk line counts are checked, and a malformed
+    /// diff exits 2 naming only the input path and line, with nothing on stdout. With `--json`,
+    /// only the summary is written to stdout.
+    #[arg(long, conflicts_with_all = ["log", "transcript"])]
+    pub(crate) diff: bool,
+    /// Redact each log line independently, preserving line endings and very long lines.
+    ///
+    /// The redacted bytes are written to stdout; with `--json`, only the summary is written and
+    /// findings carry `path: null`.
+    #[arg(long, conflicts_with_all = ["diff", "transcript"])]
+    pub(crate) log: bool,
     /// Directory holding the known-secret store (`known.json`) and its key (`key`).
     ///
     /// Defaults to `$XDG_DATA_HOME/erk`, else `$HOME/.local/share/erk` on Unix or
@@ -55,6 +69,19 @@ fn run_inner(args: &Args) -> Result<u8, String> {
                 let report = super::transcript::plain_report(outcome.source.as_deref(), &outcome.hits);
                 super::io::write_stderr(report.as_bytes())?;
             }
+        }
+        return Ok(code);
+    }
+    if args.log || args.diff {
+        let mode = if args.log { super::structured::Mode::Log } else { super::structured::Mode::Diff };
+        let outcome = super::structured::process(mode, args.file.as_deref(), state_dir.as_deref())?;
+        let code = u8::from(!outcome.hits.is_empty());
+        if args.json {
+            let mut out = super::structured::json_summary(outcome.source.as_deref(), &outcome.hits);
+            out.push('\n');
+            super::io::write_stdout(out.as_bytes())?;
+        } else {
+            super::io::write_stdout(&outcome.redacted)?;
         }
         return Ok(code);
     }
