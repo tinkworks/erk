@@ -437,8 +437,16 @@ mod tests {
         format!("{}{}", String::from_utf8_lossy(prefix), body(format.class, len))
     }
 
+    /// The format and context detectors, without the entropy one: the example bodies here are made
+    /// to look random, and flagging them is the entropy detector's job (tested in `entropy`).
+    fn scanner() -> Scanner {
+        let mut all = detectors();
+        all.extend(crate::context::detectors());
+        Scanner::new(all)
+    }
+
     fn scan(text: &str) -> (String, Vec<&'static str>) {
-        let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+        let scan = scanner().scan(text.as_bytes()).expect("scans");
         let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
         (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
     }
@@ -649,7 +657,7 @@ mod tests {
         let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
         let key = example(&format, b"ghp_", 36);
         let text = format!("{key} {key}");
-        let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+        let at = |max_hits| scanner().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
         assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
         assert!(at(2).is_ok());
     }
@@ -659,14 +667,13 @@ mod tests {
         let key = pem("PRIVATE KEY", 3, true);
         let token = jwt(20, 40, 43);
         for (text, kind) in [(format!("{token} {token}"), "jwt"), (format!("{key}\n{key}"), "private-key-block")] {
-            let at =
-                |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+            let at = |max_hits| scanner().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
             assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }), "{kind}");
             assert!(at(2).is_ok(), "{kind}");
         }
         // The limit is used up by an earlier detector before PrivateKeyBlock runs.
         let text = format!("{} {key}", example(&formats().into_iter().next().expect("a format"), b"AGE-SECRET-KEY-1", 58));
-        let at = |max_hits| Scanner::default().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
+        let at = |max_hits| scanner().with_limits(crate::Limits { max_hits, ..crate::Limits::default() }).scan(text.as_bytes());
         assert_eq!(at(1).map(|s| s.redacted), Err(crate::ScanError::TooManyHits { limit: 1 }));
         assert!(at(2).is_ok());
     }

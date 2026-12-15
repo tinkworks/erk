@@ -175,3 +175,71 @@ Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line
 collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
 scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
 (`password: correct horse battery staple`).
+
+## Entropy
+
+A secret with no known format and no telling key can still look random. `Scanner::default()` runs
+one more detector, after the format and context ones, that flags such tokens as `high-entropy`:
+`deploy with [ERK:high-entropy] today`. A value a format or context detector also finds keeps that
+detector's kind (`--password=…` stays a `secret-assignment`). It finds what the others
+miss at the price of false positives, so treat its findings as likely, not certain.
+
+The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, `\` and any byte that is not
+printable ASCII. Each run of base64 bytes in a word (`A-Za-z0-9+/_-`, with up to two `=` of padding)
+is a token; a word with none that is a hit is also read whole, as a password with symbols. A token
+is a hit when it is long enough, has the mix of characters its charset needs, and its Shannon
+entropy reaches a share of the most a token of its length can have over its charset
+(`log2(min(length, charset size))` bits per character):
+
+| Charset | Characters | Must have | Shortest | Share |
+| --- | --- | --- | --- | --- |
+| hex | `0-9a-f` or `0-9A-F` | a digit and a letter | 32 | 0.75 |
+| base64 | `A-Za-z0-9+/_-` (base64, base64url, alphanumeric) | a digit, a lower and an upper case letter | 20 | 0.82 |
+| symbols | `A-Za-z0-9!#$%&*?@^~+-_`, the whole word | the same, and one of `!#$%&*?@^~` | 16 | 0.82 |
+
+The thresholds are one table in `src/entropy.rs` (`Thresholds::DEFAULT`). A test generates 1000
+random tokens per row below, each with the mix its charset needs, and checks how many are flagged:
+
+| Charset | Length | Flagged, at least |
+| --- | --- | --- |
+| base64 (alphanumeric) | 20 | 900 |
+| base64 (alphanumeric) | 32 | 970 |
+| base64 | 20 | 900 |
+| base64 | 40 | 970 |
+| hex | 48 | 970 |
+| symbols | 16 | 900 |
+| symbols | 32 | 970 |
+
+Random is not secret: these are random-looking shapes that are no secret, and no hit. Each has a
+test; each can also hide a secret of the same shape, which is the price:
+
+- **Hex of a digest's length**: 32, 40, 56, 64, 96 or 128 hex digits (MD5, git and SHA-1, SHA-2) are
+  skipped wherever they are, so in practice the hex charset flags runs of 33 or more digits of
+  another length. A hex key of a digest's length is found only by its format or its key
+  (`api_key=…`).
+- **Digests after a hash label**: `sha256:…`, `h1:…` (go.sum), `sha512-…` and `sha1-…`
+  (subresource integrity in `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`), `sha512=…`.
+  With the rule above this covers `Cargo.lock`, `poetry.lock` and Docker digests.
+- **UUIDs** (`8-4-4-4-12` hex digits).
+- **Base64 images and data URIs**: a token right after `;base64,`, and base64 that starts like a
+  PNG, JPEG, GIF, WebP, PDF, SVG, XML, ICO, WOFF, gzip or zip file. Any token over 512 bytes is
+  skipped too: a blob, not a credential.
+- **URLs**: a word with `://` in it is skipped whole. A secret in a URL sits in its user info or a
+  keyed parameter (`?access_token=…`), which the context detectors read.
+- **Names**: words joined by `-`, `_` or `/`, each in one case or capitalized
+  (`v0-rust-Linux-x64-0a1b2c3d`, `AR_x86_64_pc_windows_msvc`, `/api/v1/repos/OWNER/NAME`); and
+  tokens whose letters and digits are at least 60% words of three letters or more with a vowel
+  (`ed25519PublicKeyFromPem`, `protoViewerSha256Field`).
+- **Alphabets and counters**: a token in which at least a quarter of neighboring pairs are
+  consecutive characters (`ABC…XYZabc…xyz0123…`).
+- **GitHub node IDs** (`PR_kwDO…`, `PRRT_kwDO…`, `R_kgDO…`) and **a provider key prefix on its own**
+  (`pypi-AgEIcHlwaS5vcmc`, as in the table above).
+
+Not handled yet: base64 data wrapped over several lines (each line is a token of its own),
+mangled symbol names (`_$s10Foundation…`), and IDs that are random by design but no secret (Android
+`/data/app/~~…==` directories). Issue #28 adds tot's classifier where the rules end (`judge` in
+`src/entropy.rs`). The false-positive rate on the evaluation corpus is to be recorded once that
+corpus lands.
+
+Scanning is linear in the input; a test scans 1, 2 and 4 MiB of adversarial inputs under a time cap
+a quadratic scan cannot meet.

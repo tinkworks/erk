@@ -50,6 +50,7 @@
 
 mod context;
 mod detect;
+mod entropy;
 mod error;
 mod formats;
 mod report;

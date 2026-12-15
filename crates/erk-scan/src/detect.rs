@@ -66,5 +66,6 @@ pub trait Detector: Send + Sync {
 pub fn builtin() -> Vec<Box<dyn Detector>> {
     let mut all = crate::formats::detectors();
     all.extend(crate::context::detectors());
+    all.extend(crate::entropy::detectors());
     all
 }
