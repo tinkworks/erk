@@ -67,6 +67,7 @@ deny.toml                       rust deny
 scripts/release/*               rust release
 scripts/leak-check.sh           rust release
 scripts/ci/changes.sh           rust release
+scripts/corpus.py               rust
 scripts/ci/ci-setup.sh          rust
 scripts/ci/pinned-binary.sh     rust
 scripts/ci/tools.sh             rust

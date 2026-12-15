@@ -1763,3 +1763,133 @@ fn scan_and_redact_fail_closed_when_the_store_key_is_missing_or_the_store_is_mal
         assert!(!String::from_utf8_lossy(&err).contains("not json"), "stderr quoted the store: {}", String::from_utf8_lossy(&err));
     }
 }
+
+/// Runs `scripts/corpus.py` with `args` from the repository root.
+#[cfg(unix)]
+fn corpus_py(args: &[&str]) -> (Option<i32>, String, String) {
+    let out = std::process::Command::new("python3")
+        .arg(repo_root().join("scripts/corpus.py"))
+        .args(args)
+        .current_dir(repo_root())
+        .output()
+        .expect("run scripts/corpus.py");
+    (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+/// A string field from the metadata prefix of a materialized corpus line.
+#[cfg(unix)]
+fn corpus_meta_str<'a>(meta: &'a str, key: &str) -> Option<&'a str> {
+    let marker = format!("\"{key}\":\"");
+    let start = meta.find(&marker)? + marker.len();
+    let rest = &meta[start..];
+    Some(&rest[..rest.find('"')?])
+}
+
+/// Decodes a JSON string literal from the corpus (only the escapes its generator emits).
+#[cfg(unix)]
+fn decode_json_string(literal: &str) -> Vec<u8> {
+    let bytes = literal.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 1;
+            match bytes.get(i).copied().unwrap_or_else(|| panic!("trailing escape in corpus text")) {
+                b'"' => out.push(b'"'),
+                b'\\' => out.push(b'\\'),
+                b'n' => out.push(b'\n'),
+                b'r' => out.push(b'\r'),
+                b't' => out.push(b'\t'),
+                other => panic!("unexpected escape in corpus text: {:?}", other as char),
+            }
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+#[cfg(unix)]
+fn corpus_generates_checks_sizes_and_scans_as_expected() {
+    let (code, out, err) = corpus_py(&["check"]);
+    assert_eq!(code, Some(0), "corpus check: {err}");
+    assert!(out.starts_with("corpus: ok ("), "check summary: {out}");
+
+    let dir = scratch("corpus");
+    let items = dir.join("items.jsonl");
+    let items_path = items.to_str().expect("utf-8 path");
+    let (code, _, err) = corpus_py(&["generate", items_path]);
+    assert_eq!(code, Some(0), "corpus generate: {err}");
+    let (code, out, err) = corpus_py(&["check", items_path]);
+    assert_eq!(code, Some(0), "check materialized: {err}\n{out}");
+
+    let (code, size_default, err) = corpus_py(&["size"]);
+    assert_eq!(code, Some(0), "corpus size: {err}");
+    let (code, size_file, err) = corpus_py(&["size", items_path]);
+    assert_eq!(code, Some(0), "corpus size file: {err}");
+    assert_eq!(size_default, size_file, "size default and on the materialized file agree");
+
+    let text = std::fs::read_to_string(&items).expect("read materialized corpus");
+    let mut counts = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
+    let mut secret_kinds = std::collections::BTreeMap::<String, usize>::new();
+    let mut scans = String::new();
+    let mut secret_total = 0usize;
+    let mut total_not = 0usize;
+    let mut total_bytes = 0usize;
+    for line in text.lines() {
+        let (meta, rest) = line.split_once(",\"text\":").expect("text field is last");
+        let escaped = rest.strip_prefix('"').and_then(|r| r.strip_suffix("\"}")).expect("text JSON string ends the object");
+        let body = decode_json_string(escaped);
+        let kind = corpus_meta_str(meta, "kind").expect("kind").to_owned();
+        let label = corpus_meta_str(meta, "label").expect("label");
+        let entry = counts.entry(kind).or_insert((0, 0, 0));
+        if label == "secret" {
+            entry.0 += 1;
+            secret_total += 1;
+            let secret_kind = corpus_meta_str(meta, "secret_kind").expect("secret_kind");
+            *secret_kinds.entry(secret_kind.to_owned()).or_insert(0) += 1;
+        } else {
+            assert_eq!(label, "not-secret");
+            entry.1 += 1;
+            total_not += 1;
+        }
+        entry.2 += body.len();
+        total_bytes += body.len();
+        scans.push_str(&String::from_utf8(body).expect("corpus text is UTF-8"));
+        scans.push_str("\n\n");
+    }
+    for kind in ["transcript", "diff", "log", "config"] {
+        let (secret, not_secret, bytes) = counts.get(kind).copied().unwrap_or_else(|| panic!("no {kind} items"));
+        assert!(secret > 0 && not_secret > 0, "{kind}: {secret} secret, {not_secret} not-secret");
+        let expected = format!("{kind}: {} items (secret {secret}, not-secret {not_secret}), {bytes} bytes", secret + not_secret);
+        assert!(size_file.lines().any(|l| l == expected), "size lacks {expected:?}: {size_file}");
+    }
+    let expected_total =
+        format!("total: {} items (secret {secret_total}, not-secret {total_not}), {total_bytes} bytes", secret_total + total_not);
+    assert!(size_file.lines().any(|l| l == expected_total), "size lacks total {expected_total:?}: {size_file}");
+
+    let texts = dir.join("texts.txt");
+    std::fs::write(&texts, &scans).expect("write decoded corpus texts");
+    let (code, out, err) = run_erk(&["scan", "--json", texts.to_str().expect("utf-8 path")], b"");
+    assert_eq!(code, Some(1), "scan decoded corpus: {}", String::from_utf8_lossy(&err));
+    let json = String::from_utf8_lossy(&out).into_owned();
+    assert!(json.contains(&format!("\"count\":{secret_total}")), "scan count: {json}");
+    assert_eq!(json.matches("\"kind\":\"").count(), secret_total, "one finding per positive, none for negatives: {json}");
+    for (kind, want) in &secret_kinds {
+        let got = json.matches(&format!("\"kind\":\"{kind}\"")).count();
+        assert_eq!(got, *want, "{kind} findings in {json}");
+    }
+
+    let corrupted = dir.join("corrupted.jsonl");
+    let mut bytes = text.clone().into_bytes();
+    let last_line = text.trim_end_matches('\n').rfind('\n').map_or(0, |at| at + 1);
+    let id_at = text[last_line..].find("\"id\":\"").expect("id field") + last_line + "\"id\":\"".len();
+    assert!(bytes[id_at].is_ascii_lowercase(), "id starts with a lowercase letter");
+    bytes[id_at] = if bytes[id_at] == b'a' { b'b' } else { b'a' };
+    std::fs::write(&corrupted, &bytes).expect("write corrupted corpus");
+    let (code, _, err) = corpus_py(&["check", corrupted.to_str().expect("utf-8 path")]);
+    assert!(matches!(code, Some(c) if c != 0), "a one-byte change must fail check: {err}");
+    assert!(err.contains("differs from the regenerated corpus"), "{err}");
+}

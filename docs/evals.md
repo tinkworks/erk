@@ -40,12 +40,15 @@ formats, not that erk finds secrets in real text.
   READMEs, and the Rust sources, except `erk-scan` and `erk-eval`, whose tests and specs hold
   secret-shaped strings on purpose. Every finding in them is a false positive. Every finding in a
   positive's surroundings that is not on the secret is one too.
-- **A seed, not the corpus.** Issue #23 builds the realistic corpus: fake secrets in transcripts,
-  diffs, logs and configs, with look-alikes that are not secrets. The spec format is the
-  extension point: add lines (a new kind, another context) or a new source of documents next to
-  `corpus/seed.jsonl`. The harness counts whatever the corpus holds. Until then the seed's
-  positives are all easy (a fixed prefix and a clean alphabet) and its negatives hold few
-  look-alikes, so recall here is an upper bound and false positives a lower one.
+- **A seed, not the corpus.** Issue #23's realistic corpus now exists at
+  [`corpus/`](../corpus/README.md): fake secrets in transcripts, diffs, logs and configs, with
+  look-alikes that are not secrets, generated deterministically from a committed manifest and
+  checked to hold no literal token. It is not wired into `make eval` here yet; the seed below
+  stays the harness's source of positives. The spec format is the extension point: add lines (a
+  new kind, another context) or a new source of documents next to `corpus/seed.jsonl`. The
+  harness counts whatever the corpus holds. The seed's positives are all easy (a fixed prefix and
+  a clean alphabet) and its negatives hold few look-alikes, so recall here is an upper bound and
+  false positives a lower one.
 
 A spec line is JSON: `kind` (the detector's kind name), `prefix`, `alphabet` (`alnum`, `hex`,
 `upper-alnum`, `url-safe`), `len` (random characters after the prefix), `count`, and `context`
