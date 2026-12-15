@@ -43,8 +43,10 @@
 //! that text has one, so a certificate or public key in it is skipped and a block of any other label
 //! is read line by line. Text that comes of decoding is not decoded again.
 //!
-//! Issue #28 lowers false positives further with tot's classifier: [`judge`] is where it plugs in,
-//! for the tokens the rules here call secret.
+//! Issue #28 lowers false positives further with tot's classifier: [`judge`] passes each token the
+//! rules here call secret to an optional [`Classifier`](crate::Classifier) with bounded context
+//! (see `src/classifier.rs` and `docs/tot-classifier.md`). With no classifier attached the detector
+//! behaves exactly as without the seam.
 //!
 //! Scanning is linear: every byte is in at most one word and one run, or in a skipped block; a word
 //! shorter than the smallest minimum is skipped, a longer one is searched once for URLs, read once in
@@ -56,7 +58,9 @@
 //! over at most as many bytes as the run.
 
 use std::ops::Range;
+use std::sync::Arc;
 
+use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
 use crate::report::{Kind, KindName, placeholder_len};
 
@@ -134,18 +138,34 @@ pub(crate) struct Entropy {
     /// Whether base64 of PEM text is decoded and read as text: false when reading text that was
     /// decoded, so decoding happens once and the scan stays linear.
     decodes: bool,
+    /// Optional tot classifier consulted by [`Self::judge`] for every candidate; none by default.
+    classifier: Option<Arc<dyn Classifier>>,
+    policy: DecisionPolicy,
 }
 
 impl Entropy {
     pub(crate) const fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds, decodes: true }
+        Self { thresholds, decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT }
+    }
+
+    /// Attaches a classifier and its policy; `Self::default()` and the other constructors build no
+    /// classifier, so their output is unchanged.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the seam #27 defines; tests attach fake classifiers and #28 attaches the first model")
+    )]
+    pub(crate) fn with_classifier(mut self, classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Self {
+        self.classifier = Some(Arc::from(classifier));
+        self.policy = policy;
+        self
     }
 
     /// True if `text`, base64 of PEM text decoded, holds a hit when read as plain text is.
     fn finds_in_decoded(&self, text: &[u8]) -> bool {
         // Room for one hit: a second push overflows, and the detector stops.
         let mut found = Hits::after(1, 0, Vec::new());
-        Self { thresholds: self.thresholds, decodes: false }.detect(text, &mut found);
+        let decoded = Self { thresholds: self.thresholds, decodes: false, classifier: self.classifier.clone(), policy: self.policy };
+        decoded.detect(text, &mut found);
         found.len() > 0
     }
 }
@@ -167,10 +187,24 @@ pub(crate) struct Candidate<'a> {
     pub(crate) charset: Charset,
 }
 
-/// The last word on a [`Candidate`]: true to report it. Every candidate is reported today; issue #28
-/// asks tot's classifier here, so a candidate it calls no secret is dropped.
-fn judge(_candidate: &Candidate<'_>) -> bool {
-    true
+impl Entropy {
+    /// The last word on a [`Candidate`]: true to keep (report) the detector's hit.
+    ///
+    /// With no classifier attached every candidate is kept, with no call and no allocation. With
+    /// one, the candidate's hit range is passed with at most [`CONTEXT_BYTES`] bytes on each side
+    /// to the classifier; only a valid, low-score, confident decision suppresses the hit. Errors,
+    /// invalid decisions, invalid policies, low confidence and classifier panics all keep it.
+    fn judge(&self, candidate: &Candidate<'_>) -> bool {
+        let Some(classifier) = self.classifier.as_deref() else {
+            return true;
+        };
+        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
+        let context = Context::around(candidate.input, candidate.range.clone(), HighEntropy::NAME, CONTEXT_BYTES);
+        let Ok(outcome) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| classifier.classify(bytes, &context))) else {
+            return true;
+        };
+        matches!(classify_decision(outcome, &self.policy), Verdict::Keep)
+    }
 }
 
 /// The entropy detector.
@@ -288,7 +322,7 @@ impl Entropy {
             return;
         }
         let candidate = Candidate { input, range: range.clone(), word: range, charset: Charset::Symbols };
-        if !is_excluded(&candidate) && judge(&candidate) {
+        if !is_excluded(&candidate) && self.judge(&candidate) {
             hits.push(candidate.range);
         }
     }
@@ -365,7 +399,7 @@ impl Entropy {
                 let charset = if is_hex(body) { Charset::Hex } else { Charset::Base64 };
                 if self.random(body, charset) && !excluded_body(body, charset) {
                     let candidate = Candidate { input, range: value, word: word.clone(), charset };
-                    if judge(&candidate) {
+                    if self.judge(&candidate) {
                         hits.push(candidate.range);
                     }
                 }
@@ -439,7 +473,7 @@ impl Entropy {
             return;
         }
         let candidate = Candidate { input, range, word: word.clone(), charset: Charset::Symbols };
-        if !is_excluded(&candidate) && judge(&candidate) {
+        if !is_excluded(&candidate) && self.judge(&candidate) {
             hits.push(candidate.range);
         }
     }
@@ -467,7 +501,7 @@ impl Entropy {
             return Piece::Miss;
         }
         let candidate = Candidate { input, range: body.start..end, word: word.clone(), charset };
-        if !is_excluded(&candidate) && judge(&candidate) {
+        if !is_excluded(&candidate) && self.judge(&candidate) {
             hits.push(candidate.range);
             return Piece::Hit;
         }
