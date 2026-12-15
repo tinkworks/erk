@@ -336,12 +336,33 @@ the hundred in a typical repository. A password with no symbol is a base64 token
 characters.
 
 Not handled yet: base64 data wrapped over several lines (each line is a token of its own) and base64
-of JSON that is no JWT (`eyJ…` with no dots), both flagged. Issue #28 adds tot's classifier where the
-rules end (`judge` in `src/entropy.rs`). The false-positive rate on the evaluation corpus is to be
-recorded once that corpus lands.
+of JSON that is no JWT (`eyJ…` with no dots), both flagged. The tot classifier seam is in
+`src/classifier.rs` (design in `docs/tot-classifier.md`); issue #28 attaches a model where the rules
+end (`judge` in `src/entropy.rs`). The false-positive rate on the evaluation corpus is to be recorded
+once that corpus lands.
 
 Scanning is linear in the input, base64 PEM decoding included (at most 64 KiB per token); a test
 scans 1, 2 and 4 MiB of adversarial inputs under a time cap a quadratic scan cannot meet.
+
+## Classifier seam
+
+`Scanner::default()`, `builtin()` and `Entropy::default()` attach no classifier, so scanning without
+one is unchanged: no call, no error and the same output and report. An optional local tot model can
+be attached to the entropy detector only (`Entropy::with_classifier`), never to provider-format,
+context or known-secret hits. It receives the candidate bytes and a bounded context (at most 256
+bytes before and after, with truncation flags; `CONTEXT_BYTES`), and returns a `Decision` with a
+calibrated `score` in `0.0..=1.0`, a `confidence` in `0.0..=1.0`, and static feature contributions
+that never echo input bytes. Classifiers are pure, synchronous, deterministic, `Send + Sync`, do no
+I/O or network work and run only on the user's machine.
+
+`DecisionPolicy` defaults to keeping the hit at score 0.10 or above and requiring confidence 0.75
+to suppress a lower score; the thresholds are configurable (`DecisionPolicy::new` or public fields)
+and the defaults are provisional pending the owner's decision in tot#13. Any classifier error,
+invalid decision, invalid policy, non-finite value, low confidence or panic keeps the detector's hit
+(redacts it); only a valid confident low score suppresses it. The interface is `Classifier`,
+`Context`, `Decision`, `FeatureContribution`, `DecisionPolicy`, `ClassifyError`, `Verdict` and
+`classify_decision`, re-exported from the crate root. The full design, tot API mapping and budgets
+are in `docs/tot-classifier.md`.
 
 ## Known secrets
 

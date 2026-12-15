@@ -1,4 +1,7 @@
+use std::sync::{Arc, Mutex};
+
 use super::*;
+use crate::classifier::{CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution};
 use crate::scan::Scanner;
 use crate::{Limits, ScanError};
 
@@ -840,6 +843,234 @@ fn low_entropy_words_scan_in_linear_time() {
     scales_linearly("bdbdbdbdbdbdbdbdbdbdbdbdbdBD12 ");
 }
 
+// --- tot classifier seam ---------------------------------------------------------------------------
+
+/// One call a fake classifier saw: the candidate and the context it was given.
+#[derive(Clone, Debug)]
+struct ClassifyCall {
+    candidate: Vec<u8>,
+    before: Vec<u8>,
+    after: Vec<u8>,
+    kind: &'static str,
+    truncated_before: bool,
+    truncated_after: bool,
+}
+
+#[derive(Clone, Default)]
+struct Recorded(Arc<Mutex<Vec<ClassifyCall>>>);
+
+impl Recorded {
+    fn snapshot(&self) -> Vec<ClassifyCall> {
+        self.0.lock().expect("fake classifier mutex").clone()
+    }
+
+    fn len(&self) -> usize {
+        self.0.lock().expect("fake classifier mutex").len()
+    }
+}
+
+#[derive(Clone)]
+enum Outcome {
+    Decision(Decision),
+    Error(ClassifyError),
+    Panic,
+}
+
+struct FakeClassifier {
+    id: &'static str,
+    version: &'static str,
+    outcome: Outcome,
+    calls: Recorded,
+}
+
+impl FakeClassifier {
+    fn boxed(outcome: Outcome) -> (Box<dyn Classifier>, Recorded) {
+        let calls = Recorded::default();
+        (Box::new(Self { id: "fake-model", version: "test", outcome, calls: calls.clone() }), calls)
+    }
+}
+
+impl Classifier for FakeClassifier {
+    fn model_id(&self) -> &str {
+        self.id
+    }
+
+    fn model_version(&self) -> &str {
+        self.version
+    }
+
+    fn classify(&self, candidate: &[u8], context: &Context<'_>) -> Result<Decision, ClassifyError> {
+        self.calls.0.lock().expect("fake classifier mutex").push(ClassifyCall {
+            candidate: candidate.to_vec(),
+            before: context.before.to_vec(),
+            after: context.after.to_vec(),
+            kind: context.kind,
+            truncated_before: context.truncated_before,
+            truncated_after: context.truncated_after,
+        });
+        match &self.outcome {
+            Outcome::Decision(decision) => Ok(decision.clone()),
+            Outcome::Error(error) => Err(*error),
+            Outcome::Panic => panic!("fake classifier panic"),
+        }
+    }
+}
+
+fn decision(score: f32, confidence: f32) -> Decision {
+    Decision { score, confidence, explanation: vec![FeatureContribution { feature: "fake-feature", contribution: 0.25 }] }
+}
+
+fn classified_scanner(outcome: Outcome, policy: DecisionPolicy) -> (Scanner, Recorded) {
+    let (classifier, calls) = FakeClassifier::boxed(outcome);
+    (Scanner::new(vec![Box::new(Entropy::default().with_classifier(classifier, policy))]), calls)
+}
+
+#[test]
+fn a_fake_classifier_sees_the_token_and_its_bounded_context() {
+    let t = token(301, ALNUM, 32);
+    let prefix = "a".repeat(300);
+    let suffix = "b".repeat(300);
+    let text = format!("{prefix} {t} {suffix}");
+    let (scanner, calls) = classified_scanner(Outcome::Decision(decision(0.99, 0.99)), DecisionPolicy::default());
+    let (redacted, kinds) = scan_with(&scanner, &text);
+    assert_eq!(redacted, format!("{prefix} {R} {suffix}"));
+    assert_eq!(kinds, ["high-entropy"]);
+    let calls = calls.snapshot();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    assert_eq!(call.candidate, t.as_bytes());
+    assert_eq!(call.kind, "high-entropy");
+    assert!(call.truncated_before && call.truncated_after);
+    assert_eq!(call.before.len(), CONTEXT_BYTES);
+    assert_eq!(call.after.len(), CONTEXT_BYTES);
+    let start = prefix.len().saturating_add(1);
+    let end = start.saturating_add(t.len());
+    assert_eq!(call.before, text.as_bytes()[start.saturating_sub(CONTEXT_BYTES)..start]);
+    assert_eq!(call.after, text.as_bytes()[end..end.saturating_add(CONTEXT_BYTES)]);
+}
+
+#[test]
+fn a_short_context_has_exact_slices_and_no_truncation() {
+    let t = token(302, ALNUM, 32);
+    let text = format!("xx {t} yy");
+    let (scanner, calls) = classified_scanner(Outcome::Decision(decision(0.99, 0.99)), DecisionPolicy::default());
+    let (redacted, kinds) = scan_with(&scanner, &text);
+    assert_eq!(redacted, format!("xx {R} yy"));
+    assert_eq!(kinds, ["high-entropy"]);
+    let calls = calls.snapshot();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].before, b"xx ");
+    assert_eq!(calls[0].after, b" yy");
+    assert!(!calls[0].truncated_before && !calls[0].truncated_after);
+}
+
+#[test]
+fn a_high_score_keeps_the_hit_and_a_confident_low_score_suppresses_it() {
+    let t = token(303, ALNUM, 32);
+    let text = format!("deploy with {t} today\n");
+    let (kept, kept_calls) = classified_scanner(Outcome::Decision(decision(0.99, 0.99)), DecisionPolicy::default());
+    assert_eq!(scan_with(&kept, &text), (format!("deploy with {R} today\n"), vec!["high-entropy"]));
+    assert_eq!(kept_calls.len(), 1);
+    let (suppressed, suppressed_calls) = classified_scanner(Outcome::Decision(decision(0.01, 0.99)), DecisionPolicy::default());
+    let scan = suppressed.scan(text.as_bytes()).expect("scans");
+    assert!(scan.report.is_empty());
+    assert_eq!(scan.redacted, text.as_bytes());
+    assert_eq!(suppressed_calls.len(), 1);
+}
+
+#[test]
+fn an_uncertain_classifier_error_or_invalid_decision_keeps_the_hit() {
+    let t = token(304, ALNUM, 32);
+    let text = format!("deploy with {t} today\n");
+    let outcomes = [
+        Outcome::Decision(decision(0.01, 0.25)),
+        Outcome::Error(ClassifyError::ModelUnavailable),
+        Outcome::Error(ClassifyError::Failed { reason: "model error" }),
+        Outcome::Decision(decision(f32::NAN, 0.99)),
+        Outcome::Decision(decision(f32::INFINITY, 0.99)),
+        Outcome::Decision(decision(0.01, 1.5)),
+        Outcome::Decision(decision(0.01, f32::NAN)),
+        Outcome::Decision(Decision {
+            score: 0.01,
+            confidence: 0.99,
+            explanation: vec![FeatureContribution { feature: "bad", contribution: f32::NAN }],
+        }),
+    ];
+    for outcome in outcomes {
+        let (scanner, calls) = classified_scanner(outcome, DecisionPolicy::default());
+        assert_eq!(scan_with(&scanner, &text), (format!("deploy with {R} today\n"), vec!["high-entropy"]));
+        assert_eq!(calls.len(), 1);
+    }
+}
+
+#[test]
+fn a_panicking_classifier_keeps_the_hit() {
+    let t = token(305, ALNUM, 32);
+    let text = format!("deploy with {t} today\n");
+    let (scanner, calls) = classified_scanner(Outcome::Panic, DecisionPolicy::default());
+    assert_eq!(scan_with(&scanner, &text), (format!("deploy with {R} today\n"), vec!["high-entropy"]));
+    assert_eq!(calls.len(), 1);
+}
+
+#[test]
+fn the_decision_policy_is_configurable() {
+    let t = token(306, ALNUM, 32);
+    let text = format!("deploy with {t} today\n");
+    let outcome = || Outcome::Decision(decision(0.30, 0.99));
+    let (default, _) = classified_scanner(outcome(), DecisionPolicy::DEFAULT);
+    assert_eq!(scan_with(&default, &text), (format!("deploy with {R} today\n"), vec!["high-entropy"]));
+    let strict = DecisionPolicy::new(0.50, 0.75);
+    let (suppressed, _) = classified_scanner(outcome(), strict);
+    let scan = suppressed.scan(text.as_bytes()).expect("scans");
+    assert!(scan.report.is_empty());
+    assert_eq!(scan.redacted, text.as_bytes());
+}
+
+#[test]
+fn the_classifier_never_gates_a_format_detector() {
+    let key = format!("ghp_{}", token(307, ALNUM, 36));
+    let (classifier, _calls) = FakeClassifier::boxed(Outcome::Decision(decision(0.01, 0.99)));
+    let mut detectors = crate::formats::detectors();
+    detectors.push(Box::new(Entropy::default().with_classifier(classifier, DecisionPolicy::default())));
+    let scan = Scanner::new(detectors).scan(format!("token: {key}\n").as_bytes()).expect("scans");
+    let kinds: Vec<&str> = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+    assert_eq!(kinds, ["github-pat"]);
+}
+
+#[test]
+fn no_classifier_means_no_calls_and_the_same_output() {
+    let clean = "ordinary prose without a candidate";
+    let (scanner, calls) = classified_scanner(Outcome::Decision(decision(0.01, 0.99)), DecisionPolicy::default());
+    let with = scanner.scan(clean.as_bytes()).expect("scans");
+    let without = entropy_only().scan(clean.as_bytes()).expect("scans");
+    assert!(calls.snapshot().is_empty());
+    assert_eq!(with, without);
+    let t = token(308, ALNUM, 32);
+    let text = format!("deploy with {t} today\n");
+    let (kept, calls) = classified_scanner(Outcome::Decision(decision(0.99, 0.99)), DecisionPolicy::default());
+    assert_eq!(scan_with(&kept, &text), scan_with(&entropy_only(), &text));
+    assert_eq!(calls.len(), 1);
+}
+
+struct AlwaysSuppress {
+    id: &'static str,
+    version: &'static str,
+}
+
+impl Classifier for AlwaysSuppress {
+    fn model_id(&self) -> &str {
+        self.id
+    }
+
+    fn model_version(&self) -> &str {
+        self.version
+    }
+
+    fn classify(&self, _candidate: &[u8], _context: &Context<'_>) -> Result<Decision, ClassifyError> {
+        Ok(decision(0.0, 1.0))
+    }
+}
+
 mod props {
     use super::*;
     use tear_pbt::prelude::*;
@@ -851,6 +1082,20 @@ mod props {
         property(gens::bytes_len(0..=200), |_cx, input: Vec<u8>| {
             let mut hits = Hits::new(usize::MAX);
             Entropy::default().detect(&input, &mut hits);
+            for range in hits.into_ranges() {
+                prop_assert!(range.start < range.end && range.end <= input.len());
+            }
+        })
+        .check();
+    }
+
+    /// Any bytes with a classifier attached: no panic, every hit a valid range.
+    #[test]
+    fn classified_hits_are_valid_ranges_on_any_bytes() {
+        property(gens::bytes_len(0..=120), |_cx, input: Vec<u8>| {
+            let mut hits = Hits::new(usize::MAX);
+            let classifier = AlwaysSuppress { id: "always-suppress", version: "test" };
+            Entropy::default().with_classifier(Box::new(classifier), DecisionPolicy::DEFAULT).detect(&input, &mut hits);
             for range in hits.into_ranges() {
                 prop_assert!(range.start < range.end && range.end <= input.len());
             }
