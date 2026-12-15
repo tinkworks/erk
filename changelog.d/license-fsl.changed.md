@@ -1,0 +1,1 @@
+- FSL-1.1-ALv2 replaces the MIT OR Apache-2.0 dual license: the source is available, a competing commercial service is not allowed, and each release becomes Apache-2.0 two years after it ships.
