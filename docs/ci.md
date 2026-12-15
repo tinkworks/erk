@@ -28,14 +28,13 @@ How CI is laid out, what a red main means and how to forward-fix it.
 - **Left to main**: a pull request gets `static`, `lint`, `cross` and `test`
   (Linux, default features). These run after the merge instead, and what they catch is fixed forward:
   - `features`: every feature combination
-  - `integration`: every supported Postgres major, and Valkey
   - `coverage`
   - `build`: the release binary
   - Kani (in `lint`), for the crates the last commit changed
   - the macOS and Windows tests (`hosts.yml`)
 
   A change aimed at one of these can ask for it before merging:
-  `scripts/ci/dispatch.sh ci integration <branch>`. For Kani that is `ci lint <branch>`, which runs
+  `scripts/ci/dispatch.sh ci coverage <branch>`. For Kani that is `ci lint <branch>`, which runs
   every harness (at a commit from before 2026-12-13 it runs none).
 - **Bazel**: the `bazel` workflow runs tests and clippy on grotz as a second, optional check ([bazel.md](bazel.md)). <!-- strip:bazel -->
 - **Attestations**: a PR whose head the pre-push gate signed (`scripts/prepush.sh --attest`) gets an
@@ -125,7 +124,7 @@ issue, labeled `main-red-explained`, with what it found:
 
 It reruns only the jobs it can run as CI does: `REPLAYABLE` in the script lists them (`static` and
 `test` of CI), with the environment it copies from the workflow file at the red commit (`test`'s
-`PBT_SEED`). Any other job, such as `integration` (Postgres and Valkey services, features), a job for
+`PBT_SEED`). Any other job, such as `features`, a job for
 another host (the Windows and macOS jobs of `Hosts`), or a listed job whose workflow now sets
 something the script doesn't know, is marked "Inferred, not rerun": the script names the only merge
 in the range, or the one that added the failed test, and says it inferred that. So it never calls a
@@ -149,7 +148,7 @@ REPO=owner/name EXPLAIN_RED_DIR=../explain-red scripts/ci/explain-red.sh <run-id
 `scripts/ci/explain-red.test.sh` and `scripts/ci/explain-red-issue.test.sh`, use a throwaway
 repository, saved API answers, stand-in checks and a fake `gh` that keeps issues in a folder.
 
-Job ids: `ci`: `static`, `lint`, `cross`, `features`, `test`, `integration`, `coverage`,
+Job ids: `ci`: `static`, `lint`, `cross`, `features`, `test`, `coverage`,
 `build`. `hosts`: `macos`, `windows`. `reads`: `reads`.
 Several at once: `static,lint`; everything: `all`.
 
@@ -174,18 +173,6 @@ cargo run -q -p erk-classify -- trace target/strace.txt --report
 `cross` lints the macOS and Windows code. Its toolchain has a cache entry of its own that holds those
 two targets' standard libraries, so nothing downloads them again. Its workspace-crate entry holds
 both targets' profile directories, so a pull request relints only the crates it changed, for each.
-
-`integration` is one job, not one per Postgres major. The tests take about a second on each major
-and the setup and build before them about 30 s, so one job builds once and runs the tests on every major in turn, also
-after one failed. Each extra job would also have to get a runner of its own: when the account's
-runners are all busy, a run waits for its unluckiest job.
-
-It starts Postgres and Valkey from a step, `scripts/ci/services.sh start`, rather than
-as job `services:`. Job services start before the first step, even when no Rust changed. The step
-pulls and starts them in the background while the job compiles: one Postgres per major side by
-side, major 17 on port 5417. `services.sh wait` then blocks until all are healthy. It fails at once
-on a failed pull or a container that stops or turns unhealthy, and after 120 s otherwise. Postgres's
-health check asks over TCP, which the image's first-start setup server doesn't listen on.
 
 ## My PR is red: is it me?
 

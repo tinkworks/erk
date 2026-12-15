@@ -30,11 +30,6 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
 ## Next
 
 - Write the scanner and redaction core (milestone 1).
-- The template's server, database, jobs, telemetry, tokens, TLS, attest and client crates are still
-  here (`erk-server`, `erk-db`, `erk-jobs`, `erk-telemetry`, `erk-tokens`, `erk-tls`, `erk-attest`,
-  `erk-client`). The template cannot strip them with a script. A library and CLI mostly do not need
-  them: delete each by hand once nothing needs it, and let `cargo c` name what still uses it.
-- Trim the `Working rules` below about the API server, `METHODS` and Postgres as those crates go.
 - Measure erk's own benchmark rows (`docs/benchmarks.md`; the template's rows are deleted).
 - Add the repository secrets the `bazel` job needs so it can pass.
 
@@ -46,9 +41,8 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
   the features used; crates reference them with `{ workspace = true }`. Never add a crate that
   pulls `aws-lc-rs`/`aws-lc-sys` — TLS stays on `ring` (`cargo tree -i aws-lc-rs` must fail).
 - One version of every crate (`deny.toml`, CI `static` job). If a bump would duplicate a crate a
-  framework also uses (`tokio-tungstenite` under axum), match the framework's version, bump both
-  together, and add a Dependabot `ignore`. A `skip` in `deny.toml` only for duplicates we can't
-  control, with a reason.
+  framework also uses, match the framework's version, bump both together, and add a Dependabot
+  `ignore`. A `skip` in `deny.toml` only for duplicates we can't control, with a reason.
 - User-visible changes add a fragment, `changelog.d/<slug>.<kind>.md` (kinds and format in
   `changelog.d/README.md`); never edit `CHANGELOG.md` directly. The `Changelog` check fails a PR
   that changes shipped code without one, unless labeled `no-changelog`. `make release
@@ -59,21 +53,10 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
   event (`erk_core::wait::until`) with wall time only as a generous cap, never assert absolute
   wall time unless timing is the feature. A failure only under load: first ask whether the code
   assumes prompt scheduling. Retries stay off; `make stress` reproduces load flakes.
-- A new operation is a `METHODS` entry in `erk-server/src/methods.rs` first (name, help, `Safety`,
-  params, handler); `/api/methods`, `/api/call/{name}`, `erk call` and
-  `erk mcp` pick it up with no front code.
-- The e2e table walk calls every `METHODS` entry through every front. An entry with required
-  params adds an exceptions-only row to `apps/erk/tests/table-walk/fixtures.json`; a known failure
-  goes in `baseline.json` with a reason.
 - Keep integration tests in `apps/erk/tests/e2e.rs` (one binary). Prefer unit tests in-module.
 - Parsers, codecs and state machines get tear property or model tests (`props`/`model` modules,
   fake clock only); a bug they find gets a named regression test (docs/development.md).
   TLA+, loom, Kani: docs/verification.md.
-- Data-layer behavior is checked against the real server, not only the fake: write the test once
-  as `*_on_test_backend`, opening its store through `test_database()` (the fake, or a throwaway
-  Postgres database when `ERK_TEST_DATABASE_URL` is set); CI's `integration` job runs it on
-  every supported Postgres major. Passing on the fake but failing on Postgres is a bug; a check
-  skipped for a gap in the fake cites the issue filed for it.
 - Doctests are disabled.
 - Tests leave nothing behind and read nothing from the host. Files go in an
   `erk_testkit::Scratch` (removed on drop, on panic too; `Scratch::short` for Unix sockets), never
@@ -83,7 +66,7 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
   which fails on a leftover `erk-test-*` dir or process.
 - Platform code: gate the glue, never the logic. Logic builds on every host so Linux CI tests
   it; only thin FFI/OS glue sits behind `cfg`, with a stub elsewhere that returns a typed
-  `Unavailable` error (pattern: `erk_tls::keyfile`). A platform-only crate gates itself with
+  `Unavailable` error. A platform-only crate gates itself with
   `#![cfg(target_os = "…")]`; callers depend on it under `[target.'cfg(…)'.dependencies]`. Run
   `scripts/cross-clippy.sh <target>` when you touch `cfg`-gated code.
 - Sizes from outside (network, files, CLI) use checked math (`usize` is 32 bits on some
@@ -101,9 +84,9 @@ changes touch different lines:
   variants, table rows). Don't grow a line that lists many items; give each its own line.
 - No length-typed arrays (`[T; N]`) for registries: adding an entry shouldn't edit the length.
 - A new entry goes in its own file where the tool allows it: changelog fragments in `changelog.d/`,
-  migrations in `crates/erk-db/migrations/`, a subcommand in `apps/erk/src/cmd/`.
-- Tables that mirror code are checked against it: the README's command and route tables
-  (e2e `readme_command_table_matches_the_cli`, `readme_route_table_matches_the_router`).
+  a subcommand in `apps/erk/src/cmd/`.
+- Tables that mirror code are checked against it: the README's command table
+  (e2e `readme_command_table_matches_the_cli`).
 - `merge=union` (`.gitattributes`) only for files of independent bullets whose order doesn't
   matter (`docs/benchmarks-pending.md`); never for anything with structure.
 
@@ -113,7 +96,7 @@ changes touch different lines:
   value where one exists, the date, the machine and the command that reproduces it. The README
   and other docs only quote rows from it, linking the row id.
 - Compare like with like: same host, same day, both cold or both warm, median of at least 3
-  runs. Name the tool (`hyperfine`, `erk loadgen`, a script). A number from a shared or CI machine
+  runs. Name the tool (`hyperfine`, a script). A number from a shared or CI machine
   is labeled so.
 - A change that moves a published number updates its row in the same PR. A performance PR with no
   row adds one, or says why the win isn't user-visible.
@@ -142,10 +125,6 @@ cargo deny check             # dependency policy (cargo binstall cargo-deny)
 scripts/cross-clippy.sh x86_64-pc-windows-msvc   # lint another target's cfg arms (also aarch64-apple-darwin)
 scripts/check-unsafe.sh      # unsafe only in listed boundary crates, with SAFETY lints
 scripts/ci/repo-rules.sh origin/main   # repo-rules.toml
-# Postgres/Valkey integration (`*_on_test_backend` use the fakes and the rest skip unless
-# ERK_TEST_DATABASE_URL, ERK_TEST_DATABASE_TLS_URL + ERK_PG_CA, ERK_TEST_VALKEY_URL are set; CI's
-# `integration` job sets them, once per supported Postgres major):
-cargo nextest run -p erk --features postgres,valkey --test e2e -E 'test(/postgres|valkey|on_test_backend/)'
 ```
 
 After any change: `cargo c && cargo lint && cargo t`. Before pushing: `scripts/prepush.sh`.
@@ -160,17 +139,11 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 ## Map
 
 - `crates/erk-core` — clock, idgen, random, retry, circuitbreaker, ratelimit, kv, eventbus, paginator, stats, wait.
-- `crates/erk-tokens` — HS256 tokens.
 - `crates/erk-attest` — pre-push attestations: tree key, signed statement, signer allowlist, verify; the `erk-attest` binary (docs/attest.md).
 - `crates/erk-testkit` — test support (dev-dependency only): `Scratch` directories removed on drop.
 - `crates/erk-classify` — CI change classifier (the path rules of `ci/paths.txt`, shared with `changes.sh` and `prepush.sh`; a test keeps the matchers in step), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`), and of an strace log of a test run (`trace.rs`, `reads.yml` on main).
-- `crates/erk-tls` — rustls (ring) server/client configs, self-signed certs, key file permissions (`keyfile`: the `cfg`-gating example).
-- `crates/erk-server` — axum router (`api.rs`), capability table (`methods.rs`) and its MCP front (`mcp.rs`), serve loop (`serve.rs`), state/probes, traffic recorder, `UserStore`.
-- `crates/erk-db` — Postgres pool + TLS (`pg.rs`, feature `postgres`), golang-migrate-compatible migrations (`migrate.rs`, files in `crates/erk-db/migrations`), `ValkeyCache` (`valkey.rs`, feature `valkey`). Features on `apps/erk`: `postgres`, `valkey`, `full`.
-- `crates/erk-jobs` — background jobs: `Store` trait with `MemStore` (`mem.rs`) and `PgStore` (`pg.rs`, feature `postgres`), `Runner` (`runner.rs`), `/metrics` families (`metrics.rs`), the `Store` contract suite (`conformance.rs`, feature `conformance`; e2e runs it against Postgres).
 - `crates/erk-scan` — the scanner and redaction core: `Scanner::scan` (bytes in, redacted bytes and a `Report` out), `Detector`, `Limits`, `ScanError`; `formats.rs` holds the provider-key detectors, listed in the crate README. No I/O, no async.
-- `crates/erk-client` — `HttpClient` (custom TCP+TLS connector, ALPN h2), `ws`, `loadgen`.
-- `apps/erk` — CLI; one module per subcommand under `src/cmd/`.
+- `apps/erk` — CLI (only `inspect`, the template's event-bus demo, until erk's own commands land); one module per subcommand under `src/cmd/`.
 - `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).
 - `scripts/prepush.sh` — the pre-push gate: CI's commands for what changed (hook: `make hooks`).
 - `fuzz/` — cargo-fuzz targets for the network parsers: own workspace, pinned nightly (docs/fuzzing.md).

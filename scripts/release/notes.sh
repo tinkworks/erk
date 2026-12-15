@@ -30,7 +30,4 @@ curl -LO ${url}/SHA256SUMS && sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify erk-${version}-x86_64-unknown-linux-gnu.tar.gz -R ${repo}
 gh attestation verify oci://ghcr.io/${repo}:${version} -R ${repo}
 \`\`\`
-
-musl builds are static but use musl's slower allocator;
-prefer the gnu builds for \`loadgen\` and \`serve\` under load.
 NOTES

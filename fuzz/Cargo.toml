@@ -16,15 +16,6 @@ members = ["."]
 [dependencies]
 libfuzzer-sys = "0.4"
 erk-core = { path = "../crates/erk-core" }
-erk-tokens = { path = "../crates/erk-tokens" }
-
-
-[[bin]]
-name = "token_verify"
-path = "fuzz_targets/token_verify.rs"
-test = false
-doc = false
-bench = false
 
 [[bin]]
 name = "cursor_decode"

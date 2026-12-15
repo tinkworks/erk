@@ -1,2 +1,0 @@
-DROP TABLE IF EXISTS erk_periodic;
-DROP TABLE IF EXISTS erk_job;

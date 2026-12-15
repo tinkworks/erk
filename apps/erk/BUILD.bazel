@@ -14,14 +14,7 @@ rust_binary(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     visibility = ["//visibility:public"],
     deps = all_crate_deps(normal = True) + [
-        "//crates/erk-client",
         "//crates/erk-core",
-        "//crates/erk-db",
-        "//crates/erk-jobs",
-        "//crates/erk-server",
-        "//crates/erk-telemetry",
-        "//crates/erk-tls",
-        "//crates/erk-tokens",
     ],
 )
 
@@ -63,14 +56,7 @@ rust_test(
         "CARGO_TARGET_TMPDIR": "/tmp",
     },
     deps = all_crate_deps(normal = True, normal_dev = True) + [
-        "//crates/erk-client",
         "//crates/erk-core",
-        "//crates/erk-db",
-        "//crates/erk-jobs",
-        "//crates/erk-server",
-        "//crates/erk-telemetry",
-        "//crates/erk-tls",
-        "//crates/erk-tokens",
         "//crates/erk-testkit",
     ],
 )

@@ -1,7 +1,7 @@
 //! Exponential backoff with a cap and ± jitter, runtime-agnostic.
 //!
 //! The executor takes a [`Sleeper`], so production code passes a tokio-backed one
-//! (`erk_client::TokioSleeper`) and tests pass [`Instant`], which records delays without waiting.
+//! (a Tokio-backed one) and tests pass [`Instant`], which records delays without waiting.
 
 use crate::random::{Pcg32, Random};
 use std::future::Future;
@@ -158,7 +158,7 @@ mod tests {
             multiplier: 4.0,
             jitter: 0.2,
         };
-        // The erk-jobs runner case: attempt 32 is 4^32 s, past Duration::MAX.
+        // A job runner's case: attempt 32 is 4^32 s, past Duration::MAX.
         assert_eq!(p.base_delay(32), p.max_delay);
         assert_eq!(p.base_delay(u32::MAX), p.max_delay);
         for multiplier in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -2.0, 0.0, 1e300, f64::MIN_POSITIVE] {

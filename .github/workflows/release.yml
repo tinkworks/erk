@@ -171,7 +171,7 @@ jobs:
           # Static CRT: no VC++ redistributable needed on the user's machine.
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
           MACOSX_DEPLOYMENT_TARGET: "11.0"
-        run: cargo build --locked --profile dist -p erk --features full --target "$TARGET"
+        run: cargo build --locked --profile dist -p erk --target "$TARGET"
       # install-action unpacks the Windows build with unzip, which windows-2025 images stopped
       # shipping (image 20261207); Chocolatey is on the image.
       - name: unzip for install-action
@@ -187,7 +187,7 @@ jobs:
       - name: SBOM (CycloneDX, this target's dependency graph)
         run: |
           set -euo pipefail
-          cargo cyclonedx --manifest-path apps/erk/Cargo.toml --format json --target "$TARGET" --features full --override-filename sbom -q
+          cargo cyclonedx --manifest-path apps/erk/Cargo.toml --format json --target "$TARGET" --override-filename sbom -q
           mkdir -p dist
           cp apps/erk/sbom.json "dist/erk-${LABEL}-${TARGET}.cdx.json"
       - name: Package
@@ -362,11 +362,6 @@ jobs:
           [[ "$got" == "erk $VERSION" ]] || { echo "::error::image reports '$got'"; exit 1; }
           user=$(docker image inspect "$REF" --format '{{.Config.User}}')
           [[ -n "$user" && "$user" != "root" && "$user" != "0" ]] || { echo "::error::image runs as root"; exit 1; }
-          cid=$(docker run -d -p 127.0.0.1:18080:8080 "$REF")
-          trap 'docker logs "$cid" || true; docker rm -f "$cid" >/dev/null' EXIT
-          for _ in $(seq 1 50); do curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1 && break; sleep 0.2; done
-          curl -fsS http://127.0.0.1:18080/healthz
-          curl -fsS http://127.0.0.1:18080/readyz
       - name: Record digest
         if: env.PUBLISH == 'true'
         env:
@@ -534,7 +529,7 @@ jobs:
           for f in digests/*; do sources+=("$IMAGE@$(cat "$f")"); done
           docker buildx imagetools create "${tags[@]}" \
             --annotation "index:org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
-            --annotation "index:org.opencontainers.image.description=erk server (erk serve): HTTP/1.1 + HTTP/2, TLS, WebSockets" \
+            --annotation "index:org.opencontainers.image.description=erk: finds and removes secrets from text" \
             --annotation "index:org.opencontainers.image.version=${VERSION}" \
             --annotation "index:org.opencontainers.image.revision=${SHA}" \
             --annotation "index:org.opencontainers.image.licenses=${SPDX_LICENSE}" \
