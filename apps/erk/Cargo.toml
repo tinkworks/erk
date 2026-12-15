@@ -25,6 +25,7 @@ clap.workspace = true
 erk-core.workspace = true
 erk-scan.workspace = true
 erk-store.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

@@ -15,6 +15,21 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Filter a Claude Code hook's JSON input from stdin: block or redact secrets.
+    ///
+    /// Reads one JSON object with a string `hook_event_name` and scans every string value and
+    /// object key. With no finding it prints nothing and exits 0. With a finding it prints one
+    /// valid JSON decision for the event and never the secret: block by default, or with
+    /// `--redact` return redacted `updatedInput` (`PreToolUse`) or `updatedToolOutput`
+    /// (`PostToolUse`) where Claude Code supports rewriting; other events block or warn with a
+    /// `systemMessage`. Also matches enrolled known secrets from `--state-dir` when a store
+    /// exists, and fails closed (exit 2) if its key is missing or it is malformed.
+    ///
+    /// Exit codes: 0 for any valid hook input (including a block decision), 2 on error (message on
+    /// stderr, nothing on stdout).
+    ///
+    /// erk is a best effort, not a guarantee: a secret no detector knows passes through unseen.
+    Hook(cmd::hook::Args),
     /// Event-bus demo: synthetic producers with a live counter report.
     Inspect(cmd::inspect::Args),
     /// Enroll, list and remove your own known secrets, by keyed hashes only.
@@ -65,6 +80,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Hook(args) => ExitCode::from(cmd::hook::run(args)),
         Command::Known(args) => ExitCode::from(cmd::known::run(args)),
         Command::Redact(args) => ExitCode::from(cmd::redact::run(args)),
         Command::Scan(args) => ExitCode::from(cmd::scan::run(args)),

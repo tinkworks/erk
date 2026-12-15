@@ -1893,3 +1893,734 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     assert!(matches!(code, Some(c) if c != 0), "a one-byte change must fail check: {err}");
     assert!(err.contains("differs from the regenerated corpus"), "{err}");
 }
+
+/// How erk answers a finding for each event, from the Claude Code hooks reference (fetched
+/// 2026-12-15): `PreToolUse` denies through `hookSpecificOutput.permissionDecision`,
+/// `PermissionRequest` denies through `hookSpecificOutput.decision`, blockable events use
+/// top-level `decision`, and events with no decision control get a `systemMessage` warning.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HookResponse {
+    PreToolUseDeny,
+    PermissionDeny,
+    Block,
+    Warn,
+}
+
+fn hook_events() -> Vec<(&'static str, HookResponse)> {
+    vec![
+        ("PreToolUse", HookResponse::PreToolUseDeny),
+        ("PostToolUse", HookResponse::Block),
+        ("PermissionRequest", HookResponse::PermissionDeny),
+        ("UserPromptSubmit", HookResponse::Block),
+        ("UserPromptExpansion", HookResponse::Block),
+        ("PreSkillShellCommand", HookResponse::Block),
+        ("PostToolUseFailure", HookResponse::Block),
+        ("PostToolBatch", HookResponse::Block),
+        ("Stop", HookResponse::Block),
+        ("SubagentStop", HookResponse::Block),
+        ("TaskCreated", HookResponse::Block),
+        ("TaskCompleted", HookResponse::Block),
+        ("TeammateIdle", HookResponse::Block),
+        ("ConfigChange", HookResponse::Block),
+        ("PreCompact", HookResponse::Block),
+        ("PreModelSwitch", HookResponse::Block),
+        ("Elicitation", HookResponse::Block),
+        ("ElicitationResult", HookResponse::Block),
+        ("UnknownFutureEvent", HookResponse::Block),
+        ("SessionStart", HookResponse::Warn),
+        ("Setup", HookResponse::Warn),
+        ("InstructionsLoaded", HookResponse::Warn),
+        ("MessageDisplay", HookResponse::Warn),
+        ("PermissionDenied", HookResponse::Warn),
+        ("Notification", HookResponse::Warn),
+        ("SubagentStart", HookResponse::Warn),
+        ("StopFailure", HookResponse::Warn),
+        ("Interrupt", HookResponse::Warn),
+        ("CwdChanged", HookResponse::Warn),
+        ("DirectoryAdded", HookResponse::Warn),
+        ("FileChanged", HookResponse::Warn),
+        ("WorktreeCreate", HookResponse::Warn),
+        ("WorktreeRemove", HookResponse::Warn),
+        ("PostCompact", HookResponse::Warn),
+        ("PostModelSwitch", HookResponse::Warn),
+        ("SessionEnd", HookResponse::Warn),
+    ]
+}
+
+/// A sample hook input shaped after the Claude Code reference's example for `event`, with `payload`
+/// in the event's text field (or a path field when the event carries no text).
+#[expect(clippy::too_many_lines, reason = "one sample per documented hook event")]
+fn hook_sample(event: &str, payload: &str) -> serde_json::Value {
+    let mut input = serde_json::json!({
+        "session_id": "abc123",
+        "transcript_path": "/home/user/.claude/projects/demo/transcript.jsonl",
+        "cwd": "/home/user/my-project",
+        "permission_mode": "default",
+        "hook_event_name": event,
+    });
+    match event {
+        "PreToolUse" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({
+                "command": format!("echo {payload}"),
+                "description": "Run the test suite",
+                "timeout": 120_000,
+                "run_in_background": false,
+            });
+            input["tool_use_id"] = serde_json::json!("toolu_01ABC123");
+        }
+        "PostToolUse" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({"command": "npm test"});
+            input["tool_response"] = serde_json::json!({
+                "stdout": format!("token {payload}\n"),
+                "stderr": "warning\n",
+                "exitCode": 0,
+                "interrupted": false,
+            });
+            input["tool_use_id"] = serde_json::json!("toolu_01ABC123");
+            input["duration_ms"] = serde_json::json!(12);
+        }
+        "PermissionRequest" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({"command": format!("echo {payload}")});
+            input["permission_suggestions"] = serde_json::json!([{
+                "type": "addRules",
+                "rules": [{"toolName": "Bash", "ruleContent": format!("echo {payload}")}],
+                "behavior": "allow",
+                "destination": "localSettings",
+            }]);
+        }
+        "UserPromptSubmit" => {
+            input["prompt"] = serde_json::json!(format!("Use the token {payload} to call the API"));
+        }
+        "UserPromptExpansion" => {
+            input["expansion_type"] = serde_json::json!("slash_command");
+            input["command_name"] = serde_json::json!("my-plugin:example-skill");
+            input["command_args"] = serde_json::json!(format!("arg {payload}"));
+            input["command_source"] = serde_json::json!("plugin");
+            input["prompt"] = serde_json::json!(format!("/my-plugin:example-skill arg {payload}"));
+        }
+        "PreSkillShellCommand" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({"command": format!("echo {payload}")});
+            input["tool_use_id"] = serde_json::json!("toolu_01ABC123");
+            input["command_name"] = serde_json::json!("pr-summary");
+            input["command_source"] = serde_json::json!("projectSettings");
+            input["invoked_by"] = serde_json::json!("user");
+        }
+        "PostToolUseFailure" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({"command": "npm test"});
+            input["tool_use_id"] = serde_json::json!("toolu_01ABC123");
+            input["error"] = serde_json::json!(format!("Exit code 1\nError: token {payload}"));
+            input["is_interrupt"] = serde_json::json!(false);
+            input["duration_ms"] = serde_json::json!(4187);
+        }
+        "PostToolBatch" => {
+            input["tool_calls"] = serde_json::json!([{
+                "tool_name": "Read",
+                "tool_input": {"file_path": "/tmp/accounts.py"},
+                "tool_use_id": "toolu_01",
+                "tool_response": format!("1\t{payload}"),
+            }]);
+        }
+        "Stop" | "SubagentStop" => {
+            input["stop_hook_active"] = serde_json::json!(event == "Stop");
+            input["last_assistant_message"] = serde_json::json!(format!("Analysis complete: {payload}"));
+            if event == "SubagentStop" {
+                input["agent_id"] = serde_json::json!("def456");
+                input["agent_type"] = serde_json::json!("Explore");
+            }
+        }
+        "TaskCreated" | "TaskCompleted" => {
+            input["task_id"] = serde_json::json!("1");
+            input["task_subject"] = serde_json::json!("Implement authentication");
+            input["task_description"] = serde_json::json!(format!("Add login endpoint for {payload}"));
+            input["teammate_name"] = serde_json::json!("implementer");
+            input["team_name"] = serde_json::json!("session-a1b2c3d4");
+        }
+        "TeammateIdle" => {
+            input["teammate_name"] = serde_json::json!(format!("researcher-{payload}"));
+            input["team_name"] = serde_json::json!("session-a1b2c3d4");
+        }
+        "ConfigChange" => {
+            input["source"] = serde_json::json!("project_settings");
+            input["file_path"] = serde_json::json!(format!("/home/user/my-project/{payload}/.claude/settings.json"));
+        }
+        "PreCompact" => {
+            input["trigger"] = serde_json::json!("manual");
+            input["custom_instructions"] = serde_json::json!(format!("keep {payload}"));
+        }
+        "PreModelSwitch" => {
+            input["from_model"] = serde_json::json!("claude-sonnet-5");
+            input["to_model"] = serde_json::json!("claude-opus-5");
+            input["requested_model"] = serde_json::json!("opus");
+            input["source"] = serde_json::json!("command");
+            input["cwd"] = serde_json::json!(format!("/home/user/my-project/{payload}"));
+        }
+        "Elicitation" => {
+            input["mcp_server_name"] = serde_json::json!("my-mcp-server");
+            input["message"] = serde_json::json!(format!("Please provide {payload}"));
+            input["mode"] = serde_json::json!("form");
+            input["requested_schema"] = serde_json::json!({
+                "type": "object",
+                "properties": {"username": {"type": "string", "title": "Username"}},
+            });
+        }
+        "ElicitationResult" => {
+            input["mcp_server_name"] = serde_json::json!("my-mcp-server");
+            input["action"] = serde_json::json!("accept");
+            input["content"] = serde_json::json!({"username": format!("alice {payload}")});
+            input["mode"] = serde_json::json!("form");
+        }
+        "SessionStart" => {
+            input["source"] = serde_json::json!("resume");
+            input["model"] = serde_json::json!("claude-opus-5");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "Setup" => {
+            input["trigger"] = serde_json::json!("init");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "InstructionsLoaded" => {
+            input["file_path"] = serde_json::json!(format!("/home/user/{payload}/CLAUDE.md"));
+            input["memory_type"] = serde_json::json!("Project");
+            input["load_reason"] = serde_json::json!("session_start");
+        }
+        "MessageDisplay" => {
+            input["turn_id"] = serde_json::json!("0c9e6a2f-7d41-4f4e-9a15-3f4f7c2b8d10");
+            input["message_id"] = serde_json::json!("5b2a9c8e-1f63-4d8a-b7c4-9e0d2a6f1c3b");
+            input["index"] = serde_json::json!(0);
+            input["final"] = serde_json::json!(false);
+            input["delta"] = serde_json::json!(format!("Here is the plan: {payload}\n"));
+        }
+        "PermissionDenied" => {
+            input["tool_name"] = serde_json::json!("Bash");
+            input["tool_input"] = serde_json::json!({"command": format!("rm -rf {payload}")});
+            input["tool_use_id"] = serde_json::json!("toolu_01ABC123");
+            input["reason"] = serde_json::json!("[Irreversible Local Destruction]");
+        }
+        "Notification" => {
+            input["message"] = serde_json::json!(format!("Claude needs your permission for {payload}"));
+            input["notification_type"] = serde_json::json!("permission_prompt");
+        }
+        "SubagentStart" => {
+            input["agent_id"] = serde_json::json!("agent-abc123");
+            input["agent_type"] = serde_json::json!(format!("Explore {payload}"));
+        }
+        "StopFailure" => {
+            input["error"] = serde_json::json!("rate_limit");
+            input["error_details"] = serde_json::json!("429 Too Many Requests");
+            input["last_assistant_message"] = serde_json::json!(format!("API error for {payload}"));
+        }
+        "Interrupt" => {
+            input["source"] = serde_json::json!("user");
+            input["reason"] = serde_json::json!("stop");
+            input["via"] = serde_json::json!("terminal");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "CwdChanged" => {
+            input["old_cwd"] = serde_json::json!("/home/user/my-project");
+            input["new_cwd"] = serde_json::json!(format!("/home/user/my-project/{payload}"));
+        }
+        "DirectoryAdded" => {
+            input["directory"] = serde_json::json!(format!("/home/user/{payload}"));
+            input["source"] = serde_json::json!("slash_command");
+        }
+        "FileChanged" => {
+            input["file_path"] = serde_json::json!(format!("/home/user/my-project/{payload}/.envrc"));
+            input["event"] = serde_json::json!("change");
+        }
+        "WorktreeCreate" => {
+            input["name"] = serde_json::json!("feature-auth");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "WorktreeRemove" => {
+            input["worktree_path"] = serde_json::json!(format!("/home/user/my-project/.claude/worktrees/{payload}"));
+        }
+        "PostCompact" => {
+            input["trigger"] = serde_json::json!("manual");
+            input["compact_summary"] = serde_json::json!(format!("Summary of the conversation: {payload}"));
+        }
+        "PostModelSwitch" => {
+            input["from_model"] = serde_json::json!("claude-sonnet-5");
+            input["to_model"] = serde_json::json!("claude-opus-5");
+            input["requested_model"] = serde_json::json!(null);
+            input["source"] = serde_json::json!("auto");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "SessionEnd" => {
+            input["reason"] = serde_json::json!("other");
+            input["cwd"] = serde_json::json!(format!("/home/user/{payload}"));
+        }
+        "UnknownFutureEvent" => {
+            input["detail"] = serde_json::json!(format!("future {payload}"));
+        }
+        other => panic!("no sample for hook event {other}"),
+    }
+    input
+}
+
+#[test]
+fn hook_covers_every_documented_hook_event_with_valid_json_and_no_secret() {
+    let secret = github_token();
+    for (event, response) in hook_events() {
+        let input = serde_json::to_string(&hook_sample(event, &secret)).expect("serialize sample");
+        let (code, out, err) = run_erk(&["hook"], input.as_bytes());
+        assert_eq!(code, Some(0), "{event}: stderr {}", String::from_utf8_lossy(&err));
+        assert!(!out.is_empty(), "{event}: default hook printed nothing on a secret");
+        let text = String::from_utf8_lossy(&out);
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{event}: invalid JSON ({e}): {text}"));
+        assert!(parsed.is_object(), "{event}: output is not a JSON object: {text}");
+        assert!(err.is_empty(), "{event}: stderr {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, event);
+        match response {
+            HookResponse::PreToolUseDeny => {
+                let ho = &parsed["hookSpecificOutput"];
+                assert_eq!(ho["hookEventName"], "PreToolUse", "{event}: {text}");
+                assert_eq!(ho["permissionDecision"], "deny", "{event}: {text}");
+                let reason = ho["permissionDecisionReason"].as_str().expect("reason");
+                assert!(reason.starts_with("erk: found 1 secret(s) (github-pat) in hook input"), "{event}: {reason}");
+                assert!(reason.contains("blocked"), "{event}: {reason}");
+            }
+            HookResponse::PermissionDeny => {
+                let ho = &parsed["hookSpecificOutput"];
+                assert_eq!(ho["hookEventName"], "PermissionRequest", "{event}: {text}");
+                assert_eq!(ho["decision"]["behavior"], "deny", "{event}: {text}");
+                let message = ho["decision"]["message"].as_str().expect("message");
+                assert!(message.starts_with("erk: found "), "{event}: {message}");
+            }
+            HookResponse::Block => {
+                assert_eq!(parsed["decision"], "block", "{event}: {text}");
+                let reason = parsed["reason"].as_str().expect("reason");
+                assert!(reason.starts_with("erk: found "), "{event}: {reason}");
+                assert!(reason.contains("secret(s)") && reason.contains("github-pat"), "{event}: {reason}");
+                assert!(!reason.contains(&secret), "{event}: reason leaked the secret");
+                if event == "UserPromptSubmit" {
+                    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "UserPromptSubmit", "{event}: {text}");
+                    assert_eq!(parsed["hookSpecificOutput"]["suppressOriginalPrompt"], true, "{event}: {text}");
+                }
+            }
+            HookResponse::Warn => {
+                let message = parsed["systemMessage"].as_str().unwrap_or_else(|| panic!("{event}: no systemMessage: {text}"));
+                assert!(message.starts_with("erk: found 1 secret(s) (github-pat)"), "{event}: {message}");
+                assert!(message.contains(&format!("in {event} input; not redacted")), "{event}: {message}");
+                assert!(parsed.get("decision").is_none(), "{event}: unexpected decision: {text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn hook_clean_input_prints_nothing_and_exits_zero_for_every_event() {
+    for (event, _) in hook_events() {
+        let input = serde_json::to_string(&hook_sample(event, "clean value")).expect("serialize sample");
+        for extra in [&[][..], &["--redact"][..]] {
+            let mut args = vec!["hook"];
+            args.extend_from_slice(extra);
+            let (code, out, err) = run_erk(&args, input.as_bytes());
+            assert_eq!(code, Some(0), "{event} {extra:?}: stderr {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{event} {extra:?}: output {}", String::from_utf8_lossy(&out));
+            assert!(err.is_empty(), "{event} {extra:?}: stderr {}", String::from_utf8_lossy(&err));
+        }
+    }
+}
+
+#[test]
+fn hook_redact_pre_tool_use_returns_ask_with_redacted_updated_input() {
+    let secret = github_token();
+    let original = serde_json::json!({
+        "session_id": "abc123",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            "command": format!("echo {secret}"),
+            "description": "call the API",
+            "timeout": 120_000,
+            "run_in_background": false,
+            "env": ["A", "B"],
+            "nested": {"count": 3, "ratio": 1.5, "flag": true, "nothing": null},
+        },
+        "tool_use_id": "toolu_01ABC123",
+    });
+    let input = serde_json::to_string(&original).expect("serialize");
+    let (code, out, err) = run_erk(&["hook", "--redact"], input.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "redact PreToolUse");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let ho = &parsed["hookSpecificOutput"];
+    assert_eq!(ho["hookEventName"], "PreToolUse");
+    assert_eq!(ho["permissionDecision"], "ask");
+    let reason = ho["permissionDecisionReason"].as_str().expect("reason");
+    assert!(reason.starts_with("erk: found 1 secret(s) (github-pat) in hook input"), "{reason}");
+    let updated = &ho["updatedInput"];
+    let command = updated["command"].as_str().expect("command");
+    assert!(command.starts_with("echo [ERK:github-pat:") && command.ends_with(']'), "{command}");
+    assert_eq!(updated["description"], "call the API");
+    assert_eq!(updated["timeout"], 120_000);
+    assert_eq!(updated["run_in_background"], false);
+    assert_eq!(updated["env"], serde_json::json!(["A", "B"]));
+    assert_eq!(updated["nested"], serde_json::json!({"count": 3, "ratio": 1.5, "flag": true, "nothing": null}));
+    assert_eq!(parsed.as_object().expect("object").len(), 1, "only hookSpecificOutput is printed: {parsed}");
+}
+
+#[test]
+fn hook_redact_covers_bash_write_edit_and_read_tool_inputs() {
+    let secret = github_token();
+    let cases = [
+        (
+            "Bash",
+            serde_json::json!({
+                "command": format!("curl -H 'X-Token: {secret}' https://example.invalid"),
+                "description": "call the API",
+                "timeout": 120_000,
+                "run_in_background": false,
+            }),
+            "command",
+        ),
+        ("Write", serde_json::json!({"file_path": "/tmp/out.txt", "content": format!("LINE=1\ntoken {secret}\n")}), "content"),
+        (
+            "Edit",
+            serde_json::json!({
+                "file_path": "/tmp/out.txt",
+                "old_string": format!("token {secret}"),
+                "new_string": "token [ERK:github-pat:00000000]",
+                "replace_all": false,
+            }),
+            "old_string",
+        ),
+        ("Read", serde_json::json!({"file_path": format!("/tmp/{secret}/notes.txt")}), "file_path"),
+    ];
+    for (tool, tool_input, redacted_field) in cases {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "tool_use_id": "toolu_01",
+        });
+        let text = serde_json::to_string(&input).expect("serialize");
+
+        let (code, out, err) = run_erk(&["hook"], text.as_bytes());
+        assert_eq!(code, Some(0), "{tool} default: {}", String::from_utf8_lossy(&err));
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny", "{tool}: {parsed}");
+        assert_no_secret_in_output(&out, &err, &secret, &format!("{tool} default"));
+
+        let (code, out, err) = run_erk(&["hook", "--redact"], text.as_bytes());
+        assert_eq!(code, Some(0), "{tool} --redact: {}", String::from_utf8_lossy(&err));
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        let updated = &parsed["hookSpecificOutput"]["updatedInput"];
+        let field = updated[redacted_field].as_str().unwrap_or_else(|| panic!("{tool}: {parsed}"));
+        assert!(field.contains("[ERK:github-pat:"), "{tool} {redacted_field}: {field}");
+        assert!(!field.contains(&secret), "{tool}: secret in {field}");
+        assert_no_secret_in_output(&out, &err, &secret, &format!("{tool} --redact"));
+    }
+}
+
+#[test]
+fn hook_redact_pre_tool_use_without_an_object_tool_input_falls_back_to_deny() {
+    let secret = github_token();
+    for tool_input in [serde_json::Value::Null, serde_json::json!(format!("echo {secret}"))] {
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "cwd": format!("/home/user/{secret}"),
+            "tool_input": tool_input,
+        });
+        let text = serde_json::to_string(&input).expect("serialize");
+        let (code, out, err) = run_erk(&["hook", "--redact"], text.as_bytes());
+        assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+        let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+        let ho = &parsed["hookSpecificOutput"];
+        assert_eq!(ho["hookEventName"], "PreToolUse");
+        assert_eq!(ho["permissionDecision"], "deny");
+        assert!(ho.get("updatedInput").is_none(), "deny must not carry updatedInput: {parsed}");
+        assert_no_secret_in_output(&out, &err, &secret, "fallback deny");
+    }
+}
+
+#[test]
+fn hook_redact_post_tool_use_rewrites_tool_response_preserving_shape() {
+    let secret = github_token();
+    let input = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "printenv"},
+        "tool_response": {
+            "stdout": format!("token {secret}\n"),
+            "stderr": format!("warning: {secret}\n"),
+            "exitCode": 0,
+            "interrupted": false,
+            "meta": {"lines": 1, "empty": null},
+        },
+        "tool_use_id": "toolu_01ABC123",
+        "duration_ms": 12,
+    });
+    let text = serde_json::to_string(&input).expect("serialize");
+    let (code, out, err) = run_erk(&["hook", "--redact"], text.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "redact PostToolUse");
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let ho = &parsed["hookSpecificOutput"];
+    assert_eq!(ho["hookEventName"], "PostToolUse");
+    let response = &ho["updatedToolOutput"];
+    let stdout = response["stdout"].as_str().expect("stdout");
+    assert!(stdout.starts_with("token [ERK:github-pat:") && stdout.ends_with("]\n"), "{stdout}");
+    let stderr = response["stderr"].as_str().expect("stderr");
+    assert!(stderr.starts_with("warning: [ERK:github-pat:") && stderr.ends_with("]\n"), "{stderr}");
+    assert_eq!(response["exitCode"], 0);
+    assert_eq!(response["interrupted"], false);
+    assert_eq!(response["meta"], serde_json::json!({"lines": 1, "empty": null}));
+    let context = ho["additionalContext"].as_str().expect("additionalContext");
+    assert!(context.starts_with("erk: found 2 secret(s) (github-pat) in hook input"), "{context}");
+    assert!(parsed.get("decision").is_none(), "rewrite does not block: {parsed}");
+    assert!(parsed.get("reason").is_none(), "no top-level reason: {parsed}");
+
+    // No tool_response: fall back to the default block decision.
+    let no_response = serde_json::json!({
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": format!("echo {secret}")},
+    });
+    let text = serde_json::to_string(&no_response).expect("serialize");
+    let (code, out, err) = run_erk(&["hook", "--redact"], text.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["decision"], "block");
+    assert_no_secret_in_output(&out, &err, &secret, "PostToolUse fallback");
+}
+
+#[test]
+fn hook_redact_events_without_rewrite_support_block_or_warn_with_valid_json() {
+    let secret = github_token();
+    for (event, response) in hook_events() {
+        if matches!(event, "PreToolUse" | "PostToolUse") {
+            continue;
+        }
+        let input = serde_json::to_string(&hook_sample(event, &secret)).expect("serialize sample");
+        let (code, out, err) = run_erk(&["hook", "--redact"], input.as_bytes());
+        assert_eq!(code, Some(0), "{event} --redact: stderr {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{event}: invalid JSON ({e}): {text}"));
+        assert!(err.is_empty(), "{event}: stderr {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, &format!("{event} --redact"));
+        match response {
+            HookResponse::PermissionDeny => {
+                let ho = &parsed["hookSpecificOutput"];
+                assert_eq!(ho["hookEventName"], "PermissionRequest", "{event}: {text}");
+                assert_eq!(ho["decision"]["behavior"], "deny", "{event}: {text}");
+            }
+            HookResponse::Block => {
+                assert_eq!(parsed["decision"], "block", "{event}: {text}");
+                let reason = parsed["reason"].as_str().expect("reason");
+                assert!(reason.starts_with("erk: found "), "{event}: {reason}");
+            }
+            HookResponse::Warn => {
+                let message = parsed["systemMessage"].as_str().unwrap_or_else(|| panic!("{event}: {text}"));
+                assert!(message.contains("not redacted"), "{event}: {message}");
+            }
+            HookResponse::PreToolUseDeny => unreachable!("filtered above"),
+        }
+    }
+}
+
+#[test]
+fn hook_matches_known_secrets_with_state_dir_and_never_leaks_them() {
+    let dir = known_scratch("hook-known");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("gh");
+    let env = [("ERK_E2E_KNOWN_HOOK", secret.as_str())];
+    let (code, _, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_HOOK", "--label", "hook-label"], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": format!("run {secret} now"), "timeout": 5000},
+    });
+    let text = serde_json::to_string(&input).expect("serialize");
+
+    let (code, out, err) = run_erk_env(&["hook", "--state-dir", state], text.as_bytes(), &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["hookSpecificOutput"]["hookEventName"], "PreToolUse");
+    assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(parsed["hookSpecificOutput"]["permissionDecisionReason"].as_str().is_some_and(|r| r.contains("(known)")));
+    assert_no_secret_in_output(&out, &err, &secret, "hook known default");
+    assert!(!String::from_utf8_lossy(&out).contains("hook-label"), "label stays out of the output");
+
+    let (code, out, err) = run_erk_env(&["hook", "--redact", "--state-dir", state], text.as_bytes(), &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let ho = &parsed["hookSpecificOutput"];
+    assert_eq!(ho["hookEventName"], "PreToolUse");
+    assert_eq!(ho["permissionDecision"], "ask");
+    let command = ho["updatedInput"]["command"].as_str().expect("command");
+    assert!(command.starts_with("run [ERK:known:") && command.ends_with("] now"), "redacted: {command}");
+    assert_eq!(ho["updatedInput"]["timeout"], 5000);
+    assert_no_secret_in_output(&out, &err, &secret, "hook known redact");
+    assert!(!String::from_utf8_lossy(&out).contains("hook-label"), "label stays out of redacted output");
+
+    // An absent store directory behaves as builtins only and is never created.
+    let absent = dir.join("absent-state");
+    let absent_str = absent.to_str().expect("utf-8 path");
+    let known_only = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": format!("please {secret}")});
+    let known_text = serde_json::to_string(&known_only).expect("serialize");
+    let (code, out, err) = run_erk_env(&["hook", "--state-dir", absent_str], known_text.as_bytes(), &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "known-only phrase must not match without the store: {}", String::from_utf8_lossy(&out));
+    assert!(!absent.exists(), "hook must not create the state directory");
+
+    let builtin = serde_json::json!({"hook_event_name": "UserPromptSubmit", "prompt": format!("token {}", github_token())});
+    let builtin_text = serde_json::to_string(&builtin).expect("serialize");
+    let (code, out, err) = run_erk_env(&["hook", "--state-dir", absent_str], builtin_text.as_bytes(), &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["decision"], "block");
+}
+
+#[test]
+fn hook_store_errors_fail_closed_with_exit_two_and_empty_stdout() {
+    let dir = known_scratch("hook-store-errors");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("ij");
+    let env = [("ERK_E2E_KNOWN_HOOK_ERR", secret.as_str())];
+    let (code, _, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_HOOK_ERR"], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let key_path = dir.join("key");
+    let key_bytes = std::fs::read(&key_path).expect("read key");
+    std::fs::remove_file(&key_path).expect("remove key");
+
+    let input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": format!("echo {secret}")},
+    });
+    let text = serde_json::to_string(&input).expect("serialize");
+    for extra in [&[][..], &["--redact"][..]] {
+        let mut args = vec!["hook", "--state-dir", state];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run_erk_env(&args, text.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{extra:?} missing key: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{extra:?} wrote stdout on error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{extra:?} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "hook missing key");
+        assert!(!key_path.exists(), "{extra:?} created a new key instead of failing closed");
+    }
+
+    std::fs::write(&key_path, &key_bytes).expect("restore key");
+    std::fs::write(dir.join("known.json"), b"not json").expect("write malformed store");
+    for extra in [&[][..], &["--redact"][..]] {
+        let mut args = vec!["hook", "--state-dir", state];
+        args.extend_from_slice(extra);
+        let (code, out, err) = run_erk_env(&args, text.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{extra:?} malformed store: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{extra:?} wrote stdout on error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{extra:?} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "hook malformed store");
+        assert!(!String::from_utf8_lossy(&err).contains("not json"), "stderr quoted the store: {}", String::from_utf8_lossy(&err));
+    }
+}
+
+#[test]
+fn hook_decodes_json_escapes_and_redacts_object_keys_keeping_valid_json() {
+    let secret = github_token();
+    let rest = &secret[1..];
+    let escaped = format!("\\u0067{rest}");
+    let raw = format!(
+        r#"{{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{{"command":"echo {escaped} and \"quoted\"","timeout":7,"ok":true,"nothing":null,"items":[1,2.5,"{escaped}"]}}}}"#
+    );
+
+    let (code, out, err) = run_erk(&["hook"], raw.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert_no_secret_in_output(&out, &err, &secret, "escaped default");
+    assert!(!String::from_utf8_lossy(&out).contains("\\u0067"), "input echoed: {}", String::from_utf8_lossy(&out));
+
+    let (code, out, err) = run_erk(&["hook", "--redact"], raw.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let updated = &parsed["hookSpecificOutput"]["updatedInput"];
+    let command = updated["command"].as_str().expect("command");
+    assert!(command.starts_with("echo [ERK:github-pat:"), "{command}");
+    assert!(command.ends_with(" and \"quoted\""), "{command}");
+    assert_eq!(updated["timeout"], 7);
+    assert_eq!(updated["ok"], true);
+    assert!(updated["nothing"].is_null());
+    let items = updated["items"].as_array().expect("items");
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0], 1);
+    assert_eq!(items[1], 2.5);
+    assert!(items[2].as_str().is_some_and(|s| s.starts_with("[ERK:github-pat:")));
+    assert_no_secret_in_output(&out, &err, &secret, "escaped redact");
+
+    // A secret in an object key is redacted and the object stays valid JSON with every field.
+    let key_input = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {
+            format!("env {secret}"): "value",
+            "other": format!("token {secret}"),
+            "count": 2,
+        },
+    });
+    let text = serde_json::to_string(&key_input).expect("serialize");
+    let (code, out, err) = run_erk(&["hook", "--redact"], text.as_bytes());
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let parsed: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON");
+    let updated = parsed["hookSpecificOutput"]["updatedInput"].as_object().expect("object");
+    assert_eq!(updated.len(), 3, "all fields kept: {updated:?}");
+    assert_eq!(updated["count"], 2);
+    assert!(updated["other"].as_str().is_some_and(|s| s.starts_with("token [ERK:github-pat:")));
+    let mut redacted_key = false;
+    for (key, value) in updated {
+        assert!(!key.contains(&secret), "secret key leaked: {key}");
+        if key.starts_with("env [ERK:github-pat:") && key.ends_with(']') {
+            assert_eq!(value, "value");
+            redacted_key = true;
+        }
+    }
+    assert!(redacted_key, "redacted key missing: {updated:?}");
+    assert_no_secret_in_output(&out, &err, &secret, "key redaction");
+}
+
+#[test]
+fn hook_rejects_invalid_or_non_object_input_with_exit_two_and_no_input_in_errors() {
+    let secret = github_token();
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("empty", Vec::new()),
+        ("whitespace", b"  \n".to_vec()),
+        ("invalid json", format!("{{\"hook_event_name\": \"PreToolUse\" \"note\": \"{secret}\"").into_bytes()),
+        ("array", b"[1, 2, 3]".to_vec()),
+        ("string", format!("\"{secret}\"").into_bytes()),
+        ("missing event", format!("{{\"tool_input\": {{\"command\": \"echo {secret}\"}}}}").into_bytes()),
+        ("non-string event", format!("{{\"hook_event_name\": 7, \"cwd\": \"{secret}\"}}").into_bytes()),
+    ];
+    for (name, input) in &cases {
+        for extra in [&[][..], &["--redact"][..]] {
+            let mut args = vec!["hook"];
+            args.extend_from_slice(extra);
+            let (code, out, err) = run_erk(&args, input);
+            assert_eq!(code, Some(2), "{name} {extra:?}: stderr {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{name} {extra:?}: stdout on error: {}", String::from_utf8_lossy(&out));
+            assert!(!err.is_empty(), "{name} {extra:?}: said nothing on stderr");
+            assert_no_secret_in_output(&out, &err, &secret, name);
+            let stderr = String::from_utf8_lossy(&err);
+            assert!(!stderr.contains("echo"), "{name}: stderr quoted the input: {stderr}");
+        }
+    }
+}
+
+#[test]
+fn hook_help_documents_redact_exit_codes_and_the_best_effort_limit() {
+    let (code, out, _) = run_erk(&["hook", "--help"], b"");
+    assert_eq!(code, Some(0));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("best effort, not a guarantee"), "hook --help: {text}");
+    assert!(text.contains("--redact"), "hook --help: {text}");
+    assert!(text.contains('0') && text.contains('2'), "hook --help exit codes: {text}");
+}

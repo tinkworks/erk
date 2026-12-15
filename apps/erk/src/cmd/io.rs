@@ -65,14 +65,20 @@ fn path_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Builds the scanner for a run with the built-in detectors and any enrolled known secrets in
+/// `state_dir`, or with only the built-in detectors when there is no state directory.
+pub(crate) fn scanner(state_dir: Option<&Path>) -> Result<Scanner, String> {
+    match state_dir {
+        Some(dir) => scanner_for(dir),
+        None => Ok(Scanner::default()),
+    }
+}
+
 /// Scans `input` with the built-in detectors and any enrolled known secrets in `state_dir`, or
 /// with only the built-in detectors when there is no state directory. A scan error names no byte
 /// of the input.
 pub(crate) fn scan(input: &[u8], state_dir: Option<&Path>) -> Result<Scan, String> {
-    match state_dir {
-        Some(dir) => scanner_for(dir)?.scan(input).map_err(|e| format!("erk: {e}")),
-        None => Scanner::default().scan(input).map_err(|e| format!("erk: {e}")),
-    }
+    scanner(state_dir)?.scan(input).map_err(|e| format!("erk: {e}"))
 }
 
 /// `0` when nothing was found, `1` when at least one secret was found.

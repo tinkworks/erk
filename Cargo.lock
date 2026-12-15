@@ -93,6 +93,7 @@ dependencies = [
  "erk-scan",
  "erk-store",
  "erk-testkit",
+ "serde_json",
  "tokio",
 ]
 
