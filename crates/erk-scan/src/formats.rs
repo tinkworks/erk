@@ -452,7 +452,7 @@ mod tests {
     fn scan(text: &str) -> (String, Vec<&'static str>) {
         let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
         let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
-        (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+        (crate::report::without_digests(&scan.redacted), kinds)
     }
 
     #[test]

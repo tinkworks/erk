@@ -31,7 +31,7 @@
 use std::ops::Range;
 
 use crate::detect::{Detector, Hits};
-use crate::report::{Kind, KindName};
+use crate::report::{Kind, KindName, placeholder_len};
 
 macro_rules! kinds {
     ($($ty:ident $name:literal,)+) => {
@@ -204,7 +204,8 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
 /// environment variable name, `[A-Z_][A-Z0-9_]*`:
 ///
 /// - one of [`PLACEHOLDER_WORDS`] (any case);
-/// - erk's own `[ERK:<kind>]`, so redacting twice changes nothing;
+/// - erk's own `[ERK:<kind>:<digest>]` (or `[ERK:<kind>]`, from before digests), one or more with
+///   blanks between and around them, so redacting twice changes nothing;
 /// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere, by convention (a default after `:-` may be a
 ///   secret, so it is a hit; so is `${db.password}` or `${Hunter2x}`);
 /// - in `.env` values of an environment-style key only ([`Interp::Shell`]): `$NAME`, by convention.
@@ -238,12 +239,19 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
         || first.is_some_and(|f| b"*x.#".contains(&f) && lower.iter().all(|&b| b == f))
 }
 
-/// `[ERK:<kind>]`, the whole value.
+/// erk's own placeholders and blanks, the whole value, at least one placeholder: they hold no byte
+/// of a secret. A hit that ran over a closing quote can leave a blank after its placeholder, inside
+/// the quotes that close another value (`"token": "[ERK:…] "`); that is still no secret.
 fn is_erk_placeholder(value: &[u8]) -> bool {
-    value
-        .strip_prefix(b"[ERK:")
-        .and_then(|rest| rest.strip_suffix(b"]"))
-        .is_some_and(|kind| !kind.is_empty() && kind.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+    let mut rest = value.trim_ascii();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let Some(len) = placeholder_len(rest) else { return false };
+        rest = rest.get(len..).unwrap_or_default().trim_ascii_start();
+    }
+    true
 }
 
 /// A name of a variable: a letter or `_`, then letters, digits and `_` (and `.` when `dots`).

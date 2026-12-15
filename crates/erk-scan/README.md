@@ -1,11 +1,37 @@
 # erk-scan
 
 Finds secrets in bytes and redacts them: one call takes text and returns it with each secret
-replaced by a placeholder such as `[ERK:github-pat]`, plus a report of each secret's kind and
+replaced by a placeholder such as `[ERK:github-pat:3f9a0c21]`, plus a report of each secret's kind and
 position that never holds the secret itself. See the crate docs (`src/lib.rs`) for the API.
 
 erk is a best effort, not a guarantee: a secret in a format no detector knows passes through
 unchanged, and a pattern can match text that is not a secret. Read what it reports before relying on it.
+
+## Placeholders
+
+A placeholder is `[ERK:<kind>:<digest>]`: the kind of secret, then 8 lowercase hex digits that name
+the secret without revealing it.
+
+- **The same secret, the same placeholder, in one run.** A run is one `Scanner`: build it once and
+  reuse it. The digest is keyed with a random 128-bit key the scanner draws when it is built and
+  never shows (SipHash, through std's `RandomState`), cut to 32 bits. Another scanner draws
+  another key, so the same secret gets another placeholder there.
+- **It reveals nothing but the kind.** Without the key a digest says nothing of the secret's
+  bytes, and cannot be used to check a guess; every placeholder of a kind is as long as any other,
+  so it does not tell the secret's length either.
+- **Different secrets almost never share one.** Two different secrets get the same digest with
+  odds of 1 in 2^32. Among `n` different secrets in one run, some two share one with odds of about
+  `n² / 2^33`: 1 in 8,600 for 1,000 secrets, 1 in 86 for 10,000. A shared digest only makes two
+  secrets read alike; both are still redacted.
+- **Overlapping hits become one placeholder.** The finding covers their union and is named by the
+  hit that starts first; its digest is of the whole union. Touching hits stay two.
+- **Redacting twice changes nothing.** No detector reads a placeholder as a secret, alone or as the
+  value of a key, a header or a URL; nor `[ERK:<kind>]`, the shape before digests.
+
+The digest is made in one function (`digest` in `src/digest.rs`). Matching known secrets by keyed
+hashes (issue #8) will replace it with its own documented scheme.
+
+The examples below leave the digest out: `[ERK:github-pat]` stands for `[ERK:github-pat:<digest>]`.
 
 ## Provider key formats
 
@@ -16,7 +42,7 @@ unchanged, and a pattern can match text that is not a secret. Read what it repor
   is no hit); and
 - the next byte is not a letter, a digit or `_`.
 
-The kind is the name in the placeholder (`[ERK:<kind>]`). Examples in the tests are made at run
+The kind is the name in the placeholder (`[ERK:<kind>:<digest>]`). Examples in the tests are made at run
 time from a prefix and a body that has the shape of a key and is no real one.
 
 | Kind | Secret | Prefix | Body | Body length |
@@ -153,8 +179,9 @@ enough that it cannot hide a real secret:
   `changeme`, `password` and `secret`. On a `key = value` line they stay placeholders before a `;`
   and blanks that end it (`this.token = null;`, `this.password = password;`); any other value before
   that `;` (`hunter2;`, `accessToken;`, `1234;`) and a quoted string are hits. A known default
-  reveals nothing, and redacting every example in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
-  redacting twice changes nothing; `[ERK:x]hunter2` is a hit.
+  reveals nothing, and redacting every example in the docs would hide what they teach. erk's own
+  placeholders are placeholders too, one or more with blanks around them, so redacting twice changes
+  nothing; `[ERK:x]hunter2` is a hit.
 - **Code is no hit, when it is only names, dots and brackets.** An unquoted value that is a call
   with no arguments (`getpass()`), a call or index with a string argument (`os.environ["X"]`,
   `os.getenv('X')`), or a field of the key's own name on an object whose name starts in lower case

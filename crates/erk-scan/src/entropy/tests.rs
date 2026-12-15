@@ -51,7 +51,7 @@ fn entropy_only() -> Scanner {
 fn scan_with(scanner: &Scanner, text: &str) -> (String, Vec<&'static str>) {
     let scan = scanner.scan(text.as_bytes()).expect("scans");
     let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
-    (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+    (crate::report::without_digests(&scan.redacted), kinds)
 }
 
 /// With every detector: `text` redacts to `want`, with findings of `kinds`, and redacting the result
@@ -61,8 +61,9 @@ fn check(text: &str, want: &str, kinds: &[&str]) {
     let (redacted, found) = scan_with(&Scanner::default(), text);
     assert_eq!(redacted, want, "{text:?}");
     assert_eq!(found, kinds, "{text:?}");
-    let (again, _) = scan_with(&Scanner::default(), &redacted);
-    assert_eq!(again, redacted, "redacting {text:?} twice changed it");
+    let once = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
+    let twice = Scanner::default().scan(&once).expect("scans").redacted;
+    assert_eq!(String::from_utf8_lossy(&twice), String::from_utf8_lossy(&once), "redacting {text:?} twice changed it");
 }
 
 /// The entropy detector finds nothing in `text`.
@@ -320,7 +321,7 @@ fn base64_padding_is_redacted_with_the_token_and_an_assignment_is_not_padding() 
 }
 
 #[test]
-fn two_tokens_are_two_findings_with_the_same_placeholder() {
+fn two_tokens_are_two_findings_of_one_kind() {
     let (a, b) = (token(13, ALNUM, 24), token(14, BASE64URL, 36));
     check(&format!("{a} {b}"), &format!("{R} {R}"), &["high-entropy", "high-entropy"]);
 }
@@ -855,6 +856,7 @@ mod props {
         "LS0tLS1CRUdJTi",
         "AAAA",
         "[ERK:high-entropy]",
+        "[ERK:high-entropy:0a1b2c3d]",
         "$STORE=",
         "-----BEGIN EC PARAMETERS-----\n",
     ];
