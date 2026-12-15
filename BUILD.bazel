@@ -42,6 +42,7 @@ filegroup(
         "//crates/erk-attest:repo_files",
         "//crates/erk-classify:repo_files",
         "//crates/erk-core:repo_files",
+        "//crates/erk-eval:repo_files",
         "//crates/erk-scan:repo_files",
         "//crates/erk-testkit:repo_files",
     ],

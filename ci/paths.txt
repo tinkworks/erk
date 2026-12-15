@@ -107,6 +107,7 @@ changelog.d/*                   -
 .claude/*.rs                    cargo
 .claude/*                       -
 docs/benchmarks.md              rust
+docs/evals-baseline.json        rust
 docs/verification/*             tla
 docs/*                          -
 fuzz/*.rs                       cargo # strip:fuzz

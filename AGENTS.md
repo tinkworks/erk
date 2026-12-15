@@ -118,6 +118,8 @@ Require only the `ci` job. Main red: read the run summary's merge range, then bi
 cargo c                      # check --all-targets
 cargo t                      # nextest run (or: cargo test)
 make coverage                # line coverage; fails below the floor
+make eval                    # recall, precision, false positives; fails if worse than docs/evals-baseline.json
+make eval-update             # record the numbers as the new baseline (docs/evals.md)
 make stress                  # tests under a CPU/fork burner, oversubscribed (ARGS="-p crate")
 cargo lint                   # clippy --all-targets -D warnings
 cargo fmt --all
@@ -143,6 +145,7 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 - `crates/erk-testkit` — test support (dev-dependency only): `Scratch` directories removed on drop.
 - `crates/erk-classify` — CI change classifier (the path rules of `ci/paths.txt`, shared with `changes.sh` and `prepush.sh`; a test keeps the matchers in step), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`), and of an strace log of a test run (`trace.rs`, `reads.yml` on main).
 - `crates/erk-scan` — the scanner and redaction core: `Scanner::scan` (bytes in, redacted bytes and a `Report` out), `Detector`, `Limits`, `ScanError`; `formats.rs` holds the provider-key detectors, listed in the crate README. No I/O, no async.
+- `crates/erk-eval` — the eval: recall and precision per detector and false positives per MB over the corpus (`corpus/seed.jsonl`), compared with `docs/evals-baseline.json`; `make eval` (docs/evals.md).
 - `apps/erk` — CLI (only `inspect`, the template's event-bus demo, until erk's own commands land); one module per subcommand under `src/cmd/`.
 - `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).
 - `scripts/prepush.sh` — the pre-push gate: CI's commands for what changed (hook: `make hooks`).

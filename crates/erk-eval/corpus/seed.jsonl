@@ -1,0 +1,44 @@
+{"kind": "age-secret-key", "prefix": "AGE-SECRET-KEY-1", "alphabet": "upper-alnum", "len": 58, "count": 20, "context": "export AGE_KEY={}"}
+{"kind": "age-secret-key", "prefix": "AGE-SECRET-KEY-1", "alphabet": "upper-alnum", "len": 58, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "anthropic-api-key", "prefix": "sk-ant-api03-", "alphabet": "url-safe", "len": 95, "count": 20, "context": "export ANTHROPIC_API_KEY={}"}
+{"kind": "anthropic-api-key", "prefix": "sk-ant-api03-", "alphabet": "url-safe", "len": 95, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "aws-access-key-id", "prefix": "AKIA", "alphabet": "upper-alnum", "len": 16, "count": 20, "context": "export AWS_ACCESS_KEY_ID={}"}
+{"kind": "aws-access-key-id", "prefix": "AKIA", "alphabet": "upper-alnum", "len": 16, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "databricks-token", "prefix": "dapi", "alphabet": "hex", "len": 32, "count": 20, "context": "export DATABRICKS_TOKEN={}"}
+{"kind": "databricks-token", "prefix": "dapi", "alphabet": "hex", "len": 32, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "digitalocean-token", "prefix": "dop_v1_", "alphabet": "hex", "len": 64, "count": 20, "context": "export DIGITALOCEAN_TOKEN={}"}
+{"kind": "digitalocean-token", "prefix": "dop_v1_", "alphabet": "hex", "len": 64, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-fine-grained-pat", "prefix": "github_pat_", "alphabet": "url-safe", "len": 82, "count": 20, "context": "export GH_FINE_TOKEN={}"}
+{"kind": "github-fine-grained-pat", "prefix": "github_pat_", "alphabet": "url-safe", "len": 82, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-oauth-token", "prefix": "gho_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export GITHUB_OAUTH={}"}
+{"kind": "github-oauth-token", "prefix": "gho_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-pat", "prefix": "ghp_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export GITHUB_TOKEN={}"}
+{"kind": "github-pat", "prefix": "ghp_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-refresh-token", "prefix": "ghr_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export GITHUB_REFRESH={}"}
+{"kind": "github-refresh-token", "prefix": "ghr_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-server-token", "prefix": "ghs_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export GITHUB_SERVER={}"}
+{"kind": "github-server-token", "prefix": "ghs_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "github-user-token", "prefix": "ghu_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export GITHUB_USER_TOKEN={}"}
+{"kind": "github-user-token", "prefix": "ghu_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "gitlab-pat", "prefix": "glpat-", "alphabet": "url-safe", "len": 20, "count": 20, "context": "export GITLAB_TOKEN={}"}
+{"kind": "gitlab-pat", "prefix": "glpat-", "alphabet": "url-safe", "len": 20, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "google-api-key", "prefix": "AIza", "alphabet": "url-safe", "len": 35, "count": 20, "context": "export GOOGLE_API_KEY={}"}
+{"kind": "google-api-key", "prefix": "AIza", "alphabet": "url-safe", "len": 35, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "groq-api-key", "prefix": "gsk_", "alphabet": "alnum", "len": 52, "count": 20, "context": "export GROQ_API_KEY={}"}
+{"kind": "groq-api-key", "prefix": "gsk_", "alphabet": "alnum", "len": 52, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "huggingface-token", "prefix": "hf_", "alphabet": "alnum", "len": 34, "count": 20, "context": "export HF_TOKEN={}"}
+{"kind": "huggingface-token", "prefix": "hf_", "alphabet": "alnum", "len": 34, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "npm-token", "prefix": "npm_", "alphabet": "alnum", "len": 36, "count": 20, "context": "export NPM_TOKEN={}"}
+{"kind": "npm-token", "prefix": "npm_", "alphabet": "alnum", "len": 36, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "openai-api-key", "prefix": "sk-", "alphabet": "alnum", "len": 48, "count": 20, "context": "export OPENAI_API_KEY={}"}
+{"kind": "openai-api-key", "prefix": "sk-", "alphabet": "alnum", "len": 48, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "pulumi-token", "prefix": "pul-", "alphabet": "hex", "len": 40, "count": 20, "context": "export PULUMI_ACCESS_TOKEN={}"}
+{"kind": "pulumi-token", "prefix": "pul-", "alphabet": "hex", "len": 40, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "sendgrid-api-key", "prefix": "SG.", "alphabet": "url-safe", "len": 66, "count": 20, "context": "export SENDGRID_API_KEY={}"}
+{"kind": "sendgrid-api-key", "prefix": "SG.", "alphabet": "url-safe", "len": 66, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "slack-bot-token", "prefix": "xoxb-", "alphabet": "alnum", "len": 40, "count": 20, "context": "export SLACK_BOT_TOKEN={}"}
+{"kind": "slack-bot-token", "prefix": "xoxb-", "alphabet": "alnum", "len": 40, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "stripe-secret-key", "prefix": "sk_live_", "alphabet": "alnum", "len": 32, "count": 20, "context": "export STRIPE_SECRET_KEY={}"}
+{"kind": "stripe-secret-key", "prefix": "sk_live_", "alphabet": "alnum", "len": 32, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}
+{"kind": "stripe-webhook-secret", "prefix": "whsec_", "alphabet": "alnum", "len": 40, "count": 20, "context": "export STRIPE_WEBHOOK_SECRET={}"}
+{"kind": "stripe-webhook-secret", "prefix": "whsec_", "alphabet": "alnum", "len": 40, "count": 10, "context": "2026-12-01T10:15:02Z INFO request failed, retrying with credential {} after 2s"}

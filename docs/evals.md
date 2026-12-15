@@ -1,0 +1,64 @@
+# Evals: recall, precision and false positives
+
+`make eval` runs erk's scanner over a corpus and prints, per detector and overall:
+
+- **recall**: of the secrets in the corpus, the share a detector found;
+- **precision**: of the findings, the share that were on a secret of the detector's own kind;
+- **false positives per MB**: findings in ordinary text, per megabyte of it.
+
+erk is a best effort, not a guarantee. These numbers describe a small synthetic corpus; they say
+nothing about the secrets in your text.
+
+## Numbers
+
+The recorded numbers are in [`evals-baseline.json`](evals-baseline.json): counts, not rates, so a
+comparison is exact. `make eval` prints the rates.
+
+Recorded 2026-12-15 on `main`, which has no detectors yet (`builtin()` is empty), so this is the
+floor to measure from:
+
+| | positives | found | recall | findings | precision |
+|---|---:|---:|---:|---:|---:|
+| overall | 660 | 0 | 0.0% | 0 | n/a |
+
+False positives: 0 findings in 0.716 MB of ordinary text (109 documents), 0.00 per MB. The text
+changes as the repository does, so the rate moves a little with it; the findings count is what is
+compared. When detectors land (provider keys, #3) the baseline is updated and this table with it.
+
+## How it is measured
+
+- **Positives** are generated at run time from the specs in
+  [`crates/erk-eval/corpus/seed.jsonl`](../crates/erk-eval/corpus/seed.jsonl): a provider's prefix,
+  random characters of the right alphabet and length, inside a line of context. They are
+  synthetic, never a real key, and are not written anywhere: the repository holds prefixes and
+  lengths only, so nothing in it looks like a leaked key to a secret scanner. The generator is
+  seeded, so every run makes the same ones. A positive is *found* when a finding overlaps the
+  secret's byte range; a detector's recall counts only findings of its own kind.
+- **Negatives** are the repository's own prose and code: the top-level docs, `docs/`, crate
+  READMEs, and the Rust sources, except `erk-scan` and `erk-eval`, whose tests and specs hold
+  secret-shaped strings on purpose. Every finding in them is a false positive. Every finding in a
+  positive's surroundings that is not on the secret is one too.
+- **A seed, not the corpus.** Issue #23 builds the realistic corpus: fake secrets in transcripts,
+  diffs, logs and configs, with look-alikes that are not secrets. The spec format is the
+  extension point: add lines (a new kind, another context) or a new source of documents next to
+  `corpus/seed.jsonl`. The harness counts whatever the corpus holds. Until then the seed's
+  positives are all easy (a fixed prefix and a clean alphabet) and its negatives hold few
+  look-alikes, so recall here is an upper bound and false positives a lower one.
+
+A spec line is JSON: `kind` (the detector's kind name), `prefix`, `alphabet` (`alnum`, `hex`,
+`upper-alnum`, `url-safe`), `len` (random characters after the prefix), `count`, and `context`
+(text with one `{}` where the secret goes).
+
+## The gate
+
+CI (the `test` job) runs `cargo run -p erk-eval -- check`, which compares with the baseline:
+
+- **Worse fails**: a lower recall or precision, overall or for a detector, or more findings in the
+  ordinary text.
+- **Better fails too, until the baseline is updated**: run `make eval-update` and commit
+  `docs/evals-baseline.json` with the change that earned it, so the gain cannot slip back. The
+  same goes for a changed corpus. A change that trades one number for another is reviewed in that
+  diff.
+
+A docs-only pull request does not run the Rust jobs, and docs are negatives, so a doc that gets
+flagged is first caught on `main`.
