@@ -77,9 +77,13 @@ pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
 /// The longest key followed; a longer word is no key.
 const MAX_KEY: usize = 128;
 /// The longest quoted value that may span lines; one not closed within it is read to its line end.
-const MAX_QUOTED: usize = 64 * 1024;
+/// It also bounds every line-based, template, URL and block value, so the streaming scanner's carry
+/// covers every context hit and all the bytes one context decision reads.
+pub(crate) const MAX_QUOTED: usize = 64 * 1024;
 /// The longest URL scheme followed back from `://`.
 const MAX_SCHEME: usize = 32;
+/// The longest run of blanks or indentation read around a key or separator.
+const MAX_BLANK: usize = 1024;
 
 const QUOTES: &[u8] = b"\"'`";
 
@@ -110,13 +114,21 @@ fn skip(input: &[u8], at: usize, pred: impl Fn(u8) -> bool) -> usize {
     at.saturating_add(run)
 }
 
-fn skip_blank(input: &[u8], at: usize) -> usize {
-    skip(input, at, is_blank)
+/// Like [`skip`], but reads at most `max` bytes.
+fn skip_bounded(input: &[u8], at: usize, max: usize, pred: impl Fn(u8) -> bool) -> usize {
+    let limit = at.saturating_add(max).min(input.len());
+    let run = input.get(at..limit).unwrap_or_default().iter().take_while(|&&b| pred(b)).count();
+    at.saturating_add(run)
 }
 
-/// The position of the `\n` that ends the line holding `at`, or the input's end.
+fn skip_blank(input: &[u8], at: usize) -> usize {
+    skip_bounded(input, at, MAX_BLANK, is_blank)
+}
+
+/// The position of the `\n` that ends the line holding `at`, or the input's end, reading at most
+/// [`MAX_QUOTED`] bytes.
 fn line_end(input: &[u8], at: usize) -> usize {
-    skip(input, at, |b| b != b'\n')
+    skip_bounded(input, at, MAX_QUOTED, |b| b != b'\n')
 }
 
 /// `range` without trailing blanks and `\r`.
@@ -167,10 +179,12 @@ enum Interp {
     Literal,
 }
 
-/// `range` if it holds a value worth redacting: not empty and not a placeholder.
+/// `range` if it holds a value worth redacting: not empty, no longer than [`MAX_QUOTED`] and not a
+/// placeholder. A value that reaches the cap is not matched, like a token over `MAX_TOKEN` in the
+/// entropy detector.
 fn accept(input: &[u8], range: Range<usize>, interp: Interp) -> Option<Range<usize>> {
     let value = input.get(range.clone())?;
-    (!value.is_empty() && !is_placeholder(value, interp)).then_some(range)
+    (!value.is_empty() && value.len() < MAX_QUOTED && !is_placeholder(value, interp)).then_some(range)
 }
 
 /// Values that stand for a secret rather than being one.
@@ -575,11 +589,13 @@ fn at_line_start(input: &[u8], at: usize) -> bool {
     before(input, at).is_none_or(|b| b == b'\n')
 }
 
-/// The start of the blanks that end just before `at`.
+/// The start of the blanks that end just before `at`, reading at most [`MAX_BLANK`] bytes.
 fn blanks_before(input: &[u8], at: usize) -> usize {
     let mut start = at;
-    while before(input, start).is_some_and(is_blank) {
+    let mut read = 0usize;
+    while read < MAX_BLANK && before(input, start).is_some_and(is_blank) {
         start = start.saturating_sub(1);
+        read = read.saturating_add(1);
     }
     start
 }
@@ -620,7 +636,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
             return None;
         }
         let (sep, after) = separator(input, skip_blank(input, end.saturating_add(1)))?;
-        let v = skip(input, after, |b| b.is_ascii_whitespace());
+        let v = skip_bounded(input, after, MAX_BLANK, |b| b.is_ascii_whitespace());
         let (value, resume) = match get(input, v) {
             Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
             _ => quoted_key_unquoted_value(input, start.saturating_sub(1), sep, after, info),
@@ -780,7 +796,7 @@ fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, inte
         return (accept(input, q.inner, interp), q.end);
     }
     let first = open.saturating_add(1);
-    let end = if multiline { input.len() } else { line_end(input, first) };
+    let end = if multiline { q.inner.end } else { line_end(input, first) };
     (accept(input, trim_end(input, first..end), interp), end)
 }
 
@@ -789,7 +805,9 @@ fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, inte
 /// it is the rest of the line.
 fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
     let mut at = first;
-    while let Some(b) = get(input, at) {
+    let limit = first.saturating_add(MAX_QUOTED).min(input.len());
+    while at < limit {
+        let Some(b) = get(input, at) else { break };
         match (b, get(input, at.saturating_add(1))) {
             (b'\\', Some(b'"')) => return (accept(input, first..at, Interp::Literal), at.saturating_add(2)),
             (b'\\', Some(b'\\')) => {
@@ -802,7 +820,7 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
             _ => at = at.saturating_add(1),
         }
     }
-    let end = at.min(input.len());
+    let end = at.min(limit);
     (accept(input, trim_end(input, first..end), Interp::Literal), end)
 }
 
@@ -842,24 +860,28 @@ fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
 /// first, after blanks or not, is part of the value. A lone `\r` does not end the line.
 fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) -> usize {
     let mut at = v;
+    let limit = v.saturating_add(MAX_QUOTED).min(input.len());
     loop {
+        if at >= limit {
+            return limit;
+        }
         match template_at(input, at) {
             Some(TemplateEnd::Closed(end)) => {
-                at = end;
+                at = end.min(limit);
                 continue;
             }
             Some(TemplateEnd::Line(end)) if continuation && continues(input, end) => {
-                at = end.saturating_add(1);
+                at = end.saturating_add(1).min(limit);
                 continue;
             }
-            Some(TemplateEnd::Line(end)) => return end,
+            Some(TemplateEnd::Line(end)) => return end.min(limit),
             None => {}
         }
         let Some(b) = get(input, at) else { break };
         match b {
             b'\\' if continuation => {
                 let crlf = get(input, at.saturating_add(1)) == Some(b'\r') && get(input, at.saturating_add(2)) == Some(b'\n');
-                at = at.saturating_add(if crlf { 3 } else { 2 });
+                at = at.saturating_add(if crlf { 3 } else { 2 }).min(limit);
             }
             b'\n' => break,
             b' ' | b'\t' if comments && at > v => {
@@ -867,12 +889,12 @@ fn line_value_end(input: &[u8], v: usize, comments: bool, continuation: bool) ->
                 if get(input, next) == Some(b'#') {
                     break;
                 }
-                at = next;
+                at = next.min(limit);
             }
             _ => at = at.saturating_add(1),
         }
     }
-    at.min(input.len())
+    at.min(limit)
 }
 
 /// Whether the line that ends at the `\n` at `end` is continued on the next: it ends in an odd
@@ -882,7 +904,8 @@ fn continues(input: &[u8], end: usize) -> bool {
     if get(input, end) != Some(b'\n') {
         return false;
     }
-    let line = input.get(..end).unwrap_or_default();
+    let from = end.saturating_sub(MAX_QUOTED);
+    let line = input.get(from..end).unwrap_or_default();
     let line = line.strip_suffix(b"\r").unwrap_or(line);
     line.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
 }
@@ -900,9 +923,10 @@ fn quoted_line_value(input: &[u8], open: usize, escape: Escape, multiline: bool,
         return quoted_value(input, open, escape, multiline, interp);
     }
     // Only a continued line needs the slower read: without a `\` at its end, both end there.
-    let mut end = line_end(input, q.end);
+    let limit = open.saturating_add(MAX_QUOTED).min(input.len());
+    let mut end = line_end(input, q.end).min(limit);
     if continues(input, end) {
-        end = line_value_end(input, q.end, false, true);
+        end = line_value_end(input, q.end, false, true).min(limit);
     }
     let rest = input.get(q.end..end).unwrap_or_default();
     if rest.iter().all(|&b| is_blank(b) || b"\r;,".contains(&b)) {
@@ -972,7 +996,7 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
     let mut v = skip_blank(input, after);
     for _ in 0..2 {
         if matches!(get(input, v), Some(b'!' | b'&')) {
-            v = skip_blank(input, skip(input, v, |b| !b.is_ascii_whitespace()));
+            v = skip_blank(input, skip_bounded(input, v, MAX_KEY, |b| !b.is_ascii_whitespace()));
         }
     }
     match get(input, v) {
@@ -1003,20 +1027,21 @@ fn yaml_plain(input: &[u8], v: usize, dotted: bool) -> Value {
 /// than `column`, from the first content byte to the end of the last line with content. `None` if
 /// `v` starts no block scalar header.
 fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
-    let mut h = skip(input, v.saturating_add(1), |b| b == b'+' || b == b'-' || b.is_ascii_digit());
+    let limit = v.saturating_add(MAX_QUOTED).min(input.len());
+    let mut h = skip_bounded(input, v.saturating_add(1), 64, |b| b == b'+' || b == b'-' || b.is_ascii_digit());
     h = skip_blank(input, h);
     if get(input, h) == Some(b'#') {
-        h = line_end(input, h);
+        h = line_end(input, h).min(limit);
     }
     if !get(input, h).is_none_or(is_line_end) {
         return None;
     }
-    let header_end = line_end(input, h);
-    let mut line = header_end.saturating_add(1);
+    let header_end = line_end(input, h).min(limit);
+    let mut line = header_end.saturating_add(1).min(limit);
     let (mut first, mut last) = (None, header_end);
-    while line < input.len() {
+    while line < limit {
         let content = skip(input, line, |b| b == b' ');
-        let end = line_end(input, line);
+        let end = line_end(input, line).min(limit);
         let text = trim_end(input, content..end);
         if !text.is_empty() {
             if content.saturating_sub(line) <= column {
@@ -1024,6 +1049,9 @@ fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
             }
             first.get_or_insert(content);
             last = text.end;
+        }
+        if end >= limit {
+            break;
         }
         line = end.saturating_add(1);
     }
@@ -1104,19 +1132,20 @@ fn template_at(input: &[u8], at: usize) -> Option<TemplateEnd> {
     let rest = input.get(at..)?;
     let &(open, close) = TEMPLATES.iter().find(|(open, _)| rest.starts_with(open))?;
     let statement = open == b"{%" || (open == b"<%" && get(input, at.saturating_add(2)) != Some(b'='));
+    let cap = at.saturating_add(MAX_QUOTED).min(input.len());
     let mut p = at.saturating_add(open.len());
     if !statement {
-        loop {
+        while p < cap {
             match get(input, p) {
                 None | Some(b'\n') => break,
                 Some(_) if input.get(p..).is_some_and(|r| r.starts_with(close)) => {
-                    return Some(TemplateEnd::Closed(p.saturating_add(close.len())));
+                    return Some(TemplateEnd::Closed(p.saturating_add(close.len()).min(cap)));
                 }
                 Some(_) => p = p.saturating_add(1),
             }
         }
     }
-    Some(TemplateEnd::Line(line_end(input, p.min(input.len()))))
+    Some(TemplateEnd::Line(line_end(input, p.min(input.len())).min(cap)))
 }
 
 /// The end of an unquoted generic value at `v`: the first blank, line end or [`GENERIC_STOP`] byte.
@@ -1132,16 +1161,20 @@ fn template_at(input: &[u8], at: usize) -> Option<TemplateEnd> {
 /// template line, and runs to the line end too.
 fn generic_end(input: &[u8], v: usize) -> usize {
     let mut at = v;
+    let limit = v.saturating_add(MAX_QUOTED).min(input.len());
     let mut open: Vec<u8> = Vec::new();
     let mut templated = false;
     loop {
+        if at >= limit {
+            return trim_end(input, v..limit).end;
+        }
         match template_at(input, at) {
             Some(TemplateEnd::Closed(end)) => {
-                at = end;
+                at = end.min(limit);
                 templated = true;
                 continue;
             }
-            Some(TemplateEnd::Line(end)) => return trim_end(input, v..end).end,
+            Some(TemplateEnd::Line(end)) => return trim_end(input, v..end.min(limit)).end,
             None => {}
         }
         let Some(b) = get(input, at) else { break };
@@ -1170,14 +1203,14 @@ fn generic_end(input: &[u8], v: usize) -> usize {
                 }
             },
             _ if is_blank(b) && templated && starts_template(input, skip_blank(input, at)) => {
-                return trim_end(input, v..line_end(input, at)).end;
+                return trim_end(input, v..line_end(input, at).min(limit)).end;
             }
             _ if b.is_ascii_whitespace() || GENERIC_STOP.contains(&b) => break,
             _ => {}
         }
         at = at.saturating_add(1);
     }
-    at.min(input.len())
+    at.min(limit)
 }
 
 /// A generic value at `v`: quoted (backslash escapes; one line, but backticks may span lines) or an
@@ -1267,7 +1300,7 @@ struct DsnLines {
 impl DsnLines {
     fn is_dsn(&mut self, input: &[u8], at: usize) -> bool {
         if !(self.start <= at && at < self.end) {
-            let floor = self.end.min(at);
+            let floor = self.end.min(at).max(at.saturating_sub(MAX_QUOTED));
             let start = input
                 .get(floor..at)
                 .and_then(|s| s.iter().rposition(|&b| b == b'\n'))
@@ -1390,14 +1423,17 @@ fn urls(input: &[u8], db: bool, hits: &mut Hits) {
             continue;
         }
         let ends_url = |b: u8| b.is_ascii_whitespace() || URL_STOP.contains(&b);
-        let colon = skip(input, authority, |b| !ends_url(b) && !b":[".contains(&b) && !PATH_START.contains(&b));
-        at = colon;
+        let url_limit = sep.saturating_add(MAX_QUOTED).min(input.len());
+        let colon = skip_bounded(input, authority, MAX_QUOTED, |b| !ends_url(b) && !b":[".contains(&b) && !PATH_START.contains(&b));
+        at = colon.min(url_limit);
         if get(input, colon) != Some(b':') {
             continue;
         }
         let first = colon.saturating_add(1);
+        let p_limit = first.saturating_add(MAX_QUOTED).min(input.len());
         let (mut p, mut last_at) = (first, None);
-        while let Some(b) = get(input, p) {
+        while p < p_limit {
+            let Some(b) = get(input, p) else { break };
             if ends_url(b) || (last_at.is_some() && PATH_START.contains(&b)) {
                 break;
             }
@@ -1517,7 +1553,7 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
                 (trim_end(input, quoted.inner), quoted.end)
             }
             _ => {
-                let end = skip(input, v, |b| !is_line_end(b) && !stops.contains(&b));
+                let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
                 (trim_end(input, v..end), end)
             }
         };

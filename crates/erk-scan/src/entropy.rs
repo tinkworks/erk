@@ -668,6 +668,12 @@ const BASE64_PEM: &[u8] = b"LS0tLS1CRUdJTi";
 /// How many characters of base64 of PEM text are decoded to look for a private key header: 64 KiB,
 /// some thirty certificates before the key.
 const BASE64_PEM_SCAN: usize = 64 * 1024;
+/// The longest base64 run the detector redacts as PEM text: a longer run is a blob, as for every
+/// token over [`MAX_TOKEN`], and is skipped. It bounds the hit span of the base64 PEM exception.
+const MAX_BASE64_PEM_SPAN: usize = BASE64_PEM_SCAN;
+/// The longest public PEM block skipped as public material; a longer block (or one with no matching
+/// `-----END` line within it) is read line by line, so the skip never needs unbounded lookahead.
+const MAX_PEM_BLOCK: usize = BASE64_PEM_SCAN;
 
 /// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits,
 /// dots (`X9.42`) and spaces, then `-----`.
@@ -721,25 +727,36 @@ fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
     if !PUBLIC_PEM_LABELS.contains(&label) {
         return None;
     }
+    let limit = at.saturating_add(MAX_PEM_BLOCK).min(input.len());
     let mut pos = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
     // Armor headers come right after the BEGIN line, before the body.
     let mut headers = true;
     loop {
+        if pos >= limit {
+            return None;
+        }
         pos = line_break_end(input, pos)?;
         // A block may be indented, as in a YAML or Kotlin string.
-        let indent = input.get(pos..)?.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let indent = input.get(pos..limit)?.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
         let line = pos.saturating_add(indent);
-        let rest = input.get(line..)?;
+        if line >= limit {
+            return None;
+        }
+        let rest = input.get(line..limit)?;
         if let Some(after) = rest.strip_prefix(PEM_END) {
-            return (pem_label(after) == Some(label))
-                .then(|| line.saturating_add(PEM_END.len()).saturating_add(label.len()).saturating_add(PEM_DASHES.len()));
+            let end = line.saturating_add(PEM_END.len()).saturating_add(label.len()).saturating_add(PEM_DASHES.len());
+            return (end <= limit && pem_label(after) == Some(label)).then_some(end);
         }
         if headers && let Some(len) = pem_header_len(rest) {
             pos = line.saturating_add(len);
             continue;
         }
         headers = false;
-        pos = line.saturating_add(pem_body_line_len(rest)?);
+        let len = pem_body_line_len(rest)?;
+        if line.saturating_add(len) >= limit {
+            return None;
+        }
+        pos = line.saturating_add(len);
     }
 }
 
@@ -847,6 +864,9 @@ enum Base64Pem {
 fn base64_pem(bytes: &[u8]) -> Option<Base64Pem> {
     let pem = bytes.starts_with(BASE64_PEM);
     if !pem && bytes.len() <= MAX_TOKEN {
+        return None;
+    }
+    if bytes.len() > MAX_BASE64_PEM_SPAN {
         return None;
     }
     let (text, whole) = base64_text(bytes, BASE64_PEM_SCAN);
