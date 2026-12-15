@@ -89,9 +89,9 @@ start at the same byte, the longer; of two with the same range, the format's). S
 | URL with a password in its user info (non-database schemes) | `url-password` | `https://user:<password>@host/` | never: a URL ends at a blank, a line end, a quote, `<`, `>` or `\`; the user info runs from `://` to the last `@` before the first `/`, `?` or `#` that follows an `@`, and the password from its first `:` to that `@`, so `/`, `?`, `#`, `@` and `:` in it are covered, after digits too (`app:1234#abcd@db`) |
 | Database and broker URLs (`postgres`, `mysql`, `mongodb`, `redis`, `amqp` …) and key=value connection strings (`host=… password=…`, `Server=…;Password=…;`) | `connection-string-password` | `postgres://app:<password>@db/app` | never; URLs end as for `url-password`; libpq quoting and backslashes (`'…\'…'`, `ab\cd`), ADO.NET doubled quotes (`"a""b"`) and ODBC braces (`{…}}…}`) are read, and a value cut off inside them is redacted to its line end |
 | Quoted key: JSON, and JS or Python literals | `json-secret` | `"password": "<value>"` | a JSON string holds `\n` escapes, not raw line ends: the value is the whole string, and a cut-off one is redacted to its line end; JSON inside a JSON string (`{\"password\":\"…\"}`) is read too, cut off or not. An unquoted value (a number, YAML `"password": x`) is the rest of its line at the start of a line, else it ends as a generic value |
-| YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines, and a cut-off one to the end of the input; a plain scalar ends at its line end |
-| Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'` (a cut-off one to the end of the input), and after a `\` at a line end. An unquoted value runs, as in dotenv, to its line end or a blank followed by `#`; a comment starts only after a value, so a `#` first is part of it even after blanks (`KEY= #x` holds `#x` in python-dotenv and Java `.properties`). `;`, `&`, `\|`, `<`, `>` and blanks are part of it, so `PGPASSWORD=x psql -h db` redacts the command too |
-| Any other `key=value`, `key: value`, `key := value`, `key => value` | `secret-assignment` | `--password=<value>`, `?access_token=<value>&` | only inside backticks (a JS template literal); a cut-off quoted value is redacted to its line end. An unquoted value ends at a blank, `,`, `;`, `&` or a quote; brackets opened in it are part of it (`hunter(2)`, `p@ss[w0rd]`), and a closer with none open ends it only where the value could end (`f(password=x)`) |
+| YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines, and a cut-off one to the end of the input; a plain scalar ends at its line end, or at a blank followed by `#`. A dotted key (`spring.datasource.password: …`) may be a `.properties` line: its value runs to the line end, `#` included |
+| Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'` (a cut-off one to the end of the input), and after a `\` at a line end. An unquoted value runs to its line end; only for an environment-style key (`DB_PASSWORD`, `[A-Z_][A-Z0-9_]*`) does a blank followed by `#` after the value start a dotenv comment. Any other key (`password=`, `db_password=`) may be a `.properties` or INI line, so its value runs to the line end, `#` and all, and so does a quoted one with more after its closing quote (`password="abc" #x`). `;`, `&`, `\|`, `<`, `>` and blanks are part of it, so `PGPASSWORD=x psql -h db` redacts the command too |
+| Any other `key=value`, `key: value`, `key := value`, `key => value` | `secret-assignment` | `--password=<value>`, `?access_token=<value>&` | only inside backticks (a JS template literal); a cut-off quoted value is redacted to its line end. A key at the start of a line before a bare `=` (`db.password = …`, INI) is a `.properties` or INI line: its value runs to the line end, as for `env-secret`. Elsewhere an unquoted value ends at a blank, `,`, `;`, `&` or a quote; brackets opened in it are part of it (`hunter(2)`, `p@ss[w0rd]`), and a closer with none open ends it only where the value could end (`f(password=x)`) |
 
 A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) is `password`,
 `passwd`, `passphrase`, `secret` or `token`; `pass` or `pwd` after another word (`DB_PASS`,
@@ -99,12 +99,32 @@ A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) 
 `client`, `signing` and a few others; or one word ending in one of those (`PGPASSWORD`,
 `clientsecret`, `apikey`). Values are read in quotes (`"…"`, `'…'`, and backticks where the syntax
 has them) with their escapes (`\"`, `\\`; `''` in YAML single quotes; none in shell single quotes).
+A number at the end of a key does not change it: `password2` and `DB_PASSWORD_2` are secret keys.
 Blanks after the separator are skipped, after a bare `=` too: `.properties`, INI, dotenv and libpq
 trim them, so `db.password= hunter2` holds `hunter2`. A `#` after those blanks is part of the value,
 not a comment (`password= #hunter2` holds `#hunter2`, as python-dotenv and Java `.properties` read
-it); a comment starts only after a value, at a blank followed by `#`. `KEY=` with nothing after it
-is empty. Java `.properties` has no trailing comments and reads `password=abc #c` as `abc #c`:
-erk redacts `abc` only, so ` #c` stays visible.
+it). `KEY=` with nothing after it is empty.
+
+**Where a value ends when a `#` follows it.** Java `.properties` and Python's configparser have no
+trailing comments: `password=abc #c` holds `abc #c`. dotenv and YAML do: after a value, a blank
+followed by `#` starts a comment. erk reads the comment only where the syntax is clearly dotenv or
+YAML: after an environment-style key and `=` (`DB_PASSWORD=abc #c`), an undotted YAML key
+(`password: abc #c`) or a quoted key (`"password": abc #c`), ` #c` stays visible. Any other key at
+the start of a line before `=`, and a dotted key before `: `, is read as `.properties` or INI: its
+value runs to the line end, so `password=abc #c`, `db.password = abc #c`,
+`spring.datasource.password: abc #c` and `password="abc" #c` are redacted whole, and so is the
+comment of a Python `token = None  # later`. A `\` at the line end continues such a value on the
+next line, after a quoted value or in an unclosed template too (`password="abc" \`). A flag
+(`--password=x`) is no such line. Code at the start of a line is still no hit when nothing but `;`
+follows it (`password = os.environ["X"]`), and neither is a placeholder before a `;` that ends the
+line (`this.token = null;`).
+
+**Templates.** A template in a value is read through its closer, blanks, quotes and `#` included,
+and values made of several (`{{ a }}{{ b }}`, `{{ a }} {% if p %}…`) are read whole. A statement
+(`{% … %}`, `<% … %>` without `=`) may wrap a literal (`{% if prod %}hunter2{% endif %}`), so a
+value with one in it runs to the line end, as does a template with no closer on its line. This
+holds for `key=value`, `.env`, YAML and quoted-key values, also where the value starts with `{`
+(`password: {{ .Values.pw | default "hunter2" }}`, `"password": {{ x | to_json }}`).
 
 When in doubt a value is redacted: a leaked secret is worse than an over-redacted value. False
 positives are held down only by these rules, each with a negative test, and each kept narrow
@@ -113,22 +133,27 @@ enough that it cannot hide a real secret:
 - **The last word decides.** `password_hint`, `passwordless`, `token_count`, `secret_name`,
   `max_tokens`, `next_page_token` and tokenizer settings (`eos_token`, `pad_token`) are not secret
   keys. Case does not matter: `PassWord`, `userPassWord` and `PassPhrase` are secret keys.
-- **Placeholders are no hit, as the whole value only, and only when they provably hold no
-  secret.** `NAME` below is an environment variable name, `[A-Z_][A-Z0-9_]*`. An empty value;
-  `${NAME}`, `${NAME:-}` anywhere (with a default after `:-` it is a hit: the default may be the
-  secret; `${db.password}` is a hit too); `$NAME` in shell and `.env` values, unquoted or in double
-  quotes, and nowhere else (in JSON, YAML, a header or a generic `key=value`, `$PASSWORD` is a
-  secret). `$ecretP4ss`, `$Ecret99` and `$hunter` are always secrets: a line-start `name=` may be a
-  `.properties` or INI line, which reads `$` literally. A command substitution (`$(…)`, a backtick
-  command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). A template only in
-  its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with filters that
-  take no arguments (`{{ .Values.pw | b64enc }}`), the same in `<%= x %>` and `#{x}`, and `%(x)s`.
-  A template with anything more (quotes, commas, `=`, parentheses, a literal:
-  `{{ x | default('hunter2') }}`), a `{% … %}` statement, and a long or unclosed one are hits. A
-  value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
+- **Placeholders are no hit, as the whole value only.** References and templates are skipped by
+  convention, not by proof: a reference names a secret kept elsewhere, and a literal password
+  shaped exactly like one is implausible. `NAME` below is an environment variable name,
+  `[A-Z_][A-Z0-9_]*`. An empty value; `${NAME}`, `${NAME:-}` anywhere (with a default after `:-` it
+  is a hit: the default may be the secret; `${db.password}` is a hit too); `$NAME` only in a `.env`
+  or shell value of an environment-style key (`PASSWORD=$PROD_DB`), unquoted or in double quotes.
+  Anywhere else `$NAME` is a secret: `password=$HUNTER2X` may be a `.properties` or INI line, which
+  reads `$` literally, and in JSON, YAML, a header or a generic `key=value`, `$PASSWORD` is a
+  secret. `$ecretP4ss`, `$Ecret99` and `$hunter` are always secrets. A command substitution (`$(…)`,
+  a backtick command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). A template
+  only in its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with
+  filters that take no arguments (`{{ .Values.pw | b64enc }}`), whitespace control and raw output
+  markers (`{{- x -}}`, `<%= x -%>`, `<%== x %>`), the same in `<%= x %>`, `#{x}` (except in shell
+  and `.env` values, which read `#{x}` literally), and `%(x)s`. A template with anything more
+  (quotes, commas, `=`, parentheses, a literal: `{{ x | default('hunter2') }}`), a statement, and a
+  long or unclosed one are hits. A value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
   (`****`, `xxxx`, `...`); `null`, `none`, `true`, `false`, `~`; and well-known defaults such as
-  `changeme`, `password` and `secret`. A known default reveals nothing, and redacting every example
-  in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
+  `changeme`, `password` and `secret`. On a `key = value` line they stay placeholders before a `;`
+  and blanks that end it (`this.token = null;`, `this.password = password;`); any other value before
+  that `;` (`hunter2;`, `accessToken;`, `1234;`) and a quoted string are hits. A known default
+  reveals nothing, and redacting every example in the docs would hide what they teach. erk's own `[ERK:<kind>]` is a placeholder too, so
   redacting twice changes nothing; `[ERK:x]hunter2` is a hit.
 - **Code is no hit, when it is only names, dots and brackets.** An unquoted value that is a call
   with no arguments (`getpass()`), a call or index with a string argument (`os.environ["X"]`,
