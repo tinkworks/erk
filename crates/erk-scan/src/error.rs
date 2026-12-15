@@ -15,7 +15,8 @@ pub struct Limits {
     /// this bounds the output as well. A hit inside a single hit an earlier detector reported takes
     /// no slot (a key that its format and the entropy detector both find counts once); each detector
     /// may report up to this many of those too. A hit that only several earlier hits cover together
-    /// takes a slot.
+    /// takes a slot. The limit counts every pass of a scan together: in a pass over the redacted
+    /// text, a hit inside one placeholder is inside the hit it replaced, so it takes no slot.
     pub max_hits: usize,
 }
 
@@ -44,8 +45,13 @@ pub enum ScanError {
     InputTooLarge { len: usize, limit: usize },
     /// The detectors reported more than [`Limits::max_hits`] hits in all.
     TooManyHits { limit: usize },
-    /// A detector returned an empty range or one outside the input: a bug in that detector.
+    /// A detector returned an empty range or one outside the input: a bug in that detector. In a
+    /// later pass the input is the redacted text that pass read, and `input_len` its length.
     InvalidHit { kind: Kind, range: Range<usize>, input_len: usize },
+    /// The last of [`MAX_PASSES`](crate::MAX_PASSES) passes of the detectors still found a new
+    /// secret in the redacted text, so the output was not settled: redacting it again could change
+    /// it.
+    Unsettled { passes: usize },
 }
 
 impl fmt::Display for ScanError {
@@ -58,6 +64,7 @@ impl fmt::Display for ScanError {
             Self::InvalidHit { kind, range, input_len } => {
                 write!(f, "detector {kind} returned the range {}..{} for an input of {input_len} bytes", range.start, range.end)
             }
+            Self::Unsettled { passes } => write!(f, "redaction did not settle: pass {passes} of the detectors still found a new secret"),
         }
     }
 }

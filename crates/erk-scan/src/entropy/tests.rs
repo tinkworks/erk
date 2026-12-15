@@ -600,6 +600,44 @@ fn a_token_too_short_or_not_mixed_is_no_hit() {
     clean("bdbdbdbdbdbdbdbdbdbdbdbdbdBD12");
 }
 
+// --- found only on a second pass (#53) -----------------------------------------------------------------
+// Each input redacted to text that a second scan redacted further. `check` scans twice.
+
+#[test]
+fn a_json_pair_that_reads_as_one_only_once_a_token_is_redacted_is_found_in_the_same_scan() {
+    let t = format!("ghp_{}", token(53, ALNUM, 36));
+    check(
+        &format!("\"{t}password=\"token\": \"hunter2x"),
+        &format!("\"{R}\"token\": \"[ERK:json-secret]"),
+        &["high-entropy", "json-secret"],
+    );
+}
+
+#[test]
+fn a_url_token_that_ends_only_once_a_password_is_redacted_is_found_in_the_same_scan() {
+    // The minimal case `redacting_a_url_twice_changes_nothing` found: the password made
+    // `<token>://bot123456:=<password>` one word, too structured for a token, until it was redacted.
+    let t = token(150, BASE64URL, 30);
+    let symbols = token(151, SYMBOL_SET, 18);
+    check(
+        &format!("https://h/p?{t}://bot123456:={symbols}"),
+        &format!("https://h/p?{R}://bot123456:[ERK:url-password]"),
+        &["high-entropy", "url-password"],
+    );
+}
+
+#[test]
+fn a_token_after_a_placeholder_shaped_literal_is_found_in_the_same_scan() {
+    // The URL password's redaction cut the word before the literal, so the token after it was read.
+    let key = format!("ghp_{}", token(56, ALNUM, 36));
+    let t = token(57, ALNUM, 20);
+    check(
+        &format!("{key}postgres://a:https://u:deadbeef@h/[ERK:x:00000000]{t} "),
+        &format!("{R}://a:[ERK:url-password]@h/[ERK:x]{R} "),
+        &["high-entropy", "url-password", "high-entropy"],
+    );
+}
+
 // --- thresholds ----------------------------------------------------------------------------------
 
 #[test]

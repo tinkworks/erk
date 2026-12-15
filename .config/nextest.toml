@@ -36,6 +36,15 @@ test-group = "release-scripts"
 filter = "test(=tests::sockets::streams_open_and_close_without_leaks) | test(=tests::rules_agree_with_changes_sh_on_every_tracked_path)"
 priority = 100
 
+# The context detectors' linear-time tests scan dozens of 1 MiB inputs with a hit in every few bytes,
+# and a scan with hits reads its own output again (erk-scan, #53): 10-25 s each unoptimized, twice
+# that on a loaded host. They start first and get the `ci` profile's limit; each still fails itself
+# past 60 s, so a quadratic scan fails here as before.
+[[profile.default.overrides]]
+filter = "test(/^context::tests::adversarial_/)"
+priority = 90
+slow-timeout = { period = "30s", terminate-after = 4 }
+
 [profile.ci]
 fail-fast = false
 # No retries: a retry hides a test that fails under load, which is often a real bug in time-based
