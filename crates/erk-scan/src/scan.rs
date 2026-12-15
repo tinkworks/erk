@@ -55,19 +55,29 @@ impl Scanner {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
         let mut hits: Vec<Hit> = Vec::new();
+        // The union of the hits so far: a later hit inside it takes no slot of the limit.
+        let mut covered: Vec<Range<usize>> = Vec::new();
         for detector in &self.detectors {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
-            let mut sink = Hits::new(self.limits.max_hits.saturating_sub(hits.len()));
+            let mut sink = Hits::after(self.limits.max_hits.saturating_sub(hits.len()), self.limits.max_hits, std::mem::take(&mut covered));
             detector.detect(input, &mut sink);
             if sink.overflowed() {
                 return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
             }
             let kind = detector.kind();
-            for range in sink.into_ranges() {
+            let (ranges, earlier) = sink.into_parts();
+            covered = earlier;
+            let added = !ranges.is_empty();
+            for range in ranges {
                 if range.start >= range.end || range.end > input.len() {
                     return Err(ScanError::InvalidHit { kind, range, input_len: input.len() });
                 }
-                hits.push(Hit { kind, range: widen_to_chars(input, range) });
+                let range = widen_to_chars(input, range);
+                covered.push(range.clone());
+                hits.push(Hit { kind, range });
+            }
+            if added {
+                covered = union(covered);
             }
         }
         let findings = merge(hits);
@@ -94,6 +104,19 @@ fn widen_to_chars(input: &[u8], range: std::ops::Range<usize>) -> std::ops::Rang
         }
     }
     start..end
+}
+
+/// Sorts `ranges` and folds each overlapping run into one range.
+fn union(mut ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
+    ranges.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    merged
 }
 
 /// Sorts hits by start (longest first on a tie) and folds each overlapping run into one finding
@@ -331,6 +354,22 @@ mod tests {
             Scanner::new(vec![Box::new(Needle(SECRET, TEST_SECRET)), Box::new(Fixed(OTHER, Vec::new()))]).scan(&input).expect("scans");
         assert!(!contains(&scan.redacted, SECRET));
         assert_eq!(scan.report.findings().len(), 1);
+    }
+
+    #[test]
+    fn a_hit_inside_an_earlier_detectors_hit_takes_no_slot() {
+        // `0..4` first; `1..3` redacts nothing more. `4..6` does, and needs a slot.
+        let inside = fixed(&[(TEST_SECRET, 0..4), (OTHER, 1..3)]);
+        let scan = inside.with_limits(Limits { max_hits: 1, ..Limits::default() }).scan(b"abcdefgh").expect("scans");
+        assert_eq!(scan.report.findings().len(), 1);
+        let outside = fixed(&[(TEST_SECRET, 0..4), (OTHER, 1..3), (OTHER, 4..6)]);
+        assert_eq!(
+            outside.with_limits(Limits { max_hits: 1, ..Limits::default() }).scan(b"abcdefgh"),
+            Err(ScanError::TooManyHits { limit: 1 })
+        );
+        // Later hits are still redacted under the same kind rules.
+        let first_kind = fixed(&[(TEST_SECRET, 0..4), (OTHER, 0..4)]).scan(b"abcdefgh").expect("scans");
+        assert_eq!(first_kind.redacted, b"[ERK:test-secret]efgh");
     }
 
     #[test]

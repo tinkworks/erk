@@ -12,7 +12,9 @@ pub struct Limits {
     pub max_input_bytes: usize,
     /// The most hits all detectors together may report. One more fails with
     /// [`ScanError::TooManyHits`]. Every hit costs a finding and a placeholder in the output, so
-    /// this bounds the output as well.
+    /// this bounds the output as well. A hit inside one an earlier detector reported takes no slot
+    /// (a key that its format and the entropy detector both find counts once); each detector may
+    /// report up to this many of those too.
     pub max_hits: usize,
 }
 

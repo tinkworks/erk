@@ -10,27 +10,56 @@ use crate::report::Kind;
 /// [`Detector::kind`]. So a detector can neither remove another detector's hits nor choose a kind
 /// at run time. The list holds at most [`Limits::max_hits`](crate::Limits::max_hits) ranges across
 /// the whole scan; one more fails the scan with [`ScanError::TooManyHits`](crate::ScanError::TooManyHits).
+/// A range inside one an earlier detector reported takes no slot: it would redact nothing more, so
+/// a key that a format detector and the entropy detector both find counts once. Such ranges have a
+/// limit of their own, the same number per detector, so a detector that pushes until a push is
+/// refused still stops.
 #[derive(Debug)]
 pub struct Hits {
     ranges: Vec<Range<usize>>,
     capacity: usize,
+    /// The most pushes inside `covered`.
+    limit: usize,
     overflowed: bool,
+    /// What earlier detectors reported: sorted, disjoint, non-empty ranges.
+    covered: Vec<Range<usize>>,
+    /// How many ranges inside `covered` were pushed.
+    repeats: usize,
 }
 
 impl Hits {
+    #[cfg(test)]
     pub(crate) fn new(capacity: usize) -> Self {
-        Self { ranges: Vec::new(), capacity, overflowed: false }
+        Self::after(capacity, capacity, Vec::new())
+    }
+
+    /// A sink with room for `capacity` new hits and `limit` hits inside the earlier detectors'
+    /// `covered` ranges (sorted, disjoint, non-empty).
+    pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
+        Self { ranges: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0 }
     }
 
     /// Records that `range` of the input is a secret. Order does not matter and ranges may
     /// overlap. A range must be non-empty and inside the input, or the scan fails with
     /// [`ScanError::InvalidHit`](crate::ScanError::InvalidHit).
     pub fn push(&mut self, range: Range<usize>) {
-        if self.ranges.len() < self.capacity {
+        if self.is_covered(&range) {
+            if self.repeats < self.limit {
+                self.repeats = self.repeats.saturating_add(1);
+            } else {
+                self.overflowed = true;
+            }
+        } else if self.ranges.len() < self.capacity {
             self.ranges.push(range);
         } else {
             self.overflowed = true;
         }
+    }
+
+    /// True if a non-empty `range` lies inside one an earlier detector reported.
+    fn is_covered(&self, range: &Range<usize>) -> bool {
+        let after = self.covered.partition_point(|c| c.start <= range.start);
+        range.start < range.end && after.checked_sub(1).and_then(|i| self.covered.get(i)).is_some_and(|c| range.end <= c.end)
     }
 
     /// True once a [`push`](Self::push) was refused for the scan's hit limit: the scan then fails, so
@@ -40,13 +69,19 @@ impl Hits {
         self.overflowed
     }
 
-    /// How many hits were recorded.
+    /// How many hits were pushed and not refused, those inside an earlier detector's included.
     pub(crate) fn len(&self) -> usize {
-        self.ranges.len()
+        self.ranges.len().saturating_add(self.repeats)
     }
 
+    #[cfg(test)]
     pub(crate) fn into_ranges(self) -> Vec<Range<usize>> {
         self.ranges
+    }
+
+    /// The ranges this detector added, and the earlier detectors' ranges.
+    pub(crate) fn into_parts(self) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+        (self.ranges, self.covered)
     }
 }
 

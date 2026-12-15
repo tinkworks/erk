@@ -676,6 +676,25 @@ mod tests {
     }
 
     #[test]
+    fn a_key_the_entropy_detector_also_finds_takes_one_hit_slot() {
+        // A random body: the entropy detector flags the key too, inside the format's hit.
+        let format = formats().into_iter().find(|f| f.kind.name() == "github-pat").expect("github-pat");
+        let key = example(&format, b"ghp_", 36);
+        let entropy = Scanner::new(crate::entropy::detectors()).scan(key.as_bytes()).expect("scans");
+        assert_eq!(entropy.report.findings().len(), 1, "the entropy detector flags the key");
+        let at = |text: &str, max_hits| {
+            Scanner::default()
+                .with_limits(crate::Limits { max_hits, ..crate::Limits::default() })
+                .scan(text.as_bytes())
+                .map(|s| s.report.findings().iter().map(|f| f.kind().name()).collect::<Vec<_>>())
+        };
+        assert_eq!(at(&format!("token {key}\n"), 1), Ok(vec!["github-pat"]));
+        let two = format!("{key} {key}");
+        assert_eq!(at(&two, 1), Err(crate::ScanError::TooManyHits { limit: 1 }));
+        assert_eq!(at(&two, 2), Ok(vec!["github-pat", "github-pat"]));
+    }
+
+    #[test]
     fn a_jwt_or_private_key_after_the_limit_is_used_up_fails_the_scan() {
         let key = pem("PRIVATE KEY", 3, true);
         let token = quiet_jwt(20, 40, 43);

@@ -256,6 +256,30 @@ fn a_private_key_is_still_caught_whatever_its_wrapping() {
 }
 
 #[test]
+fn base64_of_a_pem_bundle_is_redacted_when_a_private_key_is_anywhere_in_it() {
+    let ec = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+    let bag = "Bag Attributes\n    localKeyID: 01 02 03 04 \nKey Attributes: <No Attributes>\n";
+    for text in [
+        // A certificate, then its key (a Kubernetes `tls.pem`).
+        format!("{}{}", pem_block(126, "CERTIFICATE", 20), pem_block(127, "PRIVATE KEY", 25)),
+        // `openssl ecparam -genkey`.
+        format!("{ec}{}", pem_block(128, "EC PRIVATE KEY", 3)),
+        // `openssl pkcs12 -nodes`.
+        format!("{bag}{}", pem_block(129, "PRIVATE KEY", 25)),
+        format!("\n{}", pem_block(130, "RSA PRIVATE KEY", 25)),
+    ] {
+        let encoded = base64(text.as_bytes());
+        check(&format!("  tls.key: {encoded}\n"), &format!("  tls.key: {R}\n"), &["high-entropy"]);
+    }
+    // Certificates only, whatever comes first, are no hit.
+    let certs = format!("{bag}{}{}", pem_block(131, "CERTIFICATE", 20), pem_block(132, "CERTIFICATE", 20));
+    for text in [certs.clone(), format!("\n{certs}"), format!("{ec}{}", pem_block(133, "CERTIFICATE", 20))] {
+        let (redacted, kinds) = scan_with(&Scanner::default(), &format!("  tls.crt: {}\n", base64(text.as_bytes())));
+        assert!(kinds.is_empty(), "{redacted:?}");
+    }
+}
+
+#[test]
 fn base64_padding_is_redacted_with_the_token_and_an_assignment_is_not_padding() {
     let t = token(12, BASE64, 30);
     check(&format!("{t}==\n"), &format!("{R}\n"), &["high-entropy"]);
@@ -395,6 +419,8 @@ fn certificates_and_public_keys_are_no_hit() {
         1,
     ));
     texts.push(format!("{{\"ca\": \"{}\"}}", pem_block(71, "CERTIFICATE", 6).replace('\n', "\\n")));
+    // Indented, as in a YAML block or a Kotlin raw string.
+    texts.push(pem_block(69, "CERTIFICATE", 6).lines().map(|l| format!("      {l}\n")).collect());
     texts.push(ssh(72, "ssh-ed25519", 36));
     texts.push(ssh(73, "ssh-rsa", 270));
     texts.push(ssh(74, "ecdsa-sha2-nistp256", 80));
@@ -417,6 +443,60 @@ fn certificates_and_public_keys_are_no_hit() {
         &format!("-----BEGIN CERTIFICATE----- goes first, then {R}\n"),
         &["high-entropy"],
     );
+}
+
+#[test]
+fn a_pem_block_of_any_label_but_a_public_one_is_read() {
+    for (seed, label) in [(134, "EC PARAMETERS"), (135, "ENCRYPTED"), (136, "OPENSSH KEY"), (137, "PGP SECRET KEY BLOCK"), (138, "API KEY")]
+    {
+        let block = pem_block(seed, label, 4);
+        let (redacted, kinds) = scan_with(&Scanner::default(), &block);
+        assert!(!kinds.is_empty(), "{label}");
+        assert!(block.lines().filter(|l| !l.starts_with("-----")).all(|l| !redacted.contains(l)), "{label}: {redacted:?}");
+    }
+}
+
+#[test]
+fn a_public_pem_header_hides_nothing_without_its_end_line() {
+    let t = token(139, BASE64, 40);
+    let p = token(140, SYMBOL_SET, 20);
+    for (text, secret) in [
+        (format!("-----BEGIN CERTIFICATE-----\n{t}\n"), &t),
+        (format!("-----BEGIN CERTIFICATE-----\nUPSTREAM={t}\nmore text\n"), &t),
+        (format!("-----BEGIN CERTIFICATE-----\nComment: {p}\n"), &p),
+        // An END line of another label, or a line that is no base64 before the END line.
+        (format!("-----BEGIN CERTIFICATE-----\n{t}\n-----END PUBLIC KEY-----\n"), &t),
+        (format!("-----BEGIN CERTIFICATE-----\n{t}\nnot base64 here\n-----END CERTIFICATE-----\n"), &t),
+        (format!("{{\"ca\": \"-----BEGIN CERTIFICATE-----\\n{t}\\n\"}}"), &t),
+    ] {
+        let (redacted, _) = scan_with(&Scanner::default(), &text);
+        assert!(!redacted.contains(secret.as_str()), "{text:?}: {redacted:?}");
+    }
+}
+
+#[test]
+fn a_word_that_only_starts_like_a_swift_symbol_is_read() {
+    let t = token(141, BASE64, 40);
+    for prefix in ["$STORE=", "$Session/", "$sKey:", "_T0x=", "_TtC7Foo."] {
+        let text = format!("x {prefix}{t} y");
+        let (redacted, kinds) = scan_with(&Scanner::default(), &text);
+        assert!(!redacted.contains(&t) && !kinds.is_empty(), "{text:?}: {redacted:?}");
+    }
+}
+
+#[test]
+fn a_placeholder_in_a_url_does_not_change_how_the_rest_is_read() {
+    // The first value is a hit, the second is too short for one; redacting twice keeps the second.
+    let (t, u) = (token(142, ALNUM, 26), token(143, SYMBOL_SET, 15));
+    check(&format!("https://h/p?k={t}#f={u}&x"), &format!("https://h/p?k={R}#f={u}&x"), &["high-entropy"]);
+    for seed in 0..50u64 {
+        let (code, state) = (token(seed.wrapping_add(144), BASE64URL, 30), token(seed.wrapping_add(244), SYMBOL_SET, 18));
+        let text = format!("https://example.com/cb?code={code}&state={state}");
+        let (once, _) = scan_with(&Scanner::default(), &text);
+        assert!(!once.contains(&code), "{text:?}");
+        assert_eq!(scan_with(&Scanner::default(), &once).0, once, "{text:?}");
+        assert_eq!(scan_with(&entropy_only(), &scan_with(&entropy_only(), &text).0).0, scan_with(&entropy_only(), &text).0, "{text:?}");
+    }
 }
 
 #[test]
@@ -637,6 +717,29 @@ fn certificate_headers_scan_in_linear_time() {
 }
 
 #[test]
+fn certificate_headers_on_one_line_scan_in_linear_time() {
+    scales_linearly("-----BEGIN CERTIFICATE----- ");
+}
+
+#[test]
+fn certificate_headers_in_armor_headers_scan_in_linear_time() {
+    scales_linearly("A: -----BEGIN CERTIFICATE-----\n");
+}
+
+#[test]
+fn placeholders_scan_in_linear_time() {
+    scales_linearly("[ERK:high-entropy]");
+    scales_linearly("x://a?k=[ERK:x]&");
+}
+
+#[test]
+fn base64_of_pem_text_scans_in_linear_time() {
+    let certs = base64(format!("Bag Attributes\n{}", pem_block(82, "CERTIFICATE", 12)).as_bytes());
+    scales_linearly(&(certs.clone() + " "));
+    scales_linearly(&certs);
+}
+
+#[test]
 fn base64_pem_headers_scan_in_linear_time() {
     scales_linearly("LS0tLS1CRUdJTi");
     scales_linearly(&(base64(pem_block(81, "PRIVATE KEY", 12).as_bytes()) + " "));
@@ -705,7 +808,36 @@ mod props {
         "-----END CERTIFICATE-----",
         "LS0tLS1CRUdJTi",
         "AAAA",
+        "[ERK:high-entropy]",
+        "$STORE=",
+        "-----BEGIN EC PARAMETERS-----\n",
     ];
+
+    /// URLs whose query and fragment hold tokens, passwords and short values: redacting twice, with the
+    /// entropy detector or with every detector, changes nothing.
+    #[test]
+    fn redacting_a_url_twice_changes_nothing() {
+        let tokens = [
+            token(150, BASE64URL, 30),
+            token(151, SYMBOL_SET, 18),
+            token(152, ALNUM, 26),
+            token(153, SYMBOL_SET, 12),
+            token(154, BASE64, 40),
+        ];
+        let mut parts: Vec<&str> =
+            vec!["https://example.com/p", "?", "&", "#", "=", "code=", "state=", "f=", "%2B", ":", "^", "/", "!", "/bot123456:", " "];
+        parts.extend(tokens.iter().map(String::as_str));
+        property(gens::vec(gens::usize_range(0..=parts.len().saturating_sub(1)), 0..=24), |_cx, picks: Vec<usize>| {
+            let input: String =
+                std::iter::once("https://h/p?").chain(picks.iter().map(|&i| parts.get(i).copied().unwrap_or_default())).collect();
+            for scanner in [entropy_only(), Scanner::default()] {
+                let once = scanner.scan(input.as_bytes()).expect("scans");
+                let twice = scanner.scan(&once.redacted).expect("scans");
+                prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+            }
+        })
+        .check();
+    }
 
     /// Any mix of token bytes and separators: redacting the output again changes nothing.
     #[test]

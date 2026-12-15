@@ -5,9 +5,12 @@
 //! The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, any byte that is not
 //! printable ASCII, and escapes: `\` with the character after it (`\n`, `\"`, `\\`), and the hex
 //! digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`, so a token in a JSON or C string starts after the
-//! escape and redacting it keeps the string valid. The body of a PEM block that is no private key
-//! (a certificate, a public key, a CRL) is skipped, and so is a private key block that the
-//! `private-key-block` detector finds; any other private key is read like the rest.
+//! escape and redacting it keeps the string valid. A placeholder (`[ERK:<kind>]`) is part of the word
+//! it is in, so redacted text is cut into the same words and redacting it twice changes nothing. The
+//! body of a PEM block of public material (a certificate, a public key, a CRL, a signature) is
+//! skipped through its matching `-----END` line, and so is a private key block that the
+//! `private-key-block` detector finds; a block of any other label, or one with no matching `-----END`
+//! line, is read like the rest.
 //!
 //! A URL in a word (`scheme://…`) is read by parts: its host and path are skipped, as they are full
 //! of IDs, but for the token of a Telegram bot (`/bot<digits>:<token>`); each value of its query
@@ -32,9 +35,10 @@
 //! but no secret: hex of a digest's length, digests after a hash label (`sha256:`, `sha512-`,
 //! `h1:`), UUIDs, base64 images and data URIs, SSH public keys, alphabets and other runs of
 //! consecutive characters, names (words joined by punctuation, words in camel case), GitHub node IDs,
-//! Android app directories, Swift mangled symbols and a provider key prefix on its own. Base64 of a
-//! PEM private key (`LS0tLS1CRUdJTi…`, as in a kubeconfig) is a hit whatever its length; base64 of
-//! any other PEM block is no hit.
+//! Android app directories, Swift mangled symbols and a provider key prefix on its own. Base64 of PEM
+//! text with a private key header anywhere in its first 64 KiB (`LS0tLS1CRUdJTi…` as in a
+//! kubeconfig, or a bundle that starts with a certificate or `Bag Attributes`) is a hit whatever its
+//! length; base64 of any other PEM block is no hit.
 //!
 //! Issue #28 lowers false positives further with tot's classifier: [`judge`] is where it plugs in,
 //! for the tokens the rules here call secret.
@@ -43,8 +47,8 @@
 //! shorter than the smallest minimum is skipped, a longer one is searched once for URLs, read once in
 //! pieces and at most once as a whole; a run is read at most once; and each test of a token is one
 //! pass over it or over a bounded prefix.
-//! Tokens longer than [`MAX_TOKEN`] are skipped before any test, but for base64 of a PEM block,
-//! whose label is read from a bounded prefix.
+//! Tokens longer than [`MAX_TOKEN`] are skipped before any test, but for base64 of PEM text, of
+//! which at most [`BASE64_PEM_SCAN`] characters are decoded, and fewer when they decode to no text.
 
 use std::ops::Range;
 
@@ -178,6 +182,16 @@ impl Detector for Entropy {
             {
                 at = end.max(at.saturating_add(1));
                 chunk = None;
+                continue;
+            }
+            // A placeholder is part of the word it is in, as the secret it replaced was: so the
+            // redacted text is cut into the same words, and redacting it again finds nothing new.
+            if b == b'['
+                && let Some(len) = input.get(at..).and_then(placeholder_len)
+            {
+                word.get_or_insert(at);
+                chunk.get_or_insert((at, hits.len()));
+                at = at.saturating_add(len);
                 continue;
             }
             if is_word_byte(b) {
@@ -346,14 +360,24 @@ impl Entropy {
     }
 
     /// Reads a part of a word with no URL in it: in pieces, then each stretch between the pieces that
-    /// were hits as a whole, unless a piece in it was claimed. The stretches are what the words of the
-    /// redacted text will be (a placeholder's brackets end a word), so redacting twice changes
+    /// were hits as a whole, unless a piece in it was claimed. A placeholder ends a stretch as the hit
+    /// it replaced did, and the exclusions see only the word after it, so redacting twice changes
     /// nothing.
     fn plain(&self, input: &[u8], part: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
+        let mut word = word.clone();
+        let word = &mut word;
         let mut stretch = part.start;
         let mut claimed = false;
         let mut at = part.start;
         while at < part.end && !hits.overflowed() {
+            if let Some(len) = input.get(at..part.end).and_then(placeholder_len) {
+                if !claimed {
+                    self.symbols(input, stretch..at, word, hits);
+                }
+                at = at.saturating_add(len);
+                (stretch, claimed, word.start) = (at, false, at);
+                continue;
+            }
             let run = input.get(at..part.end).unwrap_or_default().iter().take_while(|&&b| is_base64(b)).count();
             if run == 0 {
                 at = at.saturating_add(1);
@@ -513,6 +537,17 @@ fn shannon(bytes: &[u8]) -> f64 {
         .sum()
 }
 
+/// The length of the placeholder (`[ERK:<kind>]`) that starts `bytes`, if one does.
+fn placeholder_len(bytes: &[u8]) -> Option<usize> {
+    let kind = bytes.strip_prefix(b"[ERK:")?;
+    let len =
+        kind.iter().take(MAX_KIND.saturating_add(1)).take_while(|&&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-').count();
+    ((1..=MAX_KIND).contains(&len) && kind.get(len) == Some(&b']')).then(|| len.saturating_add(b"[ERK:]".len()))
+}
+
+/// The longest kind name a placeholder is read with.
+const MAX_KIND: usize = 64;
+
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
@@ -585,9 +620,9 @@ const PEM_DASHES: &[u8] = b"-----";
 const PEM_LABEL_LIMIT: usize = 40;
 /// Base64 of `-----BEGIN`.
 const BASE64_PEM: &[u8] = b"LS0tLS1CRUdJTi";
-/// How many characters of a `LS0tLS1CRUdJTi…` token are decoded to read its label: enough for
-/// `-----BEGIN `, the longest label and `-----`.
-const BASE64_PEM_PREFIX: usize = 80;
+/// How many characters of base64 of PEM text are decoded to look for a private key header: 64 KiB,
+/// some thirty certificates before the key.
+const BASE64_PEM_SCAN: usize = 64 * 1024;
 
 /// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits
 /// and spaces, then `-----`.
@@ -597,9 +632,35 @@ fn pem_label(rest: &[u8]) -> Option<&[u8]> {
     (!label.is_empty() && label.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')).then_some(label)
 }
 
-/// Where to resume after a PEM block that starts at `at`, if the detector skips it: a block that is
-/// no private key (a certificate, a public key, a CRL), to the end of its body, and a private key
-/// block the `private-key-block` detector finds. Any other private key is read.
+/// Labels of PEM blocks that hold public material only: certificates, CRLs, certificate requests,
+/// public keys and signatures. The body of such a block is skipped; a block of any other label is
+/// read like the rest.
+const PUBLIC_PEM_LABELS: &[&[u8]] = &[
+    b"CERTIFICATE",
+    b"CERTIFICATE REQUEST",
+    b"CMS",
+    b"NEW CERTIFICATE REQUEST",
+    b"PGP PUBLIC KEY BLOCK",
+    b"PGP SIGNATURE",
+    b"PKCS7",
+    b"PUBLIC KEY",
+    b"RSA PUBLIC KEY",
+    b"SSH2 PUBLIC KEY",
+    b"TRUSTED CERTIFICATE",
+    b"X509 CRL",
+];
+
+/// The longest armor header line (`Version: …`, `Comment: …`) read in a skipped block.
+const PEM_HEADER_LIMIT: usize = 256;
+
+/// Where to resume after a PEM block that starts at `at`, if the detector skips it: a block of
+/// public material ([`PUBLIC_PEM_LABELS`]) through its matching `-----END` line, and a private key
+/// block the `private-key-block` detector finds. A block of any other label is read, and so is a
+/// public one whose body is cut by a line that is no base64 before a matching `-----END` line.
+///
+/// Linear: the body is read line by line and the walk stops at the first byte that is neither base64
+/// nor a line break; no body or header line holds `-----BEGIN `, so walks from two headers never
+/// cross.
 fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
     let label_start = at.saturating_add(PEM_BEGIN.len());
     if !input.get(at..)?.starts_with(PEM_BEGIN) {
@@ -609,26 +670,63 @@ fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
     if contains(label, b"PRIVATE") {
         return crate::formats::PrivateKeyBlock::block_end(input, at);
     }
-    let mut pos = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
-    loop {
-        let rest = input.get(pos..).unwrap_or_default();
-        if let Some(after) = rest.strip_prefix(PEM_END) {
-            let close = pem_label(after).map_or(0, |l| l.len().saturating_add(PEM_DASHES.len()));
-            return Some(pos.saturating_add(PEM_END.len()).saturating_add(close));
-        }
-        let len = rest.iter().position(|&b| matches!(b, b'\n' | b'\r' | b'\\')).unwrap_or(rest.len());
-        let line = rest.get(..len).unwrap_or_default();
-        let body = line.iter().all(|&b| is_base64(b) || matches!(b, b'=' | b' ' | b'\t')) && !line.trim_ascii().contains(&b' ');
-        if !body && !is_pem_header(line) {
-            return Some(pos);
-        }
-        pos = pos.saturating_add(len);
-        pos = match (input.get(pos), input.get(pos.saturating_add(1))) {
-            (Some(b'\n' | b'\r'), _) => pos.saturating_add(1),
-            (Some(b'\\'), Some(b'n' | b'r')) => pos.saturating_add(2),
-            _ => return Some(pos),
-        };
+    if !PUBLIC_PEM_LABELS.contains(&label) {
+        return None;
     }
+    let mut pos = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
+    // Armor headers come right after the BEGIN line, before the body.
+    let mut headers = true;
+    loop {
+        pos = line_break_end(input, pos)?;
+        // A block may be indented, as in a YAML or Kotlin string.
+        let indent = input.get(pos..)?.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+        let line = pos.saturating_add(indent);
+        let rest = input.get(line..)?;
+        if let Some(after) = rest.strip_prefix(PEM_END) {
+            return (pem_label(after) == Some(label))
+                .then(|| line.saturating_add(PEM_END.len()).saturating_add(label.len()).saturating_add(PEM_DASHES.len()));
+        }
+        if headers && let Some(len) = pem_header_len(rest) {
+            pos = line.saturating_add(len);
+            continue;
+        }
+        headers = false;
+        pos = line.saturating_add(pem_body_line_len(rest)?);
+    }
+}
+
+/// Just past the line break at `at` (`\n`, `\r\n`, `\r`, or `\n` and `\r` escaped in a JSON or C
+/// string), if there is one.
+fn line_break_end(input: &[u8], at: usize) -> Option<usize> {
+    match (input.get(at)?, input.get(at.saturating_add(1))) {
+        (b'\r', Some(b'\n')) | (b'\\', Some(b'n' | b'r')) => Some(at.saturating_add(2)),
+        (b'\n' | b'\r', _) => Some(at.saturating_add(1)),
+        _ => None,
+    }
+}
+
+/// The length of the PEM body line that starts `rest`, up to its line break: base64 and `=`, with
+/// blanks only around it. None if the line holds anything else.
+fn pem_body_line_len(rest: &[u8]) -> Option<usize> {
+    let (mut content, mut gap) = (false, false);
+    for (i, &b) in rest.iter().enumerate() {
+        match b {
+            b'\n' | b'\r' | b'\\' => return Some(i),
+            b' ' | b'\t' => gap = content,
+            _ if (is_base64(b) || b == b'=') && !gap => content = true,
+            _ => return None,
+        }
+    }
+    Some(rest.len())
+}
+
+/// The length of the armor header line that starts `rest` (`Name: value`, as `Version: GnuPG` or
+/// `Comment: …`), up to its line break: at most [`PEM_HEADER_LIMIT`] bytes, with no `-----BEGIN `.
+fn pem_header_len(rest: &[u8]) -> Option<usize> {
+    let window = rest.get(..rest.len().min(PEM_HEADER_LIMIT.saturating_add(1)))?;
+    let len = window.iter().position(|&b| matches!(b, b'\n' | b'\r' | b'\\')).unwrap_or(window.len());
+    let line = window.get(..len)?;
+    (len <= PEM_HEADER_LIMIT && is_pem_header(line) && !contains(line, PEM_BEGIN)).then_some(len)
 }
 
 /// A PEM or PGP armor header line: `Name: value`.
@@ -639,6 +737,19 @@ fn is_pem_header(line: &[u8]) -> bool {
 
 /// Decodes the base64 (standard or url-safe) at the start of `bytes`, at most `max` characters.
 fn base64_prefix(bytes: &[u8], max: usize) -> Vec<u8> {
+    base64_decode(bytes, max, |_| true)
+}
+
+/// Decodes the base64 at the start of `bytes`, at most `max` characters, while it decodes to text:
+/// printable ASCII, whitespace, or any byte of a UTF-8 character. Random bytes stop it within a few
+/// characters, as about one byte in ten is a control character.
+fn base64_text(bytes: &[u8], max: usize) -> Vec<u8> {
+    base64_decode(bytes, max, |b| b.is_ascii_graphic() || b.is_ascii_whitespace() || b >= 0x80)
+}
+
+/// Decodes the base64 at the start of `bytes`, at most `max` characters, up to the first decoded
+/// byte that is not `ok`.
+fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> Vec<u8> {
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes.iter().take(max) {
@@ -654,22 +765,34 @@ fn base64_prefix(bytes: &[u8], max: usize) -> Vec<u8> {
         bits = bits.wrapping_add(6);
         if bits >= 8 {
             bits = bits.wrapping_sub(8);
-            out.push(acc.wrapping_shr(bits).to_le_bytes()[0]);
+            let byte = acc.wrapping_shr(bits).to_le_bytes()[0];
+            if !ok(byte) {
+                break;
+            }
+            out.push(byte);
             acc &= 1u32.wrapping_shl(bits).wrapping_sub(1);
         }
     }
     out
 }
 
-/// For base64 of a PEM block (`LS0tLS1CRUdJTi…`, as kubeconfig's `client-key-data:` and a Kubernetes
-/// secret's `tls.key:` hold): whether it is a private key. Only a bounded prefix is decoded.
+/// For base64 of PEM text (as kubeconfig's `client-key-data:` and a Kubernetes secret's `tls.key:`
+/// hold): whether a private key header is in it, anywhere in its first [`BASE64_PEM_SCAN`]
+/// characters. So a bundle is a hit when its key comes after a certificate, after `EC PARAMETERS`
+/// (`openssl ecparam -genkey`) or after `Bag Attributes` (`openssl pkcs12 -nodes`). Read for a run
+/// that starts with `-----BEGIN` (`LS0tLS1CRUdJTi…`), which is `Some(false)` with no private key,
+/// and for any run too long to be read as a token; None otherwise. Decoding stops at the first byte
+/// that is no text, so random base64 costs a few characters.
 fn base64_pem(bytes: &[u8]) -> Option<bool> {
-    if !bytes.starts_with(BASE64_PEM) {
+    let pem = bytes.starts_with(BASE64_PEM);
+    if !pem && bytes.len() <= MAX_TOKEN {
         return None;
     }
-    let decoded = base64_prefix(bytes, BASE64_PEM_PREFIX);
-    let label = pem_label(decoded.get(PEM_BEGIN.len()..)?)?;
-    Some(contains(label, b"PRIVATE"))
+    let text = base64_text(bytes, BASE64_PEM_SCAN);
+    if contains(&text, b"PRIVATE KEY-----") || contains(&text, b"PRIVATE KEY BLOCK-----") {
+        return Some(true);
+    }
+    pem.then_some(false)
 }
 
 /// An SSH public key's base64 (`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…`, in `authorized_keys`,
@@ -946,14 +1069,25 @@ fn is_android_app_dir(input: &[u8], word: &Range<usize>, range: &Range<usize>) -
     prev.is_some_and(|p| p.starts_with(b"~~") && p.ends_with(b"=="))
 }
 
-/// A Swift mangled symbol: a token right after `$s` or `$S` (`$s10Foundation3URLV…`), or in a word
-/// that starts with `$s`, `_$s`, `_T0` or `_Tt` (`_TtC7SwiftUI…`).
+/// The longest Swift mangled symbol read as one.
+const MAX_SYMBOL: usize = 1024;
+
+/// A Swift mangled symbol: a token right after `$s` or `$S` and a digit (`$s10Foundation3URLV…`), up
+/// to the end of the word, or a whole word that starts with `$s`, `_$s`, `_T0` or `_Tt`
+/// (`_TtC7SwiftUI…`). Either way the symbol is all letters, digits, `_` and `$`, so a word such as
+/// `$STORE=<token>` or `$Session/<token>` is read as usual.
 fn is_swift_symbol(input: &[u8], word: &Range<usize>, start: usize) -> bool {
     let after_dollar = start.checked_sub(1).is_some_and(|d| input.get(d) == Some(&b'$'))
         && matches!(input.get(start), Some(b's' | b'S'))
-        && input.get(start.saturating_add(1)).is_some_and(u8::is_ascii_digit);
+        && input.get(start.saturating_add(1)).is_some_and(u8::is_ascii_digit)
+        && input.get(start.saturating_sub(1)..word.end).is_some_and(is_mangled);
     let word = input.get(word.clone()).unwrap_or_default();
-    after_dollar || [&b"$s"[..], b"$S", b"_$s", b"_$S", b"_T0", b"_Tt"].iter().any(|p| word.starts_with(p))
+    after_dollar || ([&b"$s"[..], b"$S", b"_$s", b"_$S", b"_T0", b"_Tt"].iter().any(|p| word.starts_with(p)) && is_mangled(word))
+}
+
+/// The shape of a mangled symbol: at most [`MAX_SYMBOL`] letters, digits, `_` and `$`.
+fn is_mangled(bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_SYMBOL && bytes.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
 }
 
 #[cfg(test)]

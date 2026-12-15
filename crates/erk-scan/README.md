@@ -236,23 +236,31 @@ test; each can also hide a secret of the same shape, which is the price:
 - **Base64 images and data URIs**: a token right after `;base64,`, and base64 that starts like a
   PNG, JPEG, GIF, WebP, PDF, SVG, XML, ICO, WOFF, gzip or zip file. Any other token over 512 bytes
   is skipped too: a blob, not a credential.
-- **Certificates and public keys**: the body of a PEM block whose label has no `PRIVATE`
-  (`CERTIFICATE`, `PUBLIC KEY`, `CERTIFICATE REQUEST`, `X509 CRL`, `PGP PUBLIC KEY BLOCK`), also
-  inside a JSON string with `\n` line ends; base64 of such a block (kubeconfig
-  `client-certificate-data:`, a Kubernetes secret's `tls.crt:`); and SSH public keys
-  (`ssh-ed25519 AAAA…`, `ssh-rsa AAAA…`, `ecdsa-sha2-… AAAA…`). A private key block that the
-  `private-key-block` detector finds is skipped here too, so it takes one hit, not one per line;
-  any other private key (`PGP PRIVATE KEY BLOCK`, a key in a JSON string) is read line by line.
-  **Base64 of a PEM private key** (`LS0tLS1CRUdJTi…`, as kubeconfig `client-key-data:` and a
-  Kubernetes secret's `tls.key:` hold it) is a hit whatever its length: the start of the token, at
-  most 80 characters, is decoded to read its label.
+- **Certificates and public keys**: the body of a PEM block of public material (`CERTIFICATE`,
+  `TRUSTED CERTIFICATE`, `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST`,
+  `PUBLIC KEY`, `RSA PUBLIC KEY`, `PGP PUBLIC KEY BLOCK`, `PKCS7`, `CMS`, `PGP SIGNATURE`,
+  `SSH2 PUBLIC KEY`), through its matching `-----END` line, also inside a JSON string with `\n`
+  line ends; base64 of such a block (kubeconfig `client-certificate-data:`, a Kubernetes secret's
+  `tls.crt:`); and SSH public keys (`ssh-ed25519 AAAA…`, `ssh-rsa AAAA…`, `ecdsa-sha2-… AAAA…`).
+  A block of any other label (`EC PARAMETERS`, `ENCRYPTED`, `OPENSSH KEY`, `PGP MESSAGE`, a
+  custom one) is read line by line, and so is a public one with no matching `-----END` line or with
+  a line in its body that is no base64: a cut-off certificate hides nothing after it. A private key
+  block that the `private-key-block` detector finds is skipped here too, so it takes one hit, not
+  one per line; any other private key (`PGP PRIVATE KEY BLOCK`, a key in a JSON string) is read
+  line by line. **Base64 of PEM text with a private key** (as kubeconfig `client-key-data:` and a
+  Kubernetes secret's `tls.key:` or `tls.pem:` hold it) is a hit whatever its length, wherever the
+  key is in it: after a certificate, after `EC PARAMETERS` (`openssl ecparam -genkey`) or after
+  `Bag Attributes` (`openssl pkcs12 -nodes`). A token that starts with `LS0tLS1CRUdJTi`
+  (`-----BEGIN`) or is over 512 bytes is decoded while it decodes to text, at most 64 KiB, and
+  searched for `PRIVATE KEY-----`.
 - **URLs**: the host and path of a URL (`scheme://` up to `?` or `#`) are skipped, as they are full
   of IDs, but for a Telegram bot token in the path (`/bot<digits>:<token>`, redacted whole). Every
   query and fragment value is read like any other word, so `sig=` (an Azure SAS), `key=`, `code=`
   and any other parameter are checked; a value with percent escapes is decoded first and redacted
   whole. The context detectors also read a URL's user info (`https://user:<password>@host`) and
   keys with a secret-like name (`?access_token=…`, `?api_key=…`). Text glued to a URL (`X=…#https://…`)
-  is read as usual.
+  is read as usual. A placeholder in a URL leaves the rest of it read as before, so redacting
+  twice changes nothing.
 - **Names**: words joined by `-`, `_` or `/`, each in one case or capitalized, short and wordy
   (`iPad`, `macOS`), or in camel case (`v0-rust-Linux-x64-0a1b2c3d`, `AR_x86_64_pc_windows_msvc`,
   `/api/v1/repos/OWNER/NAME`, `iPad-Pro-13-inch-M5-16GB`); tokens whose letters and digits are at
@@ -271,7 +279,10 @@ test; each can also hide a secret of the same shape, which is the price:
   consecutive characters (`ABC…XYZabc…xyz0123…`).
 - **GitHub node IDs** (`PR_kwDO…`, `PRRT_kwDO…`, `R_kgDO…`), **a provider key prefix on its own**
   (`pypi-AgEIcHlwaS5vcmc`, as in the table above), **Android app directories**
-  (`/data/app/~~…==/<package>-…==/`) and **Swift mangled symbols** (`$s10Foundation…`, `_TtC…`).
+  (`/data/app/~~…==/<package>-…==/`) and **Swift mangled symbols** (`$s10Foundation…`, `_TtC…`):
+  a whole word that starts with `$s`, `$S`, `_$s`, `_T0` or `_Tt` and holds only letters, digits,
+  `_` and `$`, so `$STORE=<token>` is read. A token of letters and digits alone after such a prefix
+  (`_Tt<token>`) is still missed.
 
 **Passwords**: a generated password is caught when it is long enough and its symbols do not cut it
 apart. Measured on 10 000 random passwords of 16 to 32 characters per set (any finding / the whole
@@ -287,5 +298,5 @@ of JSON that is no JWT (`eyJ…` with no dots), both flagged. Issue #28 adds tot
 rules end (`judge` in `src/entropy.rs`). The false-positive rate on the evaluation corpus is to be
 recorded once that corpus lands.
 
-Scanning is linear in the input, base64 PEM decoding included (a bounded prefix per token); a test
+Scanning is linear in the input, base64 PEM decoding included (at most 64 KiB per token); a test
 scans 1, 2 and 4 MiB of adversarial inputs under a time cap a quadratic scan cannot meet.
