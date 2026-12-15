@@ -92,6 +92,12 @@ pub(crate) fn write_stdout(bytes: &[u8]) -> Result<(), String> {
     stdout.write_all(bytes).and_then(|()| stdout.flush()).map_err(|e| format!("erk: stdout: {e}"))
 }
 
+/// Writes `bytes` to stderr.
+pub(crate) fn write_stderr(bytes: &[u8]) -> Result<(), String> {
+    let mut stderr = std::io::stderr().lock();
+    stderr.write_all(bytes).and_then(|()| stderr.flush()).map_err(|e| format!("erk: stderr: {e}"))
+}
+
 /// The fixed-shape JSON summary both commands print with `--json`:
 /// `{"source":...,"findings":[{"kind":...,"placeholder":...,"start":...,"end":...}],"count":N}`
 /// with byte offsets from each finding. A known-secret finding adds `"label":"..."`, escaped and
@@ -128,7 +134,7 @@ pub(crate) fn json_summary(source: Option<&str>, report: &Report) -> String {
     out
 }
 
-fn escape_json(out: &mut String, text: &str) {
+pub(crate) fn escape_json(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),

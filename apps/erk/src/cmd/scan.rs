@@ -10,6 +10,15 @@ pub(crate) struct Args {
     /// Print a JSON summary instead of one line per finding.
     #[arg(long)]
     pub(crate) json: bool,
+    /// Scan JSON Lines (a Claude Code transcript) line by line and field by field.
+    ///
+    /// Each non-blank line must be one valid JSON value; every string value and object key is
+    /// scanned and each hit is reported by line and field path (for example
+    /// `message.content[0].text`). All lines are parsed and scanned before anything is written, and
+    /// an invalid line exits 2 naming only the input path and line. With `--json`, findings carry
+    /// `line` and `field` instead of `start` and `end`.
+    #[arg(long)]
+    pub(crate) transcript: bool,
     /// Directory holding the known-secret store (`known.json`) and its key (`key`).
     ///
     /// Defaults to `$XDG_DATA_HOME/erk`, else `$HOME/.local/share/erk` on Unix or
@@ -32,6 +41,18 @@ pub(crate) fn run(args: Args) -> u8 {
 
 fn run_inner(args: &Args) -> Result<u8, String> {
     let state_dir = super::known::resolve_optional_state_dir(args.state_dir.as_deref())?;
+    if args.transcript {
+        let outcome = super::transcript::process(args.file.as_deref(), state_dir.as_deref())?;
+        if args.json {
+            let mut out = super::transcript::json_summary(outcome.source.as_deref(), &outcome.hits);
+            out.push('\n');
+            super::io::write_stdout(out.as_bytes())?;
+        } else if !outcome.hits.is_empty() {
+            let report = super::transcript::plain_report(outcome.source.as_deref(), &outcome.hits);
+            super::io::write_stdout(report.as_bytes())?;
+        }
+        return Ok(u8::from(!outcome.hits.is_empty()));
+    }
     let (source, input) = super::io::read_input(args.file.as_deref())?;
     let scan = super::io::scan(&input, state_dir.as_deref())?;
     if args.json {

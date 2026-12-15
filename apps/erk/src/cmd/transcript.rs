@@ -1,0 +1,298 @@
+//! `--transcript` support for `scan` and `redact`: JSON Lines transcripts.
+//!
+//! Each non-blank line is one JSON value; any value shape is accepted and scanned recursively.
+//! Every JSON string value and object key is scanned after JSON decoding, so `\u` escapes cannot
+//! hide a secret, with the run's scanner (built-in detectors plus enrolled known secrets from
+//! `--state-dir`). A redacted object key that collides with another key gets a numeric suffix
+//! (`#2`, `#3`) so no field is dropped. Numbers, booleans, nulls, arrays and objects keep their
+//! structure; a line with a hit is re-serialized as compact valid JSON, while a clean line (and
+//! every blank line) is written back byte-for-byte.
+//!
+//! Every hit is reported by 1-based line number and field path: object keys joined by `.` and array
+//! indexes as `[i]` (for example `message.content[0].text` or `toolUseResult.stdout`), `$` for a
+//! root-level string, and the redacted key name when the hit is in an object key. All lines are
+//! parsed and scanned before any output is written; an invalid JSON or UTF-8 line fails closed with
+//! exit 2 and a message that names only the input path and line number, never the content.
+//!
+//! erk is a best effort, not a guarantee: a secret no detector knows passes through unseen.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+use std::fmt::Write as _;
+use std::path::Path;
+
+use erk_scan::{Kind, Scanner};
+use serde_json::{Map, Value};
+
+use super::io::{escape_json, read_input, scanner};
+
+/// One transcript hit: where it was (line and field path) and what the scanner reported, never the
+/// secret.
+pub(crate) struct Hit {
+    line: usize,
+    field: String,
+    kind: Kind,
+    placeholder: String,
+    label: Option<String>,
+}
+
+/// The whole transcript processed before anything is written: the redacted bytes (exactly the
+/// input when clean), its hits in traversal order, and the source label (`None` for stdin).
+pub(crate) struct Outcome {
+    pub(crate) redacted: Vec<u8>,
+    pub(crate) hits: Vec<Hit>,
+    pub(crate) source: Option<String>,
+}
+
+/// Reads JSON Lines from `file` (or stdin), scans every line and returns the redacted transcript
+/// and its hits. Fails closed on any read, store, parse, UTF-8 or scan error, before any output.
+pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome, String> {
+    let (source, input) = read_input(file)?;
+    let scanner = scanner(state_dir)?;
+    let source_label = source.as_deref().unwrap_or("-");
+    let limit = scanner.limits().max_input_bytes;
+    if input.len() > limit {
+        return Err(format!("erk: {source_label}: input is {} bytes, over the scan limit of {limit} bytes", input.len()));
+    }
+    let max_hits = scanner.limits().max_hits;
+    let mut redacted = Vec::with_capacity(input.len());
+    let mut hits = Vec::new();
+    for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
+        let (content, ending) = split_ending(chunk);
+        if content.iter().all(u8::is_ascii_whitespace) {
+            redacted.extend_from_slice(chunk);
+            continue;
+        }
+        let text = std::str::from_utf8(content).map_err(|_| format!("erk: {source_label}: line {line}: invalid UTF-8"))?;
+        let value: Value = serde_json::from_str(text).map_err(|_| format!("erk: {source_label}: line {line}: invalid JSON"))?;
+        let before = hits.len();
+        let result =
+            process_value(&value, &scanner, line, "$", &mut hits).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
+        if hits.len() > max_hits {
+            return Err(format!("erk: {source_label}: line {line}: detectors reported more than {max_hits} hits, over the scan limit"));
+        }
+        if hits.len() == before {
+            redacted.extend_from_slice(chunk);
+        } else {
+            let line_json =
+                serde_json::to_string(&result).map_err(|err| format!("erk: {source_label}: line {line}: output JSON: {err}"))?;
+            redacted.extend_from_slice(line_json.as_bytes());
+            redacted.extend_from_slice(ending);
+        }
+    }
+    Ok(Outcome { redacted, hits, source })
+}
+
+/// Splits a line chunk into its content and its original terminator (`\n`, `\r\n` or empty for a
+/// final line without a newline).
+fn split_ending(chunk: &[u8]) -> (&[u8], &[u8]) {
+    match chunk.strip_suffix(b"\n") {
+        Some(without_lf) => match without_lf.strip_suffix(b"\r") {
+            Some(without_cr) => (without_cr, &chunk[without_cr.len()..]),
+            None => (without_lf, &chunk[without_lf.len()..]),
+        },
+        None => (chunk, &chunk[chunk.len()..]),
+    }
+}
+
+/// One finding from scanning a single string, owned so its field path can be attached after a key
+/// is made unique.
+struct OwnedFinding {
+    kind: Kind,
+    placeholder: String,
+    label: Option<String>,
+}
+
+fn scan_text(text: &str, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>), String> {
+    let scan = scanner.scan(text.as_bytes()).map_err(|err| err.to_string())?;
+    let findings = scan
+        .report
+        .findings()
+        .iter()
+        .map(|finding| OwnedFinding {
+            kind: finding.kind(),
+            placeholder: finding.placeholder().as_str().to_owned(),
+            label: finding.label().map(str::to_owned),
+        })
+        .collect();
+    if scan.report.is_empty() {
+        return Ok((text.to_owned(), findings));
+    }
+    let redacted = String::from_utf8(scan.redacted).map_err(|_| "redacted string is not valid UTF-8".to_owned())?;
+    Ok((redacted, findings))
+}
+
+fn record_findings(findings: Vec<OwnedFinding>, line: usize, field: &str, hits: &mut Vec<Hit>) {
+    for finding in findings {
+        hits.push(Hit { line, field: field.to_owned(), kind: finding.kind, placeholder: finding.placeholder, label: finding.label });
+    }
+}
+
+/// Redacts one JSON value recursively: strings are scanned, object keys are scanned and made
+/// unique, arrays keep their order, and numbers, booleans and null pass through unchanged.
+fn process_value(value: &Value, scanner: &Scanner, line: usize, path: &str, hits: &mut Vec<Hit>) -> Result<Value, String> {
+    Ok(match value {
+        Value::String(text) => {
+            let (redacted, findings) = scan_text(text, scanner)?;
+            record_findings(findings, line, path, hits);
+            Value::String(redacted)
+        }
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                let child = array_child(path, index);
+                out.push(process_value(item, scanner, line, &child, hits)?);
+            }
+            Value::Array(out)
+        }
+        Value::Object(map) => Value::Object(process_object(map, scanner, line, path, hits)?),
+        other => other.clone(),
+    })
+}
+
+fn process_object(
+    map: &Map<String, Value>,
+    scanner: &Scanner,
+    line: usize,
+    path: &str,
+    hits: &mut Vec<Hit>,
+) -> Result<Map<String, Value>, String> {
+    let mut out = Map::new();
+    for (key, value) in map {
+        let (redacted_key, key_findings) = scan_text(key, scanner)?;
+        let unique = unique_key(&out, redacted_key);
+        let field = object_child(path, &unique);
+        record_findings(key_findings, line, &field, hits);
+        let redacted_value = process_value(value, scanner, line, &field, hits)?;
+        out.insert(unique, redacted_value);
+    }
+    Ok(out)
+}
+
+fn object_child(parent: &str, key: &str) -> String {
+    if parent == "$" { key.to_owned() } else { format!("{parent}.{key}") }
+}
+
+fn array_child(parent: &str, index: usize) -> String {
+    if parent == "$" { format!("[{index}]") } else { format!("{parent}[{index}]") }
+}
+
+/// `key` unless `out` already has it: then `key#2`, `key#3`, ... so a redacted key never overwrites
+/// another field.
+fn unique_key(out: &Map<String, Value>, key: String) -> String {
+    if !out.contains_key(&key) {
+        return key;
+    }
+    let mut n = 2usize;
+    loop {
+        let candidate = format!("{key}#{n}");
+        if !out.contains_key(&candidate) {
+            return candidate;
+        }
+        let Some(next) = n.checked_add(1) else {
+            return format!("{key}#{n}");
+        };
+        n = next;
+    }
+}
+
+/// Plain report lines, one per hit: `source:line:field kind placeholder`, plus
+/// ` label <label>` for a known hit. The source is `-` for stdin; a field path may contain spaces
+/// or colons (JSON keys can), so the kind and placeholder are the final tokens. Never a secret.
+pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
+    let source_label = source.unwrap_or("-");
+    let mut out = String::new();
+    for hit in hits {
+        let _ = write!(out, "{source_label}:{}:{} {} {}", hit.line, hit.field, hit.kind, hit.placeholder);
+        if let Some(label) = &hit.label {
+            out.push_str(" label ");
+            out.push_str(label);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The `--json` summary: `{"source":...,"findings":[{"line":...,"field":...,"kind":...,
+/// "placeholder":...}],"count":N}`, with `"label":"..."` after `placeholder` for a known hit only.
+/// Every string is escaped; no secret can appear. `source` is `null` for stdin.
+pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
+    let mut out = String::from("{\"source\":");
+    match source {
+        Some(source) => {
+            out.push('"');
+            escape_json(&mut out, source);
+            out.push('"');
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"findings\":[");
+    for (i, hit) in hits.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"line\":{},\"field\":\"", hit.line);
+        escape_json(&mut out, &hit.field);
+        out.push_str("\",\"kind\":\"");
+        escape_json(&mut out, &hit.kind.to_string());
+        out.push_str("\",\"placeholder\":\"");
+        escape_json(&mut out, &hit.placeholder);
+        if let Some(label) = &hit.label {
+            out.push_str("\",\"label\":\"");
+            escape_json(&mut out, label);
+        }
+        out.push_str("\"}");
+    }
+    let _ = write!(out, "],\"count\":{}}}", hits.len());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_join_keys_with_dots_and_indexes_with_brackets() {
+        assert_eq!(object_child("$", "message"), "message");
+        assert_eq!(object_child("message", "role"), "message.role");
+        assert_eq!(array_child("$", 0), "[0]");
+        assert_eq!(array_child("message.content", 2), "message.content[2]");
+    }
+
+    #[test]
+    fn unique_key_appends_a_counter_on_collision() {
+        let mut map = Map::new();
+        map.insert("x".to_owned(), Value::Null);
+        assert_eq!(unique_key(&map, "x".to_owned()), "x#2");
+        assert_eq!(unique_key(&map, "y".to_owned()), "y");
+        map.insert("x#2".to_owned(), Value::Null);
+        assert_eq!(unique_key(&map, "x".to_owned()), "x#3");
+    }
+
+    #[test]
+    fn split_ending_keeps_lf_crlf_and_missing_newline() {
+        assert_eq!(split_ending(b"abc\n"), (&b"abc"[..], &b"\n"[..]));
+        assert_eq!(split_ending(b"abc\r\n"), (&b"abc"[..], &b"\r\n"[..]));
+        assert_eq!(split_ending(b"abc"), (&b"abc"[..], &b""[..]));
+        assert_eq!(split_ending(b"\n"), (&b""[..], &b"\n"[..]));
+    }
+
+    #[test]
+    fn a_redacted_key_that_collides_gets_a_suffix_and_keeps_both_fields() {
+        let value = format!("ghp_{}", "aB3".repeat(12));
+        let scanner = Scanner::default();
+        let (placeholder, findings) = scan_text(&value, &scanner).expect("scan value");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind.to_string(), "github-pat");
+        let mut map = Map::new();
+        map.insert(placeholder.clone(), Value::String("literal".to_owned()));
+        map.insert(value, Value::String("secret-value".to_owned()));
+        let mut hits = Vec::new();
+        let out = process_object(&map, &scanner, 1, "$", &mut hits).expect("process object");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.get(&placeholder), Some(&Value::String("literal".to_owned())));
+        assert_eq!(out.get(&format!("{placeholder}#2")), Some(&Value::String("secret-value".to_owned())));
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].field, format!("{placeholder}#2"));
+    }
+}
