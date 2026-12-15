@@ -333,7 +333,8 @@ memory. Low-disk mode builds without incremental output or debuginfo, runs fewer
 free disk before a build starts. In a 4 GiB, 4 CPU, 10 GB box, `scripts/check.sh` passes from a
 fresh clone with no manual cleanup.
 
-Switch it on with `ERK_LOW_DISK=1`. Without the variable, `scripts/low-disk.sh` switches it on by
+Switch it on with `ERK_LOW_DISK=1`. Without the variable, `scripts/ci/ci-setup.sh host --prefix ERK_` (the
+pinned ci-setup binary, `ci/tools.txt`) switches it on by
 itself when the disk holding `target/` has less than 20 GB free (`ERK_LOW_DISK_FREE_GB`) or the
 host has less than 8 GB of RAM (`ERK_LOW_DISK_RAM_GB`); `ERK_LOW_DISK=0` keeps it off. In a
 container, RAM is its cgroup's memory limit when that is lower than the host's. In the mode:
@@ -350,10 +351,10 @@ container, RAM is its cgroup's memory limit when that is lower than the host's. 
 ```bash
 scripts/check.sh                       # fmt check, clippy, deny, tests, in the mode when it applies
 scripts/check.sh --no-test             # without the tests
-scripts/low-disk.sh status             # whether the mode is on, and why
-eval "$(scripts/low-disk.sh env)"      # the mode's variables in this shell, for plain cargo
-scripts/low-disk.sh preflight [GB]     # just the free-disk check
-scripts/low-disk.sh prune              # just the pruning
+scripts/ci/ci-setup.sh host --prefix ERK_ status      # whether the mode is on, and why
+eval "$(scripts/ci/ci-setup.sh host --prefix ERK_ env)" # the mode's variables in this shell, for plain cargo
+scripts/ci/ci-setup.sh host --prefix ERK_ preflight [GB] # just the free-disk check
+scripts/ci/ci-setup.sh host --prefix ERK_ prune       # just the pruning
 ```
 
 `scripts/cloud-env-setup.sh` switches the mode on for the VM it sets up when it applies: it
