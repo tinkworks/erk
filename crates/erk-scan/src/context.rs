@@ -15,12 +15,14 @@
 //! - [`headers`] finds HTTP header names and reads the value after the colon.
 //! - [`urls`] finds `scheme://user:password@host` and takes the password.
 //!
-//! False positives are held down by (all in `README.md`): the key's last word must be a secret word
-//! (`password_hint`, `passwordless`, `token_count`, `max_tokens` and `eos_token` are not secret
-//! keys); placeholders, references and empty values are no hit ([`is_placeholder`]); an unquoted
-//! value that is a call or an index (`getpass()`, `env["X"]`) or names the key again
-//! (`args.password`) is code, no hit; an unquoted value after `key:` with more words after it on
-//! the line is prose, no hit.
+//! When in doubt a value is redacted: a leaked secret is worse than an over-redacted value. False
+//! positives are held down only by rules that cannot hide a real secret (all in `README.md`): the
+//! key's last word must be a secret word (`password_hint`, `passwordless`, `token_count`,
+//! `max_tokens` and `eos_token` are not secret keys); placeholders, references and empty values are
+//! no hit, each only as the whole value ([`is_placeholder`]); an unquoted value made only of names,
+//! dots and brackets that is a call, an index or a field of the key's own name is code, no hit
+//! ([`is_code`]); an unquoted value after `key:` with more words after it on the line is prose, no
+//! hit.
 //!
 //! Scanning is linear: every engine moves forward only, resumes after each value it read, and the
 //! longest search (a quoted value that may span lines) ends at the next quote of its kind, which
@@ -56,7 +58,8 @@ kinds! {
 }
 
 /// Every context detector. Headers and URLs come before the assignments, so where both find the
-/// same value the more specific kind names the finding.
+/// same range the more specific kind names the finding. Where hits overlap but start at different
+/// bytes, the scan merges them into their union, named by the hit that starts first.
 pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
     vec![
         Box::new(Header(HeaderKind::Authorization)),
@@ -149,10 +152,19 @@ fn after_escape(input: &[u8], start: usize, end: usize) -> usize {
 /// A value's range when it is a hit, and where scanning resumes.
 type Value = (Option<Range<usize>>, usize);
 
+/// Whether a value is read where `$NAME` is expanded: a shell or `.env` value, unquoted or in
+/// double quotes. Elsewhere (JSON, YAML, a header, a generic `key=value`) a leading `$` is part of
+/// the value: `"$ecretP4ss"` is a secret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Interp {
+    Shell,
+    Literal,
+}
+
 /// `range` if it holds a value worth redacting: not empty and not a placeholder.
-fn accept(input: &[u8], range: Range<usize>) -> Option<Range<usize>> {
+fn accept(input: &[u8], range: Range<usize>, interp: Interp) -> Option<Range<usize>> {
     let value = input.get(range.clone())?;
-    (!value.is_empty() && !is_placeholder(value)).then_some(range)
+    (!value.is_empty() && !is_placeholder(value, interp)).then_some(range)
 }
 
 /// Values that stand for a secret rather than being one.
@@ -179,24 +191,80 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"~",
 ];
 
-/// True for a value that is a placeholder, a reference to a secret kept elsewhere, or a mask, not a
-/// secret: one of [`PLACEHOLDER_WORDS`] (any case); erk's own `[ERK:…]` (so redacting twice changes
-/// nothing); a variable (`$NAME`, `${NAME}`, `$(cmd)`); a template (`{{ x }}`, `{% x %}`, `%(x)s`,
-/// `%s`, `#{x}`, `<%= x %>`); a whole value in angle brackets (`<password>`); `your_…`/`your-…`; or
-/// one repeated mask character (`****`, `xxxx`, `....`).
-fn is_placeholder(value: &[u8]) -> bool {
+/// True for a whole value that is a placeholder, a reference to a secret kept elsewhere, or a mask,
+/// not a secret. Each form must be the whole value, so a secret after it (`${X}hunter2`,
+/// `[ERK:x]hunter2`) is still a hit:
+///
+/// - one of [`PLACEHOLDER_WORDS`] (any case);
+/// - erk's own `[ERK:<kind>]`, so redacting twice changes nothing;
+/// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere (a default after `:-` may be a secret, so it is
+///   a hit);
+/// - in shell and `.env` values only ([`Interp::Shell`]): `$NAME`, `$(command)` and a backtick
+///   command;
+/// - a template: `{{ x }}`, `{% x %}`, `<%= x %>`, `#{x}`, `%(x)s`, `%s`;
+/// - a value in angle brackets with none inside (`<password>`);
+/// - `your_…`/`your-…`;
+/// - one mask character repeated (`****`, `xxxx`, `....`).
+fn is_placeholder(value: &[u8], interp: Interp) -> bool {
     let lower = value.to_ascii_lowercase();
-    let (first, second) = (lower.first().copied(), lower.get(1).copied());
+    let first = lower.first().copied();
+    let inner = lower.get(1..lower.len().saturating_sub(1)).unwrap_or_default();
     PLACEHOLDER_WORDS.contains(&lower.as_slice())
         || lower.is_empty()
-        || value.starts_with(b"[ERK:")
-        || (first == Some(b'$') && second.is_some_and(|b| b == b'{' || b == b'(' || b == b'_' || b.is_ascii_alphabetic()))
-        || [b"{{".as_slice(), b"{%", b"%(", b"#{", b"<%"].iter().any(|p| lower.starts_with(p))
+        || is_erk_placeholder(value)
+        || is_braced_reference(value)
+        || (interp == Interp::Shell && is_shell_expansion(value))
+        || is_template(value)
         || lower == b"%s"
-        || (lower.len() >= 2 && first == Some(b'<') && lower.last() == Some(&b'>'))
+        || (lower.len() >= 2 && first == Some(b'<') && lower.last() == Some(&b'>') && !inner.iter().any(|&b| b == b'<' || b == b'>'))
         || lower.starts_with(b"your_")
         || lower.starts_with(b"your-")
         || first.is_some_and(|f| b"*x.#".contains(&f) && lower.iter().all(|&b| b == f))
+}
+
+/// `[ERK:<kind>]`, the whole value.
+fn is_erk_placeholder(value: &[u8]) -> bool {
+    value
+        .strip_prefix(b"[ERK:")
+        .and_then(|rest| rest.strip_suffix(b"]"))
+        .is_some_and(|kind| !kind.is_empty() && kind.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'))
+}
+
+/// A name of a variable: a letter or `_`, then letters, digits and `_` (and `.` when `dots`).
+fn is_name(name: &[u8], dots: bool) -> bool {
+    name.first().is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_')
+        && name.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || (dots && b == b'.'))
+}
+
+/// `${NAME}`, `${NAME:-}` or `${NAME-}`: a reference with no default that could be a secret.
+fn is_braced_reference(value: &[u8]) -> bool {
+    let Some(body) = value.strip_prefix(b"${").and_then(|r| r.strip_suffix(b"}")) else { return false };
+    let name = body.strip_suffix(b":-").or_else(|| body.strip_suffix(b"-")).unwrap_or(body);
+    is_name(name, true)
+}
+
+/// `$NAME`, `$(command)` or `` `command` ``: what a shell expands.
+fn is_shell_expansion(value: &[u8]) -> bool {
+    value.strip_prefix(b"$").is_some_and(|name| is_name(name, false))
+        || (value.starts_with(b"$(") && value.ends_with(b")"))
+        || (value.len() >= 2 && value.starts_with(b"`") && value.ends_with(b"`"))
+}
+
+/// Template openers and their closers; a value that is one template is a placeholder.
+const TEMPLATES: &[(&[u8], &[u8])] = &[(b"{{", b"}}"), (b"{%", b"%}"), (b"<%", b"%>"), (b"#{", b"}")];
+
+/// A whole value that is one template: `{{ x }}`, `{% x %}`, `<%= x %>`, `#{x}`, `%(x)s`.
+fn is_template(value: &[u8]) -> bool {
+    let closes_at_end = TEMPLATES.iter().any(|(open, close)| {
+        value.starts_with(open)
+            && value.get(open.len()..).and_then(|rest| rest.windows(close.len()).position(|w| w == *close))
+                == value.len().checked_sub(open.len().saturating_add(close.len()))
+    });
+    let printf = value
+        .strip_prefix(b"%(")
+        .and_then(|r| r.split_last())
+        .is_some_and(|(&conv, body)| conv.is_ascii_alphabetic() && body.strip_suffix(b")").is_some_and(|name| is_name(name, true)));
+    closes_at_end || printf
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -210,8 +278,9 @@ struct KeyInfo {
     secret: bool,
     /// The key is `password`, `passwd` or `pwd`: a password in a connection string.
     dsn_password: bool,
-    /// The key's last word, lowercase.
-    last: String,
+    /// The key's last part after a `.` or `-` (`password` in `spring.datasource.password`), as
+    /// written: code that reads the value from a field of that name ends in it (`args.password`).
+    field: Vec<u8>,
 }
 
 /// Last words that are secret by themselves.
@@ -223,7 +292,7 @@ const SECRET_AFTER_A_WORD: &[&str] = &["pass", "pwd"];
 const KEY_QUALIFIERS: &[&str] =
     &["access", "account", "api", "app", "auth", "client", "encryption", "master", "private", "secret", "signing"];
 /// One-word keys ending like a secret word: `PGPASSWORD`, `clientsecret`, `apikey`, `authtoken`.
-const SECRET_SUFFIXES: &[&str] = &["accesskey", "apikey", "passwd", "password", "privatekey", "secret", "secretkey", "token"];
+const SECRET_SUFFIXES: &[&str] = &["accesskey", "apikey", "passphrase", "passwd", "password", "privatekey", "secret", "secretkey", "token"];
 /// Words before `token` that make it no secret: pagination cursors, cancellation, tokenizer
 /// configuration (`eos_token: "</s>"`) and counts.
 const NOT_SECRET_TOKENS: &[&str] = &[
@@ -309,7 +378,19 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
         SECRET_SUFFIXES.iter().any(|s| last.len() > s.len() && last.ends_with(s))
             && !NOT_SECRET_TOKENS.iter().any(|p| last.strip_suffix("token") == Some(p))
     };
-    (secret || dsn_password).then(|| KeyInfo { secret, dsn_password, last: last.to_owned() })
+    // Camel case splits a word written in mixed case (`PassWord` → `pass`, `word`). When the last
+    // word decided nothing, the last run of letters and digits decides, in any case: `PassWord`,
+    // `userPassWord`, `PassPhrase`. A last word that is itself a secret word (`maxToken`,
+    // `nextPageToken`) was decided above.
+    let decided = SECRET_WORDS.contains(&last) || SECRET_AFTER_A_WORD.contains(&last) || last == "key";
+    let run = lower.rsplit(|b| !b.is_ascii_alphanumeric()).next().unwrap_or_default();
+    let run = std::str::from_utf8(run).unwrap_or_default();
+    let mixed = !decided
+        && (SECRET_WORDS.contains(&run) || SECRET_SUFFIXES.iter().any(|s| run.ends_with(s)))
+        && !NOT_SECRET_TOKENS.iter().any(|p| run.strip_suffix("token") == Some(p));
+    let secret = secret || mixed;
+    let field = key.rsplit(|&b| b == b'.' || b == b'-').next().unwrap_or_default().to_vec();
+    (secret || dsn_password).then_some(KeyInfo { secret, dsn_password, field })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -463,11 +544,11 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         if !info.secret {
             return None;
         }
-        let (_, after) = separator(input, skip_blank(input, end.saturating_add(1)))?;
+        let (sep, after) = separator(input, skip_blank(input, end.saturating_add(1)))?;
         let v = skip(input, after, |b| b.is_ascii_whitespace());
         let (value, resume) = match get(input, v) {
-            Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`'),
-            _ => (None, after),
+            Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
+            _ => quoted_key_unquoted_value(input, start.saturating_sub(1), sep, after, info),
         };
         return Some(Found { syntax: Syntax::Json, value, resume });
     }
@@ -497,9 +578,9 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     }
     let p = skip_blank(input, end);
     let (sep, after) = separator(input, p)?;
-    // After a bare `=` the value starts at once: `password= user=bob` has an empty password. After
-    // a spaced one (`password = x`) or a colon, blanks come first.
-    let v = if p > end || sep == Sep::Colon { skip_blank(input, after) } else { after };
+    // Blanks after the separator are skipped, `=` included: `.properties`, INI and libpq trim them
+    // (`password= hunter2` holds `hunter2`).
+    let v = skip_blank(input, after);
     if sep == Sep::Equals && info.dsn_password && lines.is_dsn(input, start) {
         let (value, resume) = dsn_value(input, v);
         return Some(Found { syntax: Syntax::Dsn, value, resume });
@@ -516,8 +597,44 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     if sep == Sep::Colon && !get(input, after).is_some_and(|b| is_blank(b) || QUOTES.contains(&b)) {
         return None;
     }
-    let (value, resume) = generic_value(input, v, sep, &info.last);
+    let (value, resume) = generic_value(input, v, sep, &info.field);
     Some(Found { syntax: Syntax::Generic, value, resume })
+}
+
+/// An unquoted value after a quoted key whose opening quote is at `quote`. At the start of a line
+/// after `: ` (YAML, or pretty-printed JSON) it is a block scalar or the rest of the line before a
+/// ` #` comment and a trailing `,`; elsewhere (`{"password": x}`) it is read as a generic value.
+/// Objects, arrays and aliases are no hit; numbers are.
+fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize, info: &KeyInfo) -> Value {
+    let v = skip_blank(input, after);
+    let column = match lead(input, quote) {
+        Lead::LineStart { column } | Lead::ListItem { column } => Some(column),
+        Lead::Export | Lead::Other => None,
+    };
+    let line_start = column.is_some();
+    match get(input, v) {
+        None | Some(b'\r' | b'\n' | b'{' | b'[' | b'*') => return (None, v),
+        Some(b'|' | b'>') if line_start => {
+            if let Some(found) = block_scalar(input, v, column.unwrap_or_default()) {
+                return found;
+            }
+        }
+        _ => {}
+    }
+    if line_start && sep == Sep::Colon {
+        let end = line_end(input, v);
+        let line = input.get(v..end).unwrap_or_default();
+        let comment = line.windows(2).position(|w| matches!(w, [b' ' | b'\t', b'#'])).map_or(end, |c| v.saturating_add(c));
+        let mut range = trim_end(input, v..comment);
+        if range.end > range.start && before(input, range.end) == Some(b',') {
+            range = trim_end(input, range.start..range.end.saturating_sub(1));
+        }
+        let code = is_code(input, range.clone(), &info.field);
+        return (if code { None } else { accept(input, range, Interp::Literal) }, end);
+    }
+    let end = generic_end(input, v);
+    let code = is_code(input, v..end, &info.field);
+    (if code { None } else { accept(input, v..end, Interp::Literal) }, end)
 }
 
 /// How a quoted value escapes its quote.
@@ -527,6 +644,8 @@ enum Escape {
     Backslash,
     /// `''`: YAML single quotes.
     Doubling,
+    /// Either: connection strings (libpq `\'`, ADO.NET `""`).
+    Both,
     /// None: shell single quotes.
     None,
 }
@@ -545,17 +664,19 @@ fn quoted(input: &[u8], open: usize, escape: Escape, multiline: bool) -> Quoted 
     let quote = get(input, open).unwrap_or(b'"');
     let first = open.saturating_add(1);
     let limit = first.saturating_add(MAX_QUOTED).min(input.len());
+    let doubling = matches!(escape, Escape::Doubling | Escape::Both);
+    let backslash = matches!(escape, Escape::Backslash | Escape::Both);
     let mut at = first;
     while at < limit {
         match get(input, at) {
             Some(b) if b == quote => {
-                if escape == Escape::Doubling && get(input, at.saturating_add(1)) == Some(quote) {
+                if doubling && get(input, at.saturating_add(1)) == Some(quote) {
                     at = at.saturating_add(2);
                     continue;
                 }
                 return Quoted { inner: first..at, end: at.saturating_add(1), closed: true };
             }
-            Some(b'\\') if escape == Escape::Backslash => at = at.saturating_add(2),
+            Some(b'\\') if backslash => at = at.saturating_add(2),
             Some(b'\n') if !multiline => break,
             _ => at = at.saturating_add(1),
         }
@@ -563,25 +684,27 @@ fn quoted(input: &[u8], open: usize, escape: Escape, multiline: bool) -> Quoted 
     Quoted { inner: first..at.min(input.len()), end: at.min(input.len()), closed: false }
 }
 
-/// A quoted value as a hit: the inside of the quotes or, with no closing quote (a line cut off), the
-/// rest of the line after the opening quote.
-fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool) -> Value {
+/// A quoted value as a hit: the inside of the quotes. With no closing quote (the text was cut off)
+/// it is the rest of the line after the opening quote, or, for a value that may span lines, the
+/// rest of the input.
+fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, interp: Interp) -> Value {
     let q = quoted(input, open, escape, multiline);
     if q.closed {
-        return (accept(input, q.inner), q.end);
+        return (accept(input, q.inner, interp), q.end);
     }
     let first = open.saturating_add(1);
-    let end = line_end(input, first);
-    (accept(input, trim_end(input, first..end)), end)
+    let end = if multiline { input.len() } else { line_end(input, first) };
+    (accept(input, trim_end(input, first..end), interp), end)
 }
 
 /// A string inside a JSON string, from `first` (after its escaped opening quote) to the next `\\"`
-/// that no inner backslash (`\\\\`) escapes. One line; with no closing `\\"` it is no hit.
+/// that no inner backslash (`\\\\`) escapes. One line; with no closing `\\"` (a log line cut off)
+/// it is the rest of the line.
 fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
     let mut at = first;
     while let Some(b) = get(input, at) {
         match (b, get(input, at.saturating_add(1))) {
-            (b'\\', Some(b'"')) => return (accept(input, first..at), at.saturating_add(2)),
+            (b'\\', Some(b'"')) => return (accept(input, first..at, Interp::Literal), at.saturating_add(2)),
             (b'\\', Some(b'\\')) => {
                 // A backslash of the inner string: the character after it is part of the value.
                 at = at.saturating_add(2);
@@ -592,17 +715,23 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
             _ => at = at.saturating_add(1),
         }
     }
-    (None, at.min(input.len()))
+    let end = at.min(input.len());
+    (accept(input, trim_end(input, first..end), Interp::Literal), end)
 }
 
-/// A shell or `.env` value: double quotes (backslash escapes, may span lines), single quotes (no
-/// escapes, may span lines), or a word that ends at an unescaped blank or line end; `\` at a line
-/// end continues the word on the next line. Backticks and `$(…)` run a command: no hit.
-fn env_value(input: &[u8], v: usize) -> Value {
+/// A shell or `.env` value after `=` at `after`. Blanks after the `=` are skipped (dotenv trims
+/// them); then double quotes (backslash escapes), single quotes (no escapes), both may span lines;
+/// or an unquoted value that runs, as in dotenv, to the line end or to a blank followed by `#` (a
+/// comment); `\` at a line end continues it on the next line. `#`, `;`, `&`, `|`, `<`, `>` and blanks
+/// inside are part of it: dotenv reads them literally, and where the line is a shell command
+/// (`PGPASSWORD=x psql`) redacting the rest of it hides only the command. `$NAME`, `${NAME}`, `$(…)`
+/// and backticks are expansions ([`Interp::Shell`]): no hit.
+fn env_value(input: &[u8], after: usize) -> Value {
+    let v = skip_blank(input, after);
     match get(input, v) {
-        Some(b'"') => quoted_value(input, v, Escape::Backslash, true),
-        Some(b'\'') => quoted_value(input, v, Escape::None, true),
-        Some(b'`' | b'#') => (None, v.saturating_add(1)),
+        Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Shell),
+        Some(b'\'') => quoted_value(input, v, Escape::None, true, Interp::Literal),
+        Some(b'#') if v > after => (None, line_end(input, v)),
         _ => {
             let mut at = v;
             while let Some(b) = get(input, at) {
@@ -611,15 +740,19 @@ fn env_value(input: &[u8], v: usize) -> Value {
                         let crlf = get(input, at.saturating_add(1)) == Some(b'\r') && get(input, at.saturating_add(2)) == Some(b'\n');
                         at = at.saturating_add(if crlf { 3 } else { 2 });
                     }
-                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b'`' => break,
+                    b'\r' | b'\n' => break,
+                    b' ' | b'\t' => {
+                        let next = skip_blank(input, at);
+                        if get(input, next) == Some(b'#') {
+                            break;
+                        }
+                        at = next;
+                    }
                     _ => at = at.saturating_add(1),
                 }
             }
             let end = at.min(input.len());
-            if get(input, v) == Some(b'$') && get(input, v.saturating_add(1)) == Some(b'(') {
-                return (None, end);
-            }
-            (accept(input, v..end), end)
+            (accept(input, trim_end(input, v..end), Interp::Shell), end)
         }
     }
 }
@@ -638,8 +771,8 @@ fn yaml_value(input: &[u8], after: usize, column: usize) -> Value {
     match get(input, v) {
         None | Some(b'\r' | b'\n' | b'#') => (None, v),
         Some(b'|' | b'>') => block_scalar(input, v, column).unwrap_or_else(|| yaml_plain(input, v)),
-        Some(b'"') => quoted_value(input, v, Escape::Backslash, true),
-        Some(b'\'') => quoted_value(input, v, Escape::Doubling, true),
+        Some(b'"') => quoted_value(input, v, Escape::Backslash, true, Interp::Literal),
+        Some(b'\'') => quoted_value(input, v, Escape::Doubling, true, Interp::Literal),
         Some(b'*' | b'{' | b'[') => (None, v.saturating_add(1)),
         Some(_) => yaml_plain(input, v),
     }
@@ -651,7 +784,7 @@ fn yaml_plain(input: &[u8], v: usize) -> Value {
     let comment = line.windows(2).position(|w| matches!(w, [b' ' | b'\t', b'#'])).map_or(end, |c| v.saturating_add(c));
     let range = trim_end(input, v..comment);
     let prose = input.get(range.clone()).is_some_and(|value| value.iter().any(|&b| is_blank(b)));
-    (if prose { None } else { accept(input, range) }, end)
+    (if prose { None } else { accept(input, range, Interp::Literal) }, end)
 }
 
 /// A block scalar whose `|` or `>` is at `v`: the lines after it that are blank or indented more
@@ -683,43 +816,179 @@ fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
         line = end.saturating_add(1);
     }
     Some(match first {
-        Some(first) => (accept(input, trim_end(input, first..last)), last),
+        Some(first) => (accept(input, trim_end(input, first..last), Interp::Literal), last),
         None => (None, header_end),
     })
 }
 
-/// A connection string value at `v`: quoted (backslash escapes, one line) or up to a blank, `;` or quote.
+/// A connection string value at `v`: in quotes (libpq `'…'` with `\'` and `\\`; ADO.NET `"…"` or
+/// `'…'` with the quote doubled), in ODBC braces (`{…}`, `}}` for a `}`), or a run up to a blank,
+/// `;` or quote in which a backslash escapes the next byte (libpq). A `\"` or `\n` ends the run: it is
+/// the escape of a string the connection string is inside of. Quotes and braces do not span lines;
+/// one not closed on its line is redacted to the line end.
 fn dsn_value(input: &[u8], v: usize) -> Value {
-    if let Some(b'\'' | b'"') = get(input, v) {
-        return quoted_value(input, v, Escape::Backslash, false);
+    match get(input, v) {
+        Some(b'\'' | b'"') => quoted_value(input, v, Escape::Both, false, Interp::Literal),
+        Some(b'{') => braced_value(input, v),
+        _ => {
+            let mut at = v;
+            while let Some(b) = get(input, at) {
+                match b {
+                    b'\\' => match get(input, at.saturating_add(1)) {
+                        None | Some(b'"' | b'n' | b'r' | b't' | b'\r' | b'\n') => break,
+                        Some(_) => at = at.saturating_add(2),
+                    },
+                    _ if b.is_ascii_whitespace() || b";\"'`".contains(&b) => break,
+                    _ => at = at.saturating_add(1),
+                }
+            }
+            let end = at.min(input.len());
+            (accept(input, v..end, Interp::Literal), end)
+        }
     }
-    let end = skip(input, v, |b| !b.is_ascii_whitespace() && !b";\"'`\\".contains(&b));
-    (accept(input, v..end), end)
 }
 
-/// Bytes that end an unquoted value in a generic assignment.
-const GENERIC_STOP: &[u8] = b",;&\"'`<>(){}[]\\";
+/// An ODBC value in braces whose `{` is at `open`: up to a `}` that is not doubled.
+fn braced_value(input: &[u8], open: usize) -> Value {
+    let first = open.saturating_add(1);
+    let mut at = first;
+    while let Some(b) = get(input, at) {
+        match b {
+            b'}' if get(input, at.saturating_add(1)) == Some(b'}') => at = at.saturating_add(2),
+            b'}' => return (accept(input, first..at, Interp::Literal), at.saturating_add(1)),
+            b'\n' => break,
+            _ => at = at.saturating_add(1),
+        }
+    }
+    let end = at.min(input.len());
+    (accept(input, trim_end(input, first..end), Interp::Literal), end)
+}
 
-/// A generic value at `v`: quoted (backslash escapes; one line, but backticks may span lines) or a run of
-/// bytes up to a blank or [`GENERIC_STOP`]. An unquoted run is no hit when it is code (followed by
-/// `(`, `[` or `{`; or ending in the key's own last word, as in `args.password`) or, after a colon,
-/// when more words follow it on the line (prose).
-fn generic_value(input: &[u8], v: usize, sep: Sep, key_last: &str) -> Value {
+/// Bytes that end an unquoted value in a generic assignment: list and statement separators, a query
+/// string's `&`, and quotes. Brackets are read by [`generic_end`].
+const GENERIC_STOP: &[u8] = b",;&\"'`";
+
+/// The longest template (`{{ … }}`) read whole, blanks and all, at the start of a generic value.
+const MAX_TEMPLATE: usize = 256;
+
+/// The end of an unquoted generic value at `v`: the first blank, line end or [`GENERIC_STOP`] byte.
+/// Brackets opened inside the value are part of it with their closers (`hunter(2)`, `p@ss[w0rd]`); a
+/// closer with none open ends the value when the value could end after it (a blank, a separator,
+/// another closer: `f(password=x)`), and is part of it otherwise (`abc)def`). A backslash ends it
+/// before a string escape (`\n`, `\"`: the value is inside a quoted string) and escapes any other
+/// byte. A template at the start (`{{ vault_token }}`) is read whole, blanks and all.
+fn generic_end(input: &[u8], v: usize) -> usize {
+    // Bounded before the line end is searched, so a long line is not read again for every value.
+    let window = input.get(v..v.saturating_add(MAX_TEMPLATE).min(input.len())).unwrap_or_default();
+    let line = v.saturating_add(window.iter().position(|&b| b == b'\n').unwrap_or(window.len()));
+    let template = TEMPLATES.iter().find_map(|(open, close)| {
+        let rest = input.get(v..line)?;
+        let body = rest.strip_prefix(*open)?;
+        let at = body.windows(close.len()).position(|w| w == *close)?;
+        Some(v.saturating_add(open.len()).saturating_add(at).saturating_add(close.len()))
+    });
+    let mut at = template.unwrap_or(v);
+    let mut open: Vec<u8> = Vec::new();
+    while let Some(b) = get(input, at) {
+        match b {
+            b'(' | b'[' | b'{' => open.push(b),
+            b')' | b']' | b'}' => {
+                let opener = match b {
+                    b')' => b'(',
+                    b']' => b'[',
+                    _ => b'{',
+                };
+                if open.last() == Some(&opener) {
+                    open.pop();
+                } else if open.is_empty()
+                    && get(input, at.saturating_add(1))
+                        .is_none_or(|n| n.is_ascii_whitespace() || GENERIC_STOP.contains(&n) || b")]}\\".contains(&n))
+                {
+                    break;
+                }
+            }
+            b'\\' => match get(input, at.saturating_add(1)) {
+                None | Some(b'"' | b'\'' | b'n' | b'r' | b't' | b'\r' | b'\n') => break,
+                Some(_) => {
+                    at = at.saturating_add(2);
+                    continue;
+                }
+            },
+            _ if b.is_ascii_whitespace() || GENERIC_STOP.contains(&b) => break,
+            _ => {}
+        }
+        at = at.saturating_add(1);
+    }
+    at.min(input.len())
+}
+
+/// A generic value at `v`: quoted (backslash escapes; one line, but backticks may span lines) or an
+/// unquoted run ([`generic_end`]). An unquoted run is no hit when it is code ([`is_code`]) or, after a
+/// colon, when more words follow it on the line (prose).
+fn generic_value(input: &[u8], v: usize, sep: Sep, field: &[u8]) -> Value {
     match get(input, v) {
-        Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`'),
+        Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
         _ => {
-            let end = skip(input, v, |b| !b.is_ascii_whitespace() && !GENERIC_STOP.contains(&b));
-            if end == v || matches!(get(input, end), Some(b'(' | b'[' | b'{')) {
+            let end = generic_end(input, v);
+            if end == v {
                 return (None, end);
             }
             if sep == Sep::Colon && !get(input, skip_blank(input, end)).is_none_or(|b| b"\r\n,;)]}".contains(&b)) {
                 return (None, end);
             }
-            let value = input.get(v..end).unwrap_or_default();
-            let names_the_key = value.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
-                && words(value).last().is_some_and(|w| w == key_last);
-            (if names_the_key { None } else { accept(input, v..end) }, end)
+            let code = is_code(input, v..end, field);
+            (if code { None } else { accept(input, v..end, Interp::Literal) }, end)
         }
+    }
+}
+
+/// The length of the longest prefix of `value` that is a dotted path of names (`os.environ`).
+fn path_len(value: &[u8]) -> usize {
+    let mut len = 0;
+    let mut at = 0;
+    loop {
+        let seg = value.get(at..).unwrap_or_default();
+        if !seg.first().is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_') {
+            return len;
+        }
+        let n = seg.iter().take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_').count();
+        len = at.saturating_add(n);
+        if value.get(len) != Some(&b'.') {
+            return len;
+        }
+        at = len.saturating_add(1);
+    }
+}
+
+/// An unquoted value that is code reading a secret from elsewhere, not a secret. Only values made of
+/// names, dots and brackets, with no other byte a secret has, qualify:
+///
+/// - a call with no arguments: `getpass()`, `vault.read()`;
+/// - a call or an index with a string argument, the value stopping at its quote: `os.environ["X"]`,
+///   `os.getenv('X')`;
+/// - a field of the key's own name on an object: `args.password`, `process.env.PASSWORD`, at least
+///   two parts, the first starting with a lower-case letter or `_` (`My.Password` is a hit, and so
+///   are `new_password` and `top_secret`).
+fn is_code(input: &[u8], range: Range<usize>, field: &[u8]) -> bool {
+    let value = input.get(range.clone()).unwrap_or_default();
+    let n = path_len(value);
+    let (path, rest) = (value.get(..n).unwrap_or_default(), value.get(n..).unwrap_or_default());
+    if path.is_empty() {
+        return false;
+    }
+    match rest {
+        b"()" => true,
+        b"(" | b"[" => get(input, range.end).is_some_and(|q| QUOTES.contains(&q)),
+        b"" => {
+            let mut parts = path.split(|&b| b == b'.');
+            let first = parts.next().unwrap_or_default();
+            let last = path.rsplit(|&b| b == b'.').next().unwrap_or_default();
+            path.contains(&b'.')
+                && first.first().is_some_and(|&b| b.is_ascii_lowercase() || b == b'_')
+                && !field.is_empty()
+                && last.eq_ignore_ascii_case(field)
+        }
+        _ => false,
     }
 }
 
@@ -807,8 +1076,12 @@ const DB_SCHEMES: &[&[u8]] = &[
     b"sqlserver",
 ];
 
-/// Bytes that end a URL's authority (`user:password@host:port`).
-const AUTHORITY_STOP: &[u8] = b"/?#\"'`<>\\";
+/// Bytes that end a URL: a blank or line end, and these (quotes, angle brackets and backslashes
+/// delimit a URL in text, JSON and Markdown).
+const URL_STOP: &[u8] = b"\"'`<>\\";
+
+/// Bytes that start a URL's path, query or fragment.
+const PATH_START: &[u8] = b"/?#";
 
 /// Finds the password of URLs with a password in their user info (`https://user:pass@host`).
 struct Url;
@@ -827,17 +1100,22 @@ fn is_scheme_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'+' || b == b'.' || b == b'-'
 }
 
-/// Pushes the password of each URL whose scheme is (`db`) or is not a database's. The password runs
-/// from the first `:` of the user info to the last `@` of the authority, so a password with an
-/// unescaped `@` or `:` is still covered. A URL with a user and no password is no hit.
+/// Pushes the password of each URL whose scheme is (`db`) or is not a database's.
+///
+/// A URL ends at a blank, a line end or a [`URL_STOP`] byte. Its user runs from `://` to the first
+/// `:`; a user holding `/`, `?`, `#`, `@` or `[` is none (`https://host/@x:y`). The password runs from
+/// that `:` to the `@` that ends the user info: the last `@` before the first `/`, `?` or `#` that
+/// follows an `@`. So a password with an unescaped `@`, `:`, `/`, `?` or `#` is covered
+/// (`postgres://app:p/ss@db/app`), and an `@` in the path or query after the host is not taken for
+/// it. A port (digits, then `/`, `?` or `#` before any `@`) is no password: `https://host:8443/@me`.
+/// A URL with a user and no password is no hit.
 fn urls(input: &[u8], db: bool, hits: &mut Hits) {
     let mut at = 0;
     while !hits.overflowed() {
         let Some(offset) = input.get(at..).and_then(|rest| rest.windows(3).position(|w| w == b"://")) else { return };
         let sep = at.saturating_add(offset);
         let authority = sep.saturating_add(3);
-        let end = skip(input, authority, |b| !b.is_ascii_whitespace() && !AUTHORITY_STOP.contains(&b));
-        at = end.max(authority);
+        at = authority;
         let mut scheme_start = sep;
         while scheme_start > sep.saturating_sub(MAX_SCHEME) && before(input, scheme_start).is_some_and(is_scheme_byte) {
             scheme_start = scheme_start.saturating_sub(1);
@@ -850,12 +1128,38 @@ fn urls(input: &[u8], db: bool, hits: &mut Hits) {
         if DB_SCHEMES.contains(&base) != db {
             continue;
         }
-        let Some(userinfo) = input.get(authority..end).and_then(|a| a.iter().rposition(|&b| b == b'@')) else { continue };
-        let Some(colon) = input.get(authority..authority.saturating_add(userinfo)).and_then(|u| u.iter().position(|&b| b == b':')) else {
+        let ends_url = |b: u8| b.is_ascii_whitespace() || URL_STOP.contains(&b);
+        let colon = skip(input, authority, |b| !ends_url(b) && !b":@[".contains(&b) && !PATH_START.contains(&b));
+        at = colon;
+        if get(input, colon) != Some(b':') {
+            continue;
+        }
+        let first = colon.saturating_add(1);
+        let (mut p, mut last_at, mut port) = (first, None, true);
+        while let Some(b) = get(input, p) {
+            if ends_url(b) {
+                break;
+            }
+            if b == b'@' {
+                last_at = Some(p);
+            } else if PATH_START.contains(&b) {
+                if last_at.is_some() {
+                    break;
+                }
+                if port && p > first {
+                    // `host:8443/…`: the colon was the port's.
+                    break;
+                }
+            }
+            port = port && last_at.is_none() && (b.is_ascii_digit() || PATH_START.contains(&b));
+            p = p.saturating_add(1);
+        }
+        let Some(userinfo_end) = last_at else {
+            at = p;
             continue;
         };
-        let password = authority.saturating_add(colon).saturating_add(1)..authority.saturating_add(userinfo);
-        if let Some(range) = accept(input, password) {
+        at = userinfo_end.saturating_add(1);
+        if let Some(range) = accept(input, first..userinfo_end, Interp::Literal) {
             hits.push(range);
         }
     }
@@ -945,7 +1249,9 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             p = p.saturating_add(1);
             lead = before(input, start.saturating_sub(1));
         }
-        // Not part of a URL (`https://x-access-token:…@`) or of a longer name.
+        // Not part of a URL (`https://x-access-token:…@`) or of a longer name. Blanks may come before
+        // the colon: Jackson pretty-prints `"Authorization" : "…"`.
+        p = skip_blank(input, p);
         if lead.is_some_and(|b| b"/:@=?&%".contains(&b)) || get(input, p) != Some(b':') {
             continue;
         }
@@ -974,7 +1280,7 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             }
             HeaderKind::ApiKey => {
                 let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
-                if !blank && let Some(range) = accept(input, region) {
+                if !blank && let Some(range) = accept(input, region, Interp::Literal) {
                     hits.push(range);
                 }
             }
@@ -990,13 +1296,13 @@ fn credentials(input: &[u8], region: Range<usize>) -> Option<Range<usize>> {
     let value = input.get(region.clone())?;
     let Some(space) = value.iter().position(|&b| is_blank(b)) else {
         // `Authorization: Bearer` alone names a scheme and holds no credentials.
-        return if AUTH_SCHEMES.contains(&value.to_ascii_lowercase().as_slice()) { None } else { accept(input, region) };
+        return if AUTH_SCHEMES.contains(&value.to_ascii_lowercase().as_slice()) { None } else { accept(input, region, Interp::Literal) };
     };
     let scheme = value.get(..space)?.to_ascii_lowercase();
     if !AUTH_SCHEMES.contains(&scheme.as_slice()) {
         return None;
     }
-    accept(input, skip_blank(input, region.start.saturating_add(space))..region.end)
+    accept(input, skip_blank(input, region.start.saturating_add(space))..region.end, Interp::Literal)
 }
 
 /// Cookie names that hold a session or a credential: with `sess` in them (`session`, `PHPSESSID`,
@@ -1026,7 +1332,7 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
         } else {
             v..skip(input, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
         };
-        if let Some(range) = accept(input, value) {
+        if let Some(range) = accept(input, value, Interp::Literal) {
             hits.push(range);
         }
     }

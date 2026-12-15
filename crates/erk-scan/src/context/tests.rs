@@ -83,7 +83,6 @@ fn code_that_reads_a_secret_from_elsewhere_is_no_hit() {
         "x password = args.password",
         "if password == \"x\": pass",
         "x password = ${DB_PASSWORD}",
-        "x password=$(cat /run/secret)",
         "x password=%(password)s",
         "x token = {{ vault_token }}",
     ] {
@@ -151,8 +150,9 @@ fn an_env_line_keeps_the_name_and_redacts_the_value() {
     check("DB_PASSWORD=hunter2\nDB_HOST=db\n", &format!("DB_PASSWORD={r}\nDB_HOST=db\n"), &[ENV]);
     check("export API_TOKEN=abc123\n", &format!("export API_TOKEN={r}\n"), &[ENV]);
     check("  STRIPE_SECRET=abc123\r\n", &format!("  STRIPE_SECRET={r}\r\n"), &[ENV]);
-    // A shell word ends at a blank: the command after the assignment is kept.
-    check("PGPASSWORD=hunter2 psql -h db\n", &format!("PGPASSWORD={r} psql -h db\n"), &[ENV]);
+    // As in dotenv, an unquoted value runs to its line end, so a shell command after the
+    // assignment is redacted with it: over-redacting a command is the safer error.
+    check("PGPASSWORD=hunter2 psql -h db\n", &format!("PGPASSWORD={r}\n"), &[ENV]);
 }
 
 #[test]
@@ -182,7 +182,6 @@ fn env_values_that_are_commands_references_or_empty_are_no_hit() {
         "PASSWORD=\n",
         "PASSWORD=\"\"\n",
         "PASSWORD= # set me\n",
-        "PASSWORD=#set me\n",
         "PASSWORD_HINT=dog\n",
         "PASSWORDLESS=true\n",
         "TOKEN_COUNT=3\n",
@@ -236,7 +235,6 @@ fn json_fields_that_are_not_secret_strings_are_no_hit() {
     for text in [
         r#"{"password": null}"#,
         r#"{"password": ""}"#,
-        r#"{"password": 12345}"#,
         r#"{"password": true}"#,
         r#"{"password_hint": "dog"}"#,
         r#"{"passwordless": true}"#,
@@ -350,7 +348,6 @@ fn connection_strings_without_a_password_are_no_hit() {
         "postgres://app:${DB_PASSWORD}@db/app",
         "redis://localhost:6379/0",
         "mongodb://db1:27017,db2:27017/app",
-        "host=db dbname=app password= user=app",
         "x pwd=/home/me",
     ] {
         clean(text);
@@ -422,7 +419,6 @@ fn a_header_inside_a_quoted_string_ends_where_an_escape_starts() {
 #[test]
 fn authorization_headers_without_credentials_are_no_hit() {
     for text in [
-        "Authorization: Bearer $TOKEN\n",
         "Authorization: Bearer ${TOKEN}\n",
         "Authorization: Bearer <token>\n",
         "Authorization: Bearer\n",
@@ -488,6 +484,144 @@ fn ordinary_config_and_prose_are_no_hit() {
     ] {
         clean(text);
     }
+}
+
+// --- regressions: secrets the first review found unredacted (PR #45) ---------------------------------
+
+#[test]
+fn a_dollar_value_outside_shell_is_a_secret() {
+    check(r#"{"password": "$ecretP4ss"}"#, r#"{"password": "[ERK:json-secret]"}"#, &[JSON]);
+    check("password: $Ecret99\n", "password: [ERK:yaml-secret]\n", &[YAML]);
+    check("x password=$ecretP4ss", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check("Authorization: Bearer $TOKEN\n", "Authorization: Bearer [ERK:authorization-header]\n", &[AUTH]);
+    // In single quotes a shell does not expand `$`.
+    check("PASSWORD='$ecretP4ss'\n", "PASSWORD='[ERK:env-secret]'\n", &[ENV]);
+    // A default after `:-` may be the secret itself.
+    check("PASSWORD=${DB_PASSWORD:-hunter2x}\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    // erk's placeholder is one only as the whole value.
+    check(r#"x password="[ERK:x]realsecret""#, r#"x password="[ERK:secret-assignment]""#, &[ASSIGN]);
+    // In shell and `.env` values, and as `${NAME}` anywhere, a reference is still no hit.
+    for text in ["PASSWORD=$PASSWORD\n", "PASSWORD=\"$DB_PASSWORD\"\n", r#"{"password": "${DB_PASSWORD}"}"#, "password: ${PASSWORD}\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn an_unquoted_value_with_brackets_is_redacted_whole() {
+    let r = "[ERK:secret-assignment]";
+    for value in ["p@ss[w0rd]", "hunter(2)", "abc{def}", "[realsecret]", "abc<def>ghi", "abc)def"] {
+        check(&format!("x password={value}"), &format!("x password={r}"), &[ASSIGN]);
+    }
+    // A closer that no opener in the value matches ends it when the value could end there.
+    check("f(password=hunter2x)", &format!("f(password={r})"), &[ASSIGN]);
+    check("[password=hunter2x], x", &format!("[password={r}], x"), &[ASSIGN]);
+    // A command substitution outside shell is no placeholder; the value still ends at a blank.
+    check("x password=$(cat /run/secret)", &format!("x password={r} /run/secret)"), &[ASSIGN]);
+}
+
+#[test]
+fn a_blank_after_a_bare_equals_does_not_empty_the_value() {
+    check("db.password= hunter2x\n", "db.password= [ERK:secret-assignment]\n", &[ASSIGN]);
+    check("[db]\npassword= hunter2x\n", "[db]\npassword= [ERK:env-secret]\n", &[ENV]);
+    // libpq skips blanks after `=` too.
+    check("host=db dbname=app password= user=app", "host=db dbname=app password= [ERK:connection-string-password]", &[CONN]);
+}
+
+#[test]
+fn a_key_in_mixed_case_is_secret() {
+    check("PassWord=hunter2x\n", "PassWord=[ERK:env-secret]\n", &[ENV]);
+    check("x userPassWord=hunter2x", "x userPassWord=[ERK:secret-assignment]", &[ASSIGN]);
+    check("PassPhrase: hunter2x\n", "PassPhrase: [ERK:yaml-secret]\n", &[YAML]);
+    for text in ["x nextPageToken=abc123", "x maxToken=abc123", "PassWordHint: dog\n", "PassWordLess: true\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_quoted_key_with_an_unquoted_value_is_read() {
+    check("\"password\": hunter2x\n", "\"password\": [ERK:json-secret]\n", &[JSON]);
+    check("'db_password': hunter2x\n", "'db_password': [ERK:json-secret]\n", &[JSON]);
+    check("  - \"token\": correct horse battery\n", "  - \"token\": [ERK:json-secret]\n", &[JSON]);
+    check("{\n  \"password\": 12345,\n  \"n\": 1\n}", "{\n  \"password\": [ERK:json-secret],\n  \"n\": 1\n}", &[JSON]);
+    check(r#"{"password": 12345}"#, r#"{"password": [ERK:json-secret]}"#, &[JSON]);
+    check("\"secret\": |\n  line one\n  line two\nnext: 1\n", "\"secret\": |\n  [ERK:json-secret]\nnext: 1\n", &[JSON]);
+}
+
+#[test]
+fn a_blank_before_a_header_colon_keeps_the_header() {
+    check("{\n  \"Authorization\" : \"Bearer abc123def\"\n}", "{\n  \"Authorization\" : \"Bearer [ERK:authorization-header]\"\n}", &[AUTH]);
+    check("X-Api-Key : abc123def\n", "X-Api-Key : [ERK:api-key-header]\n", &[API]);
+}
+
+#[test]
+fn a_url_password_with_a_path_query_or_fragment_byte_is_redacted_whole() {
+    let r = "[ERK:connection-string-password]";
+    for password in ["p#ss", "p/ss", "p?ss", "p/s@s"] {
+        check(&format!("postgres://app:{password}@db/app"), &format!("postgres://app:{r}@db/app"), &[CONN]);
+    }
+    check("https://bob:p/ss@example.com/x", "https://bob:[ERK:url-password]@example.com/x", &[URL]);
+    // An `@` in the path or query after the host is not the user info's.
+    check("https://bob:hunter2@example.com/x?email=a@b.com", "https://bob:[ERK:url-password]@example.com/x?email=a@b.com", &[URL]);
+    for text in ["https://example.com:8443/users/@me", "https://example.com/x?to=a:b@c", "http://[::1]:8080/x@y"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_connection_string_value_is_read_through_its_quoting() {
+    let r = "[ERK:connection-string-password]";
+    check(
+        "Driver={ODBC Driver 18};Server=db;Uid=sa;Pwd={p;ss w0rd};",
+        &format!("Driver={{ODBC Driver 18}};Server=db;Uid=sa;Pwd={{{r}}};"),
+        &[CONN],
+    );
+    check("Server=db;Uid=sa;Pwd={a}}b;c};x=1", &format!("Server=db;Uid=sa;Pwd={{{r}}};x=1"), &[CONN]);
+    check(r#"Server=db;User Id=sa;Password="a""b;c";"#, &format!(r#"Server=db;User Id=sa;Password="{r}";"#), &[CONN]);
+    check(r"host=db user=app password=ab\cd dbname=x", &format!("host=db user=app password={r} dbname=x"), &[CONN]);
+    // Cut off inside braces: redacted to the line end.
+    check("Server=db;Pwd={p;ss w0rd\nnext", &format!("Server=db;Pwd={{{r}\nnext"), &[CONN]);
+}
+
+#[test]
+fn an_env_value_keeps_hash_semicolon_and_ampersand() {
+    let r = "[ERK:env-secret]";
+    for value in ["#Hunter2x", "abc;def", "abc&def", "abc|def>x", "correct horse"] {
+        check(&format!("DB_PASSWORD={value}\n"), &format!("DB_PASSWORD={r}\n"), &[ENV]);
+    }
+    // A `#` after a blank starts a comment.
+    check("DB_PASSWORD=abc;def # rotate\n", &format!("DB_PASSWORD={r} # rotate\n"), &[ENV]);
+    check("PASSWORD=#set me\n", &format!("PASSWORD={r}\n"), &[ENV]);
+}
+
+#[test]
+fn a_cut_off_value_that_may_span_lines_is_redacted_to_the_end_of_input() {
+    check("password: \"line1\n  line2secret", "password: \"[ERK:yaml-secret]", &[YAML]);
+    check("API_TOKEN=\"line1\nline2secret\nline3", "API_TOKEN=\"[ERK:env-secret]", &[ENV]);
+    check("SECRET='line1\nline2secret", "SECRET='[ERK:env-secret]", &[ENV]);
+    // Escaped JSON inside a JSON string, cut off mid-value (a truncated log line).
+    check(r#"{\"password\":\"hunter2x"#, r#"{\"password\":\"[ERK:json-secret]"#, &[JSON]);
+    check("{\\\"password\\\":\\\"hunter2x\nnext", "{\\\"password\\\":\\\"[ERK:json-secret]\nnext", &[JSON]);
+}
+
+#[test]
+fn a_value_that_only_resembles_the_key_is_a_secret() {
+    let r = "[ERK:secret-assignment]";
+    check("x secret=top_secret", &format!("x secret={r}"), &[ASSIGN]);
+    check("x password=My.Password", &format!("x password={r}"), &[ASSIGN]);
+    check("x password = new_password", &format!("x password = {r}"), &[ASSIGN]);
+    // Code that reads a field of the key's own name is still no hit.
+    for text in ["x password = args.password", "x token = self.config.TOKEN", r#"{"password": process.env.PASSWORD}"#] {
+        clean(text);
+    }
+}
+
+#[test]
+fn overlapping_hits_merge_into_one_finding_named_by_the_first_to_start() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    // The JSON value starts at `Bearer`, before the key: the union is one `json-secret`.
+    let (redacted, kinds) = scan(&format!(r#"{{"token": "Bearer {key}"}}"#));
+    assert_eq!(redacted, r#"{"token": "[ERK:json-secret]"}"#);
+    assert_eq!(kinds, [JSON]);
 }
 
 // --- limits -------------------------------------------------------------------------------------------
@@ -579,19 +713,27 @@ fn adversarial_quotes_and_blocks_scan_in_linear_time() {
 }
 
 #[test]
-fn adversarial_separators_urls_and_headers_scan_in_linear_time() {
+fn adversarial_connection_string_braces_and_quote_escapes_scan_in_linear_time() {
+    scans_in_linear_time(&["Server=db;Pwd={", "Server=db;Pwd={a}}", "}}", "Server=db;Password=\"a\"\"", "\"\"", "host=db password=ab\\"]);
+}
+
+#[test]
+fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
+    scans_in_linear_time(&["x password=(", "x password=)a", "x password=[", "x password={{", "x password={{,"]);
+}
+
+#[test]
+fn adversarial_quoted_keys_env_values_and_url_paths_scan_in_linear_time() {
     scans_in_linear_time(&[
-        ":",
-        "=",
-        ":=",
-        "://",
-        "a://b:c@",
-        "Authorization: ",
-        "Authorization: Bearer \"",
-        "Cookie: sid=a;",
-        "X-Api-Key: '",
-        "\\nAuthorization:",
-        " ",
+        "\"password\": ",
+        "\"password\": |\n",
+        "DB_PASSWORD=a ",
+        "DB_PASSWORD=\"",
+        "{\\\"password\\\":\\\"",
+        "postgres://a:p/s@",
+        "https://a:1/",
+        "https://a:b/",
+        "PassWordPassWord",
     ]);
 }
 
