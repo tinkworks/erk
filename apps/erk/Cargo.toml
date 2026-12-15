@@ -1,6 +1,6 @@
 [package]
 name = "erk"
-description = "erk CLI: server, HTTP/WebSocket client, load generator, certs, tokens."
+description = "erk CLI: finds and removes secrets from text."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,46 +16,16 @@ exclude = ["tests/"]
 name = "erk"
 path = "src/main.rs"
 
-[features]
-# OpenTelemetry trace export + propagation (`--otlp-endpoint`).
-otel = ["erk-telemetry/otel", "erk-server/otel", "erk-client/otel"]
-# Postgres user store, migrations and job store (`--database-url`).
-postgres = ["erk-db/postgres", "erk-jobs/postgres", "erk-server/postgres"]
-# Valkey response cache (`--valkey-url`).
-valkey = ["erk-db/valkey", "erk-server/valkey"]
-# Everything (what releases and the Docker image ship).
-full = [
-    "otel",
-    "postgres",
-    "valkey",
-]
-
 [lints]
 workspace = true
 
 [dependencies]
 anyhow.workspace = true
-bytes.workspace = true
 clap.workspace = true
-http.workspace = true
-erk-client.workspace = true
 erk-core.workspace = true
-erk-db.workspace = true
-erk-jobs.workspace = true
-erk-server.workspace = true
-erk-tls.workspace = true
-erk-tokens.workspace = true
-erk-telemetry.workspace = true
-ring.workspace = true
-serde_json.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 
 [dev-dependencies]
-# The e2e suite mounts a stand-in fallback router.
-axum.workspace = true
-# The Store contract suite, run against PgStore in the integration job.
-erk-jobs = { workspace = true, features = ["conformance"] }
 # Scratch directories removed on drop (AGENTS.md, "Tests leave nothing behind").
 erk-testkit.workspace = true
 

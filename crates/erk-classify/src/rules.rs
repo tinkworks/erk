@@ -312,7 +312,7 @@ mod tests {
         check("rust=false", &[]);
         check("tla=true", &["docs/verification/JobLease.cfg"]);
         check("tla=true", &["scripts/verify.sh"]);
-        check("tla=false", &["docs/ci.md", "crates/erk-jobs/src/mem.rs"]);
+        check("tla=false", &["docs/ci.md", "crates/erk-core/src/kv.rs"]);
         check("loom=true", &["crates/erk-core/src/quota.rs"]);
         check("loom=true", &["Cargo.lock"]);
         check("loom=false", &["crates/erk-core/src/retry.rs", "docs/verification/JobLease.tla"]);

@@ -11,8 +11,8 @@ either don't finish or need a proof project nobody maintains.
 | --- | --- | --- | --- | --- |
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
 | Fuzzing (`cargo fuzz`) | parsers of network input | `fuzz/` ([fuzzing.md](fuzzing.md)) | 30 s per target, when a fuzzed parser changes | 10 min per target <!-- strip:fuzz --> |
-| TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): erk-jobs' claim, rescue and finish | safety config, when a spec changes | every config, liveness included |
-| loom | a lock-free protocol's atomic steps, in one dependency-free module | `erk_core::quota`: `erk loadgen`'s request budget | when that module changes | every loom test |
+| TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): a job queue's claim, rescue and finish | safety config, when a spec changes | every config, liveness included |
+| loom | a lock-free protocol's atomic steps, in one dependency-free module | `erk_core::quota`: a load generator's request budget | when that module changes | every loom test |
 
 Climb only as far as the bug needs. Tests and fuzzing cover what can be run; TLC covers a design
 that has no code yet; loom covers interleavings no test run will hit; Kani covers every value of a
@@ -64,7 +64,7 @@ covers. Write a small spec of the design before the code, let TLC check every in
 small model in seconds, and settle the design while it is
 still cheap to change.
 
-[`docs/verification/JobLease.tla`](verification/JobLease.tla) models erk-jobs: one job row,
+[`docs/verification/JobLease.tla`](verification/JobLease.tla) models a job queue (the template's; erk has none): one job row,
 competing workers that claim it (`fetch`), finish it (`complete`, `fail`, `snooze`) or crash, and
 the rescuer that makes a running row available again. It models the code as it is; time is left
 out, because without a heartbeat a live worker can always be slower than `rescue_after`. The specs
@@ -98,7 +98,7 @@ can discard B's run or make the job available beside it, and a stale `snooze` re
 `JobLease.fenced.cfg` checks the fix before it is written: with the guard also matching the attempt
 the worker was handed (`Fence = "attempt"`, `AND attempt = $2`), TLC finds no stale outcome in its
 model (three workers, up to ten claims), though `snooze` makes attempt numbers repeat; no new
-column would be needed. erk-jobs does not have that fence yet; the spec records the gap rather than
+column would be needed. The template's queue did not have that fence; the spec records the gap rather than
 failing a check on it.
 
 ## loom: lock-free protocols
@@ -109,7 +109,7 @@ interleaving and every reordering the memory model allows. loom runs a test unde
 The pattern avoids a workspace-wide shim:
 
 - The protocol's few atomic steps live in one module with no other dependencies, in a crate with
-  few dependencies. `erk_core::quota` holds `erk loadgen`'s request budget: a stop flag and a ticket
+  few dependencies. `erk_core::quota` holds a load generator's request budget: a stop flag and a ticket
   counter that hands out exactly `--requests` tickets across all workers.
 - The module takes its atomics from `loom` under `cfg(all(loom, test))` and from `std` otherwise.
   loom is a `[target.'cfg(loom)'.dev-dependencies]` entry, so ordinary builds never compile it.

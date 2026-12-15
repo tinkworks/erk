@@ -35,7 +35,7 @@ trap 'rm -rf "$out"' EXIT
 echo "load before: $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
 for i in $(seq "$rounds"); do
   hyperfine -N --style none --warmup 20 --runs "$runs" --export-json "$out/$i.json" \
-    "$floor" "$cli --version" "$cli token issue --sub bench" "$cli call" >/dev/null
+    "$floor" "$cli --version" "$cli inspect --help" >/dev/null
 done
 echo "load after:  $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || uptime)"
 

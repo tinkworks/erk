@@ -1,5 +1,5 @@
 //! A quota of work shared by concurrent workers: each takes a ticket before every unit of work and
-//! stops at its first refusal. `erk loadgen --requests N` issues exactly N requests across all its
+//! stops at its first refusal. a load generator issues exactly N requests across all its
 //! workers through one.
 //!
 //! The protocol is these few atomic steps and nothing else, so loom can check every interleaving

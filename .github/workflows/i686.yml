@@ -39,7 +39,7 @@ jobs:
           set -euo pipefail
           crates=(
             erk-core
-            erk-tokens
+            erk-attest
           )
           args=()
           for c in "${crates[@]}"; do args+=(-p "$c"); done

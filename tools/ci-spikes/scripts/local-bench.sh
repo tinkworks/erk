@@ -29,8 +29,8 @@ build; hyperfine --runs 5 --warmup 1 --export-json "$O/nochange.json" "$T"
 for _ in 1 2 3 4 5; do $T 2>&1 | grep -E 'Summary \['; done | tee "$O/exec.txt"
 hyperfine --runs 5 --warmup 1 --prepare 'echo "// bench $RANDOM" >> crates/erk-core/src/lib.rs' \
   --conclude 'git checkout -q -- crates/erk-core/src/lib.rs' --export-json "$O/edit-core.json" "$T"
-hyperfine --runs 5 --warmup 1 --prepare 'echo "// bench $RANDOM" >> crates/erk-tokens/src/lib.rs' \
-  --conclude 'git checkout -q -- crates/erk-tokens/src/lib.rs' --export-json "$O/edit-tokens.json" "$T"
+hyperfine --runs 5 --warmup 1 --prepare 'echo "// bench $RANDOM" >> crates/erk-attest/src/lib.rs' \
+  --conclude 'git checkout -q -- crates/erk-attest/src/lib.rs' --export-json "$O/edit-tokens.json" "$T"
 for ld in bfd lld mold; do
   ERK_LD=$ld ERK_LINKLOG=$O/link-$ld.log hyperfine --runs 5 --warmup 1 \
     --prepare "cargo clean -q --profile ci $WS" --export-json "$O/ld-$ld.json" "$T"
@@ -45,7 +45,7 @@ hyperfine --runs 5 --warmup 1 --export-json "$O/deny.json" "cargo deny --locked 
  hyperfine --runs 5 --warmup 1 --export-json "$O/warm-dev.json" \
   --prepare 'echo "// bench $RANDOM" >> crates/erk-core/src/lib.rs' --conclude 'git checkout -q -- crates/erk-core/src/lib.rs' \
   -n 'erk-core edit, all tests' 'cargo nextest run --cargo-quiet' \
-  --prepare 'echo "// bench $RANDOM" >> crates/erk-tokens/src/lib.rs' --conclude 'git checkout -q -- crates/erk-tokens/src/lib.rs' \
-  -n 'erk-tokens edit, all tests' 'cargo nextest run --cargo-quiet' \
-  --prepare 'echo "// bench $RANDOM" >> crates/erk-tokens/src/lib.rs' --conclude 'git checkout -q -- crates/erk-tokens/src/lib.rs' \
-  -n 'erk-tokens edit, impacted packages' 'cargo nextest run --cargo-quiet -p erk-tokens -p erk-server -p erk')
+  --prepare 'echo "// bench $RANDOM" >> crates/erk-attest/src/lib.rs' --conclude 'git checkout -q -- crates/erk-attest/src/lib.rs' \
+  -n 'erk-attest edit, all tests' 'cargo nextest run --cargo-quiet' \
+  --prepare 'echo "// bench $RANDOM" >> crates/erk-attest/src/lib.rs' --conclude 'git checkout -q -- crates/erk-attest/src/lib.rs' \
+  -n 'erk-attest edit, impacted packages' 'cargo nextest run --cargo-quiet -p erk-attest -p erk')

@@ -6,7 +6,6 @@ and property tests miss.
 
 | Target          | Code                                            | Checks beyond "no panic"                         |
 |-----------------|-------------------------------------------------|--------------------------------------------------|
-| `token_verify`  | `erk_tokens::Hmac256::verify`                    | nothing verifies under a key that signed nothing |
 | `cursor_decode` | `erk_core::paginator::decode`                    | a decoded cursor re-encodes to the same value    |
 
 `fuzz/` is its own workspace with its own `Cargo.lock`, on the nightly pinned in
@@ -17,7 +16,7 @@ and property tests miss.
 ```bash
 cargo install cargo-fuzz --locked --version "$(scripts/ci/tools.sh version cargo-fuzz)"
 cd fuzz
-cargo fuzz run token_verify -- -max_total_time=60
+cargo fuzz run cursor_decode -- -max_total_time=60
 ```
 
 The first run installs the pinned nightly. A crash writes `fuzz/artifacts/<target>/crash-*` and

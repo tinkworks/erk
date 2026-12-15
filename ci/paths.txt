@@ -45,18 +45,14 @@ scripts/verify.sh               rust tla loom kani
 Cargo.toml                      rust release loom cargo deny types
 Cargo.lock                      rust release loom cargo deny types
 crates/erk-core/Cargo.toml       rust release cargo deny types
-crates/erk-server/Cargo.toml     rust release cargo deny types
-crates/erk-tokens/Cargo.toml     rust release cargo deny types
 crates/*/Cargo.toml             rust release cargo deny
 apps/*/Cargo.toml               rust release cargo deny
 */Cargo.toml                    rust release
 
-# The workspace's code. erk-core, erk-server and erk-tokens hold the types TypeScript is generated from.
+# The workspace's code. erk-core holds the types TypeScript is generated from.
 crates/erk-testkit/*             rust release cargo
 apps/erk/tests/*                 rust release cargo
 crates/erk-core/*                rust cargo types
-crates/erk-server/*              rust cargo types
-crates/erk-tokens/*              rust cargo types
 crates/*                        rust cargo
 apps/*                          rust cargo
 rust-toolchain.toml             rust release cargo desktop

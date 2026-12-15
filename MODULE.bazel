@@ -23,16 +23,9 @@ crate.from_cargo(
         "//apps/erk:Cargo.toml",
         "//crates/erk-attest:Cargo.toml",
         "//crates/erk-classify:Cargo.toml",
-        "//crates/erk-client:Cargo.toml",
         "//crates/erk-core:Cargo.toml",
-        "//crates/erk-db:Cargo.toml",
-        "//crates/erk-jobs:Cargo.toml",
         "//crates/erk-scan:Cargo.toml",
-        "//crates/erk-server:Cargo.toml",
-        "//crates/erk-telemetry:Cargo.toml",
         "//crates/erk-testkit:Cargo.toml",
-        "//crates/erk-tls:Cargo.toml",
-        "//crates/erk-tokens:Cargo.toml",
     ],
 )
 use_repo(crate, "crates")

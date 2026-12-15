@@ -1,9 +1,9 @@
 ------------------------------ MODULE JobLease ------------------------------
 (***************************************************************************)
-(* erk-jobs: one job's row, claimed, rescued and finished by competing      *)
-(* workers (crates/erk-jobs: the Store trait, MemStore and PgStore, and the *)
-(* Runner). It models the protocol as it is; docs/verification.md says how *)
-(* to run it and what each config checks.                                  *)
+(* A job queue's lease protocol: one job's row, claimed, rescued and       *)
+(* finished by competing workers. It models the template's job queue, which *)
+(* erk no longer has; the spec stays as the worked example. See            *)
+(* docs/verification.md for how to run it and what each config checks.     *)
 (*                                                                         *)
 (* - fetch claims an available row: running, attempt + 1 (one atomic step: *)
 (*   FOR UPDATE SKIP LOCKED in Postgres, a mutex in MemStore).             *)

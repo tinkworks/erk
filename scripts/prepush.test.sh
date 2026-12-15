@@ -38,12 +38,12 @@ expect_plan "repo-rules test" normal .github/workflows/release.yml
 expect_plan "repo-rules test" normal CONTRIBUTING.md
 
 # A Rust change outside the DTO crates: fmt, both clippy passes, tests; no deny, types, web.
-expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal crates/erk-tls/src/lib.rs
-expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal apps/erk/src/cmd/serve.rs
+expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal crates/erk-attest/src/lib.rs
+expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal apps/erk/src/cmd/inspect.rs
 
 
 # Dependency changes add the dependency policy.
-expect_plan "fmt unsafe repo-rules lock-rules deny shear clippy clippy-all-features doc test" normal crates/erk-tls/Cargo.toml
+expect_plan "fmt unsafe repo-rules lock-rules deny shear clippy clippy-all-features doc test" normal crates/erk-attest/Cargo.toml
 expect_plan "repo-rules lock-rules deny shear test" normal deny.toml
 
 # Web and desktop only run their own steps.
@@ -76,7 +76,7 @@ expect_plan "script-tests repo-rules" normal scripts/prepush.sh
 expect_plan "script-tests repo-rules" normal .githooks/pre-push
 
 # --quick: fmt, host clippy, tests, and still only what the change affects.
-expect_plan "fmt clippy test" quick crates/erk-tls/src/lib.rs Cargo.lock
+expect_plan "fmt clippy test" quick crates/erk-attest/src/lib.rs Cargo.lock
 expect_plan "" quick docs/guide.md
 expect_plan "test" quick README.md
 
