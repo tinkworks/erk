@@ -8,8 +8,9 @@
 //!   longer or shorter run is no hit;
 //! - the byte after the body must not be a letter, a digit or `_`.
 //!
-//! JWTs and private key blocks have their own detectors ([`Jwt`], [`PrivateKeyBlock`]).
-//! `README.md` lists every format and is checked against this file by a test.
+//! JWTs, private key blocks and GitLab routable PATs have their own detectors ([`Jwt`],
+//! [`PrivateKeyBlock`], [`GitlabPat`]). `README.md` lists every format and is checked against this
+//! file by a test.
 //!
 //! Scanning does no more than linear work per prefix found and never reads past the input.
 
@@ -235,7 +236,6 @@ formats! {
     GithubRefreshToken "github-refresh-token" [b"ghr_"] Alnum 36..=36,
     GithubServerToken "github-server-token" [b"ghs_"] Alnum 36..=36,
     GithubUserToken "github-user-token" [b"ghu_"] Alnum 36..=36,
-    GitlabPat "gitlab-pat" [b"glpat-"] UrlSafe 20..=20,
     GitlabRunnerToken "gitlab-runner-token" [b"glrt-"] UrlSafe 20..=20,
     GitlabTriggerToken "gitlab-trigger-token" [b"glptt-"] Hex 40..=40,
     GoogleApiKey "google-api-key" [b"AIza"] UrlSafe 35..=35,
@@ -405,11 +405,87 @@ impl Detector for PrivateKeyBlock {
     }
 }
 
-/// Every provider-key detector, one per line of `formats!`, then the JWT and private key block ones.
+/// A GitLab personal access token: the classic `glpat-` plus 20 URL-safe bytes, or a routable token
+/// with a 27-300 byte payload and either a versioned `.<2 lower-alnum>.<9 lower-alnum>` suffix or an
+/// unversioned `.<9 lower-alnum>` suffix.
+pub(crate) struct GitlabPat;
+
+impl KindName for GitlabPat {
+    const NAME: &'static str = "gitlab-pat";
+}
+
+const GITLAB_PREFIX: &[u8] = b"glpat-";
+const GITLAB_CLASSIC_LEN: usize = 20;
+const GITLAB_PAYLOAD_MIN: usize = 27;
+const GITLAB_PAYLOAD_MAX: usize = 300;
+const GITLAB_SUFFIX_LEN: usize = 9;
+
+fn is_lower_alnum(byte: u8) -> bool {
+    byte.is_ascii_digit() || byte.is_ascii_lowercase()
+}
+
+/// The length of the run of lower-case ASCII letters and digits at `at`, counting at most `limit`.
+fn lower_alnum_run(input: &[u8], at: usize, limit: usize) -> usize {
+    input.get(at..).unwrap_or_default().iter().take(limit).take_while(|&&b| is_lower_alnum(b)).count()
+}
+
+impl GitlabPat {
+    /// The end of a routable suffix whose first dot is at `dot`, or `None` when the suffix is neither
+    /// `.<2 lower-alnum>.<9 lower-alnum>` nor `.<9 lower-alnum>` followed by a non-word byte.
+    fn routable_end(input: &[u8], dot: usize) -> Option<usize> {
+        let version = dot.saturating_add(1);
+        let versioned = lower_alnum_run(input, version, 3) == 2 && input.get(version.saturating_add(2)) == Some(&b'.');
+        let suffix_start = if versioned { version.saturating_add(3) } else { version };
+        if lower_alnum_run(input, suffix_start, GITLAB_SUFFIX_LEN.saturating_add(1)) != GITLAB_SUFFIX_LEN {
+            return None;
+        }
+        let end = suffix_start.saturating_add(GITLAB_SUFFIX_LEN);
+        (!input.get(end).is_some_and(|&b| is_word(b))).then_some(end)
+    }
+}
+
+impl Detector for GitlabPat {
+    fn kind(&self) -> Kind {
+        Kind::of::<Self>()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        let mut at = 0;
+        while !hits.overflowed() {
+            let Some(offset) = input.get(at..).and_then(|rest| find(rest, GITLAB_PREFIX)) else { return };
+            let start = at.saturating_add(offset);
+            at = start.saturating_add(1);
+            if follows_word(input, start) {
+                continue;
+            }
+            let body_start = start.saturating_add(GITLAB_PREFIX.len());
+            let payload = run_len(input, body_start, Class::UrlSafe, GITLAB_PAYLOAD_MAX.saturating_add(1));
+            let after = body_start.saturating_add(payload);
+            // A dot is a non-word boundary, so a classic 20-byte token before one is still a hit. A
+            // 27-300 byte payload before a dot must have a valid routable suffix to hit; a 20-byte
+            // payload is never routable.
+            let end = if payload == GITLAB_CLASSIC_LEN && !input.get(after).is_some_and(|&b| is_word(b)) {
+                Some(after)
+            } else if input.get(after) == Some(&b'.') && (GITLAB_PAYLOAD_MIN..=GITLAB_PAYLOAD_MAX).contains(&payload) {
+                Self::routable_end(input, after)
+            } else {
+                None
+            };
+            if let Some(end) = end {
+                hits.push(start..end);
+                at = end;
+            }
+        }
+    }
+}
+
+/// Every provider-key detector, one per line of `formats!`, then the JWT, private key block and
+/// routable GitLab PAT ones.
 pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
     let mut all: Vec<Box<dyn Detector>> = formats().into_iter().map(|f| Box::new(Fixed(f)) as Box<dyn Detector>).collect();
     all.push(Box::new(Jwt));
     all.push(Box::new(PrivateKeyBlock));
+    all.push(Box::new(GitlabPat));
     all
 }
 
@@ -713,6 +789,113 @@ mod tests {
         assert!(at(2).is_ok());
     }
 
+    fn quiet_gitlab_payload(len: usize) -> String {
+        quiet_body(Class::UrlSafe, len)
+    }
+
+    fn gitlab_routable(payload_len: usize, suffix: &str) -> String {
+        format!("glpat-{}{suffix}", quiet_gitlab_payload(payload_len))
+    }
+
+    #[test]
+    fn a_routable_gitlab_pat_is_redacted_whole() {
+        for (payload_len, suffix) in
+            [(27, ".01.ab1234567"), (38, ".01.ab1234567"), (27, ".ab1234567"), (300, ".01.ab1234567"), (300, ".ab1234567")]
+        {
+            let token = gitlab_routable(payload_len, suffix);
+            let text = format!("token = {token}\n");
+            let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+            let findings = scan.report.findings();
+            assert_eq!(findings.len(), 1, "payload {payload_len} suffix {suffix}");
+            assert_eq!(findings[0].kind().name(), "gitlab-pat");
+            assert_eq!(findings[0].range(), 8..8 + token.len(), "payload {payload_len} suffix {suffix}");
+            let redacted = crate::report::without_digests(&scan.redacted);
+            assert_eq!(redacted, "token = [ERK:gitlab-pat]\n");
+            assert!(!redacted.contains(&token));
+        }
+    }
+
+    #[test]
+    fn a_malformed_or_wrong_length_gitlab_pat_is_no_hit() {
+        for (name, text) in [
+            ("payload 26 versioned", gitlab_routable(26, ".01.ab1234567")),
+            ("payload 26 unversioned", gitlab_routable(26, ".ab1234567")),
+            ("payload 301 versioned", gitlab_routable(301, ".01.ab1234567")),
+            ("payload 301 unversioned", gitlab_routable(301, ".ab1234567")),
+            ("uppercase version", gitlab_routable(27, ".A1.ab1234567")),
+            ("uppercase length holder", gitlab_routable(27, ".01.Ab1234567")),
+            ("uppercase unversioned", gitlab_routable(27, ".Ab1234567")),
+            ("uppercase crc", gitlab_routable(27, ".01.ab123456A")),
+            ("suffix 8 unversioned", gitlab_routable(27, ".ab12345")),
+            ("suffix 10 unversioned", gitlab_routable(27, ".ab12345678")),
+            ("suffix 8 versioned", gitlab_routable(27, ".01.ab12345")),
+            ("suffix 10 versioned", gitlab_routable(27, ".01.ab12345678")),
+            ("second dot then 8", gitlab_routable(27, ".ab.cdefgh")),
+            ("trailing letter", format!("{}a", gitlab_routable(27, ".01.ab1234567"))),
+            ("trailing uppercase", format!("{}Z", gitlab_routable(27, ".ab1234567"))),
+            ("trailing digit", format!("{}7", gitlab_routable(27, ".01.ab1234567"))),
+            ("trailing underscore", format!("{}_", gitlab_routable(27, ".01.ab1234567"))),
+        ] {
+            let wrapped = format!("x {text} y");
+            let (redacted, kinds) = scan(&wrapped);
+            assert!(kinds.is_empty(), "{name}: {text:?} was a hit: {kinds:?}");
+            assert_eq!(redacted, wrapped, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_gitlab_payload_with_no_dots_is_no_format_hit() {
+        let text = format!("glpat-{}", quiet_gitlab_payload(27));
+        let mut hits = Hits::new(16);
+        GitlabPat.detect(text.as_bytes(), &mut hits);
+        assert!(hits.into_ranges().is_empty(), "{text:?} was a format hit");
+        let (redacted, kinds) = scan(&format!("x {text} y"));
+        assert!(kinds.is_empty(), "{text:?} was a hit");
+        assert_eq!(redacted, format!("x {text} y"));
+    }
+
+    #[test]
+    fn a_classic_gitlab_pat_is_still_one_hit_covering_the_classic_shape() {
+        let token = format!("glpat-{}", quiet_gitlab_payload(20));
+        let text = format!("token = {token}\n");
+        let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+        let findings = scan.report.findings();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].kind().name(), "gitlab-pat");
+        assert_eq!(findings[0].range(), 8..8 + token.len());
+        assert_eq!(crate::report::without_digests(&scan.redacted), "token = [ERK:gitlab-pat]\n");
+    }
+
+    #[test]
+    fn a_classic_gitlab_pat_before_a_dot_stays_a_classic_hit() {
+        let routable = gitlab_routable(27, ".01.ab1234567");
+        let (redacted, kinds) = scan(&format!("{routable}."));
+        assert_eq!(redacted, "[ERK:gitlab-pat].");
+        assert_eq!(kinds, ["gitlab-pat"]);
+
+        let classic = format!("glpat-{}", quiet_gitlab_payload(20));
+        for suffix in [".", ".ab.cdefghi", ".01.ab1234567"] {
+            let text = format!("{classic}{suffix}");
+            let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+            let findings = scan.report.findings();
+            assert_eq!(findings.len(), 1, "{suffix:?}");
+            assert_eq!(findings[0].kind().name(), "gitlab-pat");
+            assert_eq!(findings[0].range(), 0..classic.len(), "{suffix:?}");
+            assert_eq!(crate::report::without_digests(&scan.redacted), format!("[ERK:gitlab-pat]{suffix}"));
+        }
+    }
+
+    #[test]
+    fn a_gitlab_pat_inside_a_word_is_no_hit() {
+        let routable = gitlab_routable(27, ".01.ab1234567");
+        let classic = format!("glpat-{}", quiet_gitlab_payload(20));
+        for token in [&routable, &classic] {
+            let (redacted, kinds) = scan(&format!("x{token} _{token}"));
+            assert!(kinds.is_empty(), "{token:?} was a hit");
+            assert_eq!(redacted, format!("x{token} _{token}"));
+        }
+    }
+
     #[test]
     fn the_readme_lists_every_format_with_its_kind_and_prefix() {
         let readme = include_str!("../README.md");
@@ -728,7 +911,7 @@ mod tests {
             }
             kinds = kinds.saturating_add(1);
         }
-        for name in [Jwt::NAME, PrivateKeyBlock::NAME] {
+        for name in [Jwt::NAME, PrivateKeyBlock::NAME, GitlabPat::NAME] {
             assert!(rows.iter().any(|r| r.starts_with(&format!("| `{name}` |"))), "README has no row for {name}");
             kinds = kinds.saturating_add(1);
         }
