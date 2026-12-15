@@ -1,6 +1,9 @@
 # typos (scripts/lint.sh): spelling in code, docs and configs, in US English.
 [default]
 locale = "en-us"
+# Secrets that start with `$` in erk-scan's tests and docs (`$ecretP4ss`): a `$` value that is
+# no variable.
+extend-ignore-re = ['\$[Ee]cret[A-Za-z0-9]*']
 
 [default.extend-words]
 # mek, the source-control service in tinkworks.

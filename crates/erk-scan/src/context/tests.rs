@@ -1,0 +1,963 @@
+use super::*;
+use crate::scan::Scanner;
+use crate::{Limits, ScanError};
+
+fn scan(text: &str) -> (String, Vec<&'static str>) {
+    let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+    let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+    (String::from_utf8(scan.redacted).expect("utf-8"), kinds)
+}
+
+/// `text` redacts to `want` with findings of `kinds`, and redacting the result changes nothing.
+#[track_caller]
+fn check(text: &str, want: &str, kinds: &[&str]) {
+    let (redacted, found) = scan(text);
+    assert_eq!(redacted, want, "{text:?}");
+    assert_eq!(found, kinds, "{text:?}");
+    let (again, _) = scan(&redacted);
+    assert_eq!(again, redacted, "redacting {text:?} twice changed it");
+}
+
+/// `text` has no finding.
+#[track_caller]
+fn clean(text: &str) {
+    let (redacted, kinds) = scan(text);
+    assert!(kinds.is_empty(), "{text:?} was a hit: {redacted:?}");
+}
+
+const ASSIGN: &str = "secret-assignment";
+const ENV: &str = "env-secret";
+const JSON: &str = "json-secret";
+const YAML: &str = "yaml-secret";
+const CONN: &str = "connection-string-password";
+const URL: &str = "url-password";
+const AUTH: &str = "authorization-header";
+const API: &str = "api-key-header";
+const COOKIE: &str = "session-cookie";
+
+// --- key=value, key: value ---------------------------------------------------------------------
+
+#[test]
+fn a_generic_assignment_keeps_the_key_and_redacts_the_value() {
+    let r = "[ERK:secret-assignment]";
+    for (text, want) in [
+        ("login user=bob password=hunter2 next", format!("login user=bob password={r} next")),
+        ("run --password=hunter2 --verbose", format!("run --password={r} --verbose")),
+        ("spring.datasource.password = hunter2\n", format!("spring.datasource.password = {r}\n")),
+        ("GET /cb?code=1&access_token=abc123def&state=x", format!("GET /cb?code=1&access_token={r}&state=x")),
+        ("login failed, password: hunter2\n", format!("login failed, password: {r}\n")),
+        ("cfg = {password: \"hunter2\", apiKey: 'k3y-v4lue'}", format!("cfg = {{password: \"{r}\", apiKey: '{r}'}}")),
+        ("  $db_pass := hunter2;", format!("  $db_pass := {r};")),
+        ("opts = { :client_secret => \"abc123\" }", format!("opts = {{ :client_secret => \"{r}\" }}")),
+        ("x  PGPASSWORD=hunter2", format!("x  PGPASSWORD={r}")),
+    ] {
+        let kinds: Vec<&str> = want.matches(r).map(|_| ASSIGN).collect();
+        check(text, &want, &kinds);
+    }
+}
+
+#[test]
+fn a_generic_value_in_quotes_with_escapes_is_redacted_whole() {
+    let r = "[ERK:secret-assignment]";
+    check(r#"x.password = "hun\"ter\\2";"#, &format!(r#"x.password = "{r}";"#), &[ASSIGN]);
+    check(r"x.password = 'hun\'ter';", &format!("x.password = '{r}';"), &[ASSIGN]);
+    check("x.token = `abc123`;", &format!("x.token = `{r}`;"), &[ASSIGN]);
+    // A JS template literal may span lines.
+    check("x.token = `abc\ndef`;", &format!("x.token = `{r}`;"), &[ASSIGN]);
+    // A string with `\n` escapes is one value.
+    check(r#"x.secret = "line1\nline2";"#, &format!(r#"x.secret = "{r}";"#), &[ASSIGN]);
+}
+
+#[test]
+fn a_generic_quoted_value_does_not_span_lines_and_a_cut_off_one_is_redacted_to_its_line_end() {
+    let r = "[ERK:secret-assignment]";
+    check("x password=\"hunter2\nnext line", &format!("x password=\"{r}\nnext line"), &[ASSIGN]);
+}
+
+#[test]
+fn code_that_reads_a_secret_from_elsewhere_is_no_hit() {
+    for text in [
+        "password = getpass()",
+        "x token = os.environ[\"TOKEN\"]",
+        "self.password = password",
+        "x password = args.password",
+        "if password == \"x\": pass",
+        "x password = ${DB_PASSWORD}",
+        "x password=%(password)s",
+        "x token = {{ vault_token }}",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn keys_that_are_not_secret_are_no_hit() {
+    for text in [
+        "x password_hint=dog",
+        "x passwordless: true",
+        "x token_count: 3",
+        "x max_tokens=4096",
+        "x next_page_token=abc123",
+        "x secret_name=db-creds",
+        "x tokenizer=bpe",
+        "x key=value",
+        "x primary_key=id",
+        "x PWD=/home/me",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn empty_and_placeholder_values_are_no_hit() {
+    for text in [
+        "x password=",
+        "x password= ",
+        "x password=\"\"",
+        "x password=<password>",
+        "x password=\"<your password>\"",
+        "x password=changeme",
+        "x password=CHANGEME",
+        "x password=****",
+        "x password=xxxxxx",
+        "x password=...",
+        "x password=null",
+        "x api_key=YOUR_API_KEY",
+        "x password=[ERK:secret-assignment]",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn keys_in_prose_are_no_hit() {
+    for text in [
+        "Enter your password: it is printed on the card.",
+        "The password is stored in the vault.",
+        "Pass the token as the first argument.",
+        "See the \"password\" field below.",
+        "Rotate the api key: see the runbook",
+    ] {
+        clean(text);
+    }
+}
+
+// --- .env and shell ----------------------------------------------------------------------------
+
+#[test]
+fn an_env_line_keeps_the_name_and_redacts_the_value() {
+    let r = "[ERK:env-secret]";
+    check("DB_PASSWORD=hunter2\nDB_HOST=db\n", &format!("DB_PASSWORD={r}\nDB_HOST=db\n"), &[ENV]);
+    check("export API_TOKEN=abc123\n", &format!("export API_TOKEN={r}\n"), &[ENV]);
+    check("  STRIPE_SECRET=abc123\r\n", &format!("  STRIPE_SECRET={r}\r\n"), &[ENV]);
+    // As in dotenv, an unquoted value runs to its line end, so a shell command after the
+    // assignment is redacted with it: over-redacting a command is the safer error.
+    check("PGPASSWORD=hunter2 psql -h db\n", &format!("PGPASSWORD={r}\n"), &[ENV]);
+}
+
+#[test]
+fn an_env_value_in_quotes_with_escapes_is_redacted_whole() {
+    let r = "[ERK:env-secret]";
+    check("API_TOKEN=\"ab\\\"c\\\\d\"\n", &format!("API_TOKEN=\"{r}\"\n"), &[ENV]);
+    check("SECRET='it is $not expanded'\n", &format!("SECRET='{r}'\n"), &[ENV]);
+    check("TOKEN=ab\\ cd\n", &format!("TOKEN={r}\n"), &[ENV]);
+}
+
+#[test]
+fn an_env_value_spans_a_line_end_inside_quotes_or_after_a_backslash() {
+    let r = "[ERK:env-secret]";
+    check("PRIVATE_TOKEN=\"line one\nline two\"\nNEXT=1\n", &format!("PRIVATE_TOKEN=\"{r}\"\nNEXT=1\n"), &[ENV]);
+    check("SECRET='line one\nline two'\nNEXT=1\n", &format!("SECRET='{r}'\nNEXT=1\n"), &[ENV]);
+    check("API_KEY=abc\\\ndef\nNEXT=1\n", &format!("API_KEY={r}\nNEXT=1\n"), &[ENV]);
+    check("API_KEY=abc\\\r\ndef\r\nNEXT=1\r\n", &format!("API_KEY={r}\r\nNEXT=1\r\n"), &[ENV]);
+}
+
+#[test]
+fn env_values_that_are_references_or_empty_are_no_hit() {
+    for text in [
+        "PASSWORD=$PASSWORD\n",
+        "PASSWORD=${DB_PASSWORD:-}\n",
+        "PASSWORD=\n",
+        "PASSWORD= \n",
+        "PASSWORD=",
+        "PASSWORD=\"\"\n",
+        "PASSWORD_HINT=dog\n",
+        "PASSWORDLESS=true\n",
+        "TOKEN_COUNT=3\n",
+    ] {
+        clean(text);
+    }
+}
+
+// --- JSON -----------------------------------------------------------------------------------------
+
+#[test]
+fn a_json_field_keeps_the_key_and_redacts_the_string() {
+    let r = "[ERK:json-secret]";
+    check(r#"{"user": "bob", "password": "hunter2"}"#, &format!(r#"{{"user": "bob", "password": "{r}"}}"#), &[JSON]);
+    check(r#"{"clientSecret":"abc123","n":1}"#, &format!(r#"{{"clientSecret":"{r}","n":1}}"#), &[JSON]);
+    check("{'api_key': 'abc123'}", &format!("{{'api_key': '{r}'}}"), &[JSON]);
+    // Pretty-printed with the value on the next line.
+    check("{\n  \"token\":\n    \"abc123\"\n}", &format!("{{\n  \"token\":\n    \"{r}\"\n}}"), &[JSON]);
+}
+
+#[test]
+fn a_json_string_with_escapes_and_newline_escapes_is_one_value() {
+    let r = "[ERK:json-secret]";
+    check(r#"{"token":"ab\"c\\d"}"#, &format!(r#"{{"token":"{r}"}}"#), &[JSON]);
+    check(r#"{"client_secret": "line1\nline2\n"}"#, &format!(r#"{{"client_secret": "{r}"}}"#), &[JSON]);
+}
+
+#[test]
+fn json_inside_a_json_string_is_read_through_its_escapes() {
+    let r = "[ERK:json-secret]";
+    check(r#"{"body": "{\"password\":\"hunter2\"}"}"#, &format!(r#"{{"body": "{{\"password\":\"{r}\"}}"}}"#), &[JSON]);
+    // `\\\"` is an escaped quote of the inner string, part of the value.
+    check(r#""{\"token\": \"ab\\\"c\"}""#, &format!(r#""{{\"token\": \"{r}\"}}""#), &[JSON]);
+}
+
+#[test]
+fn an_assignment_inside_a_string_ends_at_an_escape() {
+    let r = "[ERK:secret-assignment]";
+    check(r#"log("user=bob\npassword=hunter2\n")"#, &format!(r#"log("user=bob\npassword={r}\n")"#), &[ASSIGN]);
+    check("docker run -e \"PASSWORD=hunter2\" img", &format!("docker run -e \"PASSWORD={r}\" img"), &[ASSIGN]);
+}
+
+#[test]
+fn a_json_string_does_not_span_a_raw_line_end_and_a_cut_off_one_is_redacted_to_its_line_end() {
+    let r = "[ERK:json-secret]";
+    check("{\"password\": \"hunter2\n\"user\": \"bob\"}", &format!("{{\"password\": \"{r}\n\"user\": \"bob\"}}"), &[JSON]);
+}
+
+#[test]
+fn json_fields_that_are_not_secret_strings_are_no_hit() {
+    for text in [
+        r#"{"password": null}"#,
+        r#"{"password": ""}"#,
+        r#"{"password": true}"#,
+        r#"{"password_hint": "dog"}"#,
+        r#"{"passwordless": true}"#,
+        r#"{"token_count": 3}"#,
+        r#"{"eos_token": "[EOS]"}"#,
+        r#"{"password": "${DB_PASSWORD}"}"#,
+        r#"{"password": "<password>"}"#,
+        r#"{"password": process.env.PASSWORD}"#,
+    ] {
+        clean(text);
+    }
+}
+
+// --- YAML -----------------------------------------------------------------------------------------
+
+#[test]
+fn a_yaml_field_keeps_the_key_and_redacts_the_value() {
+    let r = "[ERK:yaml-secret]";
+    check("db:\n  password: hunter2\n  host: db\n", &format!("db:\n  password: {r}\n  host: db\n"), &[YAML]);
+    check("users:\n  - name: bob\n  - api_key: abc123\n", &format!("users:\n  - name: bob\n  - api_key: {r}\n"), &[YAML]);
+    check("password: hunter2 # rotate monthly\n", &format!("password: {r} # rotate monthly\n"), &[YAML]);
+    check("password: !!str hunter2\n", &format!("password: !!str {r}\n"), &[YAML]);
+}
+
+#[test]
+fn a_yaml_value_in_quotes_with_escapes_is_redacted_whole() {
+    let r = "[ERK:yaml-secret]";
+    check("token: \"ab\\\"c\\\\d\"\n", &format!("token: \"{r}\"\n"), &[YAML]);
+    check("token: 'it''s here'\n", &format!("token: '{r}'\n"), &[YAML]);
+    // Quoted scalars may span lines.
+    check("token: \"line one\n  line two\"\nnext: 1\n", &format!("token: \"{r}\"\nnext: 1\n"), &[YAML]);
+}
+
+#[test]
+fn a_yaml_block_scalar_is_redacted_through_its_last_indented_line() {
+    let r = "[ERK:yaml-secret]";
+    let text = "tls:\n  private_key: |\n    line one\n\n    line two\n  other: x\n";
+    check(text, &format!("tls:\n  private_key: |\n    {r}\n  other: x\n"), &[YAML]);
+    let text = "secret: >-  # folded\n  part one\n  part two\nnext: 1\n";
+    check(text, &format!("secret: >-  # folded\n  {r}\nnext: 1\n"), &[YAML]);
+    let text = "- token: |+\n    abc\n- token: x2\n";
+    check(text, &format!("- token: |+\n    {r}\n- token: {r}\n"), &[YAML, YAML]);
+}
+
+#[test]
+fn yaml_fields_that_are_not_secret_values_are_no_hit() {
+    for text in [
+        "passwordless: true\n",
+        "token_count: 3\n",
+        "password_hint: dog\n",
+        "password:\n  file: /run/secret\n",
+        "password: \"\"\n",
+        "password: ~\n",
+        "password: null\n",
+        "password: ${PASSWORD}\n",
+        "password: <password>\n",
+        "password: changeme\n",
+        "password: *default_password\n",
+        "password: {from: vault}\n",
+        "token: |\n\nnext: 1\n",
+        "Password: use the one in the vault\n",
+        "eos_token: \"[EOS]\"\n",
+    ] {
+        clean(text);
+    }
+}
+
+// --- connection strings ----------------------------------------------------------------------------
+
+#[test]
+fn a_database_or_broker_url_keeps_the_user_and_host_and_redacts_the_password() {
+    let r = "[ERK:connection-string-password]";
+    for (scheme, user) in
+        [("postgres", "app"), ("postgresql+asyncpg", "app"), ("mysql", "root"), ("mongodb+srv", "app"), ("redis", ""), ("amqp", "guest")]
+    {
+        let text = format!("DATABASE_URL={scheme}://{user}:hunter2@db.internal:5432/app?sslmode=require\n");
+        check(&text, &format!("DATABASE_URL={scheme}://{user}:{r}@db.internal:5432/app?sslmode=require\n"), &[CONN]);
+    }
+    // An unescaped `@` or `:` in the password is covered: the password runs to the last `@`.
+    check("postgres://app:p@ss:w0rd@db/app", &format!("postgres://app:{r}@db/app"), &[CONN]);
+    check("jdbc:mysql://app:hunter2@db/app", &format!("jdbc:mysql://app:{r}@db/app"), &[CONN]);
+}
+
+#[test]
+fn a_key_value_connection_string_redacts_its_password() {
+    let r = "[ERK:connection-string-password]";
+    check(
+        "dsn: host=db port=5432 dbname=app user=app password=hunter2 sslmode=require\n",
+        &format!("dsn: host=db port=5432 dbname=app user=app password={r} sslmode=require\n"),
+        &[CONN],
+    );
+    check(
+        "Server=db;Database=app;User Id=sa;Password=hunter2;Encrypt=true",
+        &format!("Server=db;Database=app;User Id=sa;Password={r};Encrypt=true"),
+        &[CONN],
+    );
+    check("x Uid=sa;Pwd=hunter2;Server=db", &format!("x Uid=sa;Pwd={r};Server=db"), &[CONN]);
+    // libpq quoting: a quoted value with escapes.
+    check(r"host=db password='hun ter\'2' dbname=app", &format!("host=db password='{r}' dbname=app"), &[CONN]);
+    // At the start of a line it is still a connection string, not a shell variable.
+    check("password=hunter2 host=db\n", &format!("password={r} host=db\n"), &[CONN]);
+    // Inside a JSON string, the value ends at the closing quote.
+    check(r#"{"dsn": "host=db password=hunter2"}"#, &format!(r#"{{"dsn": "host=db password={r}"}}"#), &[CONN]);
+}
+
+#[test]
+fn connection_strings_without_a_password_are_no_hit() {
+    for text in [
+        "postgres://app@db/app",
+        "postgres://app:@db/app",
+        "postgres://app:${DB_PASSWORD}@db/app",
+        "redis://localhost:6379/0",
+        "mongodb://db1:27017,db2:27017/app",
+        "x pwd=/home/me",
+    ] {
+        clean(text);
+    }
+}
+
+// --- URLs -------------------------------------------------------------------------------------------
+
+#[test]
+fn a_url_keeps_the_user_and_host_and_redacts_the_password() {
+    let r = "[ERK:url-password]";
+    check("see https://bob:hunter2@example.com/a?b=c", &format!("see https://bob:{r}@example.com/a?b=c"), &[URL]);
+    check(
+        "git clone https://x-access-token:abc123def@example.com/o/r.git",
+        &format!("git clone https://x-access-token:{r}@example.com/o/r.git"),
+        &[URL],
+    );
+    check("[repo](ftp://bob:hunter2@files.example.com)", &format!("[repo](ftp://bob:{r}@files.example.com)"), &[URL]);
+    check("\"https://bob:hunter2@example.com\"", &format!("\"https://bob:{r}@example.com\""), &[URL]);
+}
+
+#[test]
+fn urls_without_a_password_are_no_hit() {
+    for text in [
+        "https://example.com:8443/x",
+        "https://bob@example.com/x",
+        "ssh://git@example.com/o/r.git",
+        "https://bob:<password>@example.com",
+        "https://bob:****@example.com",
+        "http://a:b",
+        "https://example.com/@bob:x",
+        "://bob:hunter2@x",
+    ] {
+        clean(text);
+    }
+}
+
+// --- headers ---------------------------------------------------------------------------------------
+
+#[test]
+fn an_authorization_header_keeps_the_scheme_and_redacts_the_credentials() {
+    let r = "[ERK:authorization-header]";
+    check("Authorization: Bearer abc.def-123\n", &format!("Authorization: Bearer {r}\n"), &[AUTH]);
+    check("proxy-authorization: Basic dXNlcjpwYXNz\r\n", &format!("proxy-authorization: Basic {r}\r\n"), &[AUTH]);
+    check("curl -H \"Authorization: token abc123\" https://x", &format!("curl -H \"Authorization: token {r}\" https://x"), &[AUTH]);
+    check("curl -H 'authorization: Bearer abc123' x", &format!("curl -H 'authorization: Bearer {r}' x"), &[AUTH]);
+    check(r#"{"Authorization": "Bearer abc123"}"#, &format!(r#"{{"Authorization": "Bearer {r}"}}"#), &[AUTH]);
+    check("Authorization: abc123token\n", &format!("Authorization: {r}\n"), &[AUTH]);
+    // A scheme with parameters: everything after the scheme.
+    check(
+        "Authorization: AWS4-HMAC-SHA256 Credential=k/20250101/us/s3/aws4_request, Signature=abc\n",
+        &format!("Authorization: AWS4-HMAC-SHA256 {r}\n"),
+        &[AUTH],
+    );
+}
+
+#[test]
+fn a_header_inside_a_quoted_string_ends_where_an_escape_starts() {
+    let r = "[ERK:authorization-header]";
+    // Headers do not span lines; inside a JSON string, the `\r\n` escape ends the value.
+    check(
+        r#"{"raw": "GET / HTTP/1.1\r\nAuthorization: Basic dXNlcjpwYXNz\r\nHost: x"}"#,
+        &format!(r#"{{"raw": "GET / HTTP/1.1\r\nAuthorization: Basic {r}\r\nHost: x"}}"#),
+        &[AUTH],
+    );
+    check(r#"x = "Authorization: Bearer abc\"d""#, &format!(r#"x = "Authorization: Bearer {r}\"d""#), &[AUTH]);
+}
+
+#[test]
+fn authorization_headers_without_credentials_are_no_hit() {
+    for text in [
+        "Authorization: Bearer ${TOKEN}\n",
+        "Authorization: Bearer <token>\n",
+        "Authorization: Bearer\n",
+        "Authorization:\n",
+        "Authorization: see the docs\n",
+        "Send the Authorization header with each request.",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn an_api_key_header_redacts_its_value() {
+    let r = "[ERK:api-key-header]";
+    check("X-Api-Key: abc123\n", &format!("X-Api-Key: {r}\n"), &[API]);
+    check("x-api-key:abc123\n", &format!("x-api-key:{r}\n"), &[API]);
+    check(r#"headers = {"X-Auth-Token": "abc123"}"#, &format!(r#"headers = {{"X-Auth-Token": "{r}"}}"#), &[API]);
+    check("curl -H 'PRIVATE-TOKEN: abc123' x", &format!("curl -H 'PRIVATE-TOKEN: {r}' x"), &[API]);
+}
+
+#[test]
+fn api_key_headers_without_a_key_are_no_hit() {
+    for text in ["X-Api-Key: ${API_KEY}\n", "X-Api-Key: set it to your key\n", "X-Api-Key:\n", "X-Api-Key: <key>\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_cookie_header_redacts_session_cookies_only() {
+    let r = "[ERK:session-cookie]";
+    check("Cookie: theme=dark; sessionid=abc123; lang=en\n", &format!("Cookie: theme=dark; sessionid={r}; lang=en\n"), &[COOKIE]);
+    check("Set-Cookie: PHPSESSID=abc123; Path=/; HttpOnly\n", &format!("Set-Cookie: PHPSESSID={r}; Path=/; HttpOnly\n"), &[COOKIE]);
+    check("Cookie: _gh_sess=\"abc123\"; connect.sid=s%3Aabc\n", &format!("Cookie: _gh_sess=\"{r}\"; connect.sid={r}\n"), &[COOKIE, COOKIE]);
+    check("Cookie: remember_user_token=abc123\n", &format!("Cookie: remember_user_token={r}\n"), &[COOKIE]);
+}
+
+#[test]
+fn cookies_that_are_not_sessions_or_are_empty_are_no_hit() {
+    for text in ["Cookie: theme=dark; lang=en\n", "Cookie: session=\n", "Cookie: sid=; theme=dark\n", "Set-Cookie: session=<value>\n"] {
+        clean(text);
+    }
+}
+
+// --- together ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_provider_key_in_a_context_is_named_by_its_format() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    let (redacted, kinds) = scan(&format!("GITHUB_TOKEN={key}\n"));
+    assert_eq!(redacted, "GITHUB_TOKEN=[ERK:github-pat]\n");
+    assert_eq!(kinds, ["github-pat"]);
+}
+
+#[test]
+fn ordinary_config_and_prose_are_no_hit() {
+    for text in [
+        "name: app\nreplicas: 3\nimage: app:1.2\n",
+        "{\"name\": \"app\", \"tokens\": [1, 2], \"key\": \"id\"}",
+        "HOME=/home/me\nPATH=/usr/bin\n",
+        "Forgot your password? Reset it from the login page.",
+        "https://example.com/reset-password?step=2",
+        "the token: a string the server gives you",
+    ] {
+        clean(text);
+    }
+}
+
+// --- regressions: secrets the first review found unredacted (PR #45) ---------------------------------
+
+#[test]
+fn a_dollar_value_outside_shell_is_a_secret() {
+    check(r#"{"password": "$ecretP4ss"}"#, r#"{"password": "[ERK:json-secret]"}"#, &[JSON]);
+    check("password: $Ecret99\n", "password: [ERK:yaml-secret]\n", &[YAML]);
+    check("x password=$ecretP4ss", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check("Authorization: Bearer $TOKEN\n", "Authorization: Bearer [ERK:authorization-header]\n", &[AUTH]);
+    // In single quotes a shell does not expand `$`.
+    check("PASSWORD='$ecretP4ss'\n", "PASSWORD='[ERK:env-secret]'\n", &[ENV]);
+    // A default after `:-` may be the secret itself.
+    check("PASSWORD=${DB_PASSWORD:-hunter2x}\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    // erk's placeholder is one only as the whole value.
+    check(r#"x password="[ERK:x]realsecret""#, r#"x password="[ERK:secret-assignment]""#, &[ASSIGN]);
+    // In shell and `.env` values, and as `${NAME}` anywhere, a reference is still no hit.
+    for text in ["PASSWORD=$PASSWORD\n", "PASSWORD=\"$DB_PASSWORD\"\n", r#"{"password": "${DB_PASSWORD}"}"#, "password: ${PASSWORD}\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn an_unquoted_value_with_brackets_is_redacted_whole() {
+    let r = "[ERK:secret-assignment]";
+    for value in ["p@ss[w0rd]", "hunter(2)", "abc{def}", "[realsecret]", "abc<def>ghi", "abc)def"] {
+        check(&format!("x password={value}"), &format!("x password={r}"), &[ASSIGN]);
+    }
+    // A closer that no opener in the value matches ends it when the value could end there.
+    check("f(password=hunter2x)", &format!("f(password={r})"), &[ASSIGN]);
+    check("[password=hunter2x], x", &format!("[password={r}], x"), &[ASSIGN]);
+    // A command substitution outside shell is no placeholder; the value still ends at a blank.
+    check("x password=$(cat /run/secret)", &format!("x password={r} /run/secret)"), &[ASSIGN]);
+}
+
+#[test]
+fn a_blank_after_a_bare_equals_does_not_empty_the_value() {
+    check("db.password= hunter2x\n", "db.password= [ERK:secret-assignment]\n", &[ASSIGN]);
+    check("[db]\npassword= hunter2x\n", "[db]\npassword= [ERK:env-secret]\n", &[ENV]);
+    // libpq skips blanks after `=` too.
+    check("host=db dbname=app password= user=app", "host=db dbname=app password= [ERK:connection-string-password]", &[CONN]);
+}
+
+#[test]
+fn a_key_in_mixed_case_is_secret() {
+    check("PassWord=hunter2x\n", "PassWord=[ERK:env-secret]\n", &[ENV]);
+    check("x userPassWord=hunter2x", "x userPassWord=[ERK:secret-assignment]", &[ASSIGN]);
+    check("PassPhrase: hunter2x\n", "PassPhrase: [ERK:yaml-secret]\n", &[YAML]);
+    for text in ["x nextPageToken=abc123", "x maxToken=abc123", "PassWordHint: dog\n", "PassWordLess: true\n"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_quoted_key_with_an_unquoted_value_is_read() {
+    check("\"password\": hunter2x\n", "\"password\": [ERK:json-secret]\n", &[JSON]);
+    check("'db_password': hunter2x\n", "'db_password': [ERK:json-secret]\n", &[JSON]);
+    check("  - \"token\": correct horse battery\n", "  - \"token\": [ERK:json-secret]\n", &[JSON]);
+    check("{\n  \"password\": 12345,\n  \"n\": 1\n}", "{\n  \"password\": [ERK:json-secret],\n  \"n\": 1\n}", &[JSON]);
+    check(r#"{"password": 12345}"#, r#"{"password": [ERK:json-secret]}"#, &[JSON]);
+    check("\"secret\": |\n  line one\n  line two\nnext: 1\n", "\"secret\": |\n  [ERK:json-secret]\nnext: 1\n", &[JSON]);
+}
+
+#[test]
+fn a_blank_before_a_header_colon_keeps_the_header() {
+    check("{\n  \"Authorization\" : \"Bearer abc123def\"\n}", "{\n  \"Authorization\" : \"Bearer [ERK:authorization-header]\"\n}", &[AUTH]);
+    check("X-Api-Key : abc123def\n", "X-Api-Key : [ERK:api-key-header]\n", &[API]);
+}
+
+#[test]
+fn a_url_password_with_a_path_query_or_fragment_byte_is_redacted_whole() {
+    let r = "[ERK:connection-string-password]";
+    for password in ["p#ss", "p/ss", "p?ss", "p/s@s"] {
+        check(&format!("postgres://app:{password}@db/app"), &format!("postgres://app:{r}@db/app"), &[CONN]);
+    }
+    check("https://bob:p/ss@example.com/x", "https://bob:[ERK:url-password]@example.com/x", &[URL]);
+    // An `@` in the path or query after the host is not the user info's.
+    check("https://bob:hunter2@example.com/x?email=a@b.com", "https://bob:[ERK:url-password]@example.com/x?email=a@b.com", &[URL]);
+    for text in ["https://example.com/x?to=a:b@c", "http://[::1]:8080/x@y"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_connection_string_value_is_read_through_its_quoting() {
+    let r = "[ERK:connection-string-password]";
+    check(
+        "Driver={ODBC Driver 18};Server=db;Uid=sa;Pwd={p;ss w0rd};",
+        &format!("Driver={{ODBC Driver 18}};Server=db;Uid=sa;Pwd={{{r}}};"),
+        &[CONN],
+    );
+    check("Server=db;Uid=sa;Pwd={a}}b;c};x=1", &format!("Server=db;Uid=sa;Pwd={{{r}}};x=1"), &[CONN]);
+    check(r#"Server=db;User Id=sa;Password="a""b;c";"#, &format!(r#"Server=db;User Id=sa;Password="{r}";"#), &[CONN]);
+    check(r"host=db user=app password=ab\cd dbname=x", &format!("host=db user=app password={r} dbname=x"), &[CONN]);
+    // Cut off inside braces: redacted to the line end.
+    check("Server=db;Pwd={p;ss w0rd\nnext", &format!("Server=db;Pwd={{{r}\nnext"), &[CONN]);
+}
+
+#[test]
+fn an_env_value_keeps_hash_semicolon_and_ampersand() {
+    let r = "[ERK:env-secret]";
+    for value in ["#Hunter2x", "abc;def", "abc&def", "abc|def>x", "correct horse"] {
+        check(&format!("DB_PASSWORD={value}\n"), &format!("DB_PASSWORD={r}\n"), &[ENV]);
+    }
+    // A `#` after a blank starts a comment.
+    check("DB_PASSWORD=abc;def # rotate\n", &format!("DB_PASSWORD={r} # rotate\n"), &[ENV]);
+    check("PASSWORD=#set me\n", &format!("PASSWORD={r}\n"), &[ENV]);
+}
+
+#[test]
+fn a_cut_off_value_that_may_span_lines_is_redacted_to_the_end_of_input() {
+    check("password: \"line1\n  line2secret", "password: \"[ERK:yaml-secret]", &[YAML]);
+    check("API_TOKEN=\"line1\nline2secret\nline3", "API_TOKEN=\"[ERK:env-secret]", &[ENV]);
+    check("SECRET='line1\nline2secret", "SECRET='[ERK:env-secret]", &[ENV]);
+    // Escaped JSON inside a JSON string, cut off mid-value (a truncated log line).
+    check(r#"{\"password\":\"hunter2x"#, r#"{\"password\":\"[ERK:json-secret]"#, &[JSON]);
+    check("{\\\"password\\\":\\\"hunter2x\nnext", "{\\\"password\\\":\\\"[ERK:json-secret]\nnext", &[JSON]);
+}
+
+#[test]
+fn a_value_that_only_resembles_the_key_is_a_secret() {
+    let r = "[ERK:secret-assignment]";
+    check("x secret=top_secret", &format!("x secret={r}"), &[ASSIGN]);
+    check("x password=My.Password", &format!("x password={r}"), &[ASSIGN]);
+    check("x password = new_password", &format!("x password = {r}"), &[ASSIGN]);
+    // Code that reads a field of the key's own name is still no hit.
+    for text in ["x password = args.password", "x token = self.config.TOKEN", r#"{"password": process.env.PASSWORD}"#] {
+        clean(text);
+    }
+}
+
+#[test]
+fn overlapping_hits_merge_into_one_finding_named_by_the_first_to_start() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    // The JSON value starts at `Bearer`, before the key: the union is one `json-secret`.
+    let (redacted, kinds) = scan(&format!(r#"{{"token": "Bearer {key}"}}"#));
+    assert_eq!(redacted, r#"{"token": "[ERK:json-secret]"}"#);
+    assert_eq!(kinds, [JSON]);
+}
+
+// --- regressions: secrets the second review found unredacted (PR #45) --------------------------------
+
+#[test]
+fn a_dollar_value_is_a_reference_only_with_an_env_var_name() {
+    // A line-start `name=` may be a `.properties` or INI line, which reads `$` literally.
+    check("password=$ecretP4ss", "password=[ERK:env-secret]", &[ENV]);
+    check("db_password=$Ecret99", "db_password=[ERK:env-secret]", &[ENV]);
+    check("[db]\npassword=$ecretP4ss", "[db]\npassword=[ERK:env-secret]", &[ENV]);
+    check("PASSWORD=$hunter\n", "PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    check("PASSWORD=\"$Ecret99\"\n", "PASSWORD=\"[ERK:env-secret]\"\n", &[ENV]);
+    check("x password=${db.password}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(r#"{"password": "${Hunter2x}"}"#, r#"{"password": "[ERK:json-secret]"}"#, &[JSON]);
+    for text in ["PASSWORD=$DB_PASSWORD\n", "PASSWORD=$_X1\n", "PASSWORD=\"${DB_PASSWORD}\"\n", "x password=${DB_PASSWORD-}"] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_blank_and_a_hash_right_after_the_separator_are_part_of_the_value() {
+    // python-dotenv and Java `.properties` both read these as `#Hunter2x`.
+    check("DB_PASSWORD= #Hunter2x", "DB_PASSWORD= [ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=\t#Hunter2x", "DB_PASSWORD=\t[ERK:env-secret]", &[ENV]);
+    check("password= #Hunter2x", "password= [ERK:env-secret]", &[ENV]);
+    check("PASSWORD= # set me\n", "PASSWORD= [ERK:env-secret]\n", &[ENV]);
+    check("password: #Hunter2x\n", "password: [ERK:yaml-secret]\n", &[YAML]);
+    check("x password= #Hunter2x", "x password= [ERK:secret-assignment]", &[ASSIGN]);
+    // After a value, a blank and `#` start a comment.
+    check("DB_PASSWORD=abc #c\n", "DB_PASSWORD=[ERK:env-secret] #c\n", &[ENV]);
+    check("password: abc #c\n", "password: [ERK:yaml-secret] #c\n", &[YAML]);
+}
+
+#[test]
+fn a_command_substitution_is_a_secret() {
+    check("DB_PASSWORD=$(echo -n 'Hunter2x' | base64)", "DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("export DB_PASSWORD=$(echo Hunter2x)", "export DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=`echo Hunter2x`", "DB_PASSWORD=[ERK:env-secret]", &[ENV]);
+    check("DB_PASSWORD=\"$(printf %s Hunter2x)\"", "DB_PASSWORD=\"[ERK:env-secret]\"", &[ENV]);
+    check("TOKEN=$(vault read -field=token secret/x)\n", "TOKEN=[ERK:env-secret]\n", &[ENV]);
+    check("TOKEN=`cat /run/token`\n", "TOKEN=[ERK:env-secret]\n", &[ENV]);
+}
+
+#[test]
+fn a_template_is_a_placeholder_only_in_its_simplest_form() {
+    check("x password={{ lookup('env','X') | default('Hunter2x') }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(r#"password: "{{ .Values.pw | default \"Hunter2x\" }}""#, r#"password: "[ERK:yaml-secret]""#, &[YAML]);
+    check("x password={{ a, api_token=Hunter2x }}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    // A statement is no value: it and the text up to the next blank are redacted.
+    check("x password={% if x %}Hunter2x{% endif %}", "x password=[ERK:secret-assignment] endif %}", &[ASSIGN]);
+    check("x password=<%= ENV.fetch('X', 'Hunter2x') %>", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check("x password={{x=1}}", "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    for text in [
+        "x password={{ vault_token }}",
+        "x password={{x}}",
+        "x password={{ db.password | b64enc | quote }}",
+        "password: \"{{ .Values.pw }}\"\n",
+        "password: \"{{ .Values.pw | b64enc }}\"\n",
+        "x password=<%= db_password %>",
+        "x password=#{db.password}",
+        "x password=%(password)s",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_long_or_unclosed_template_is_redacted_whole() {
+    let long = "a".repeat(300);
+    check(&format!("x password={{{{ {long} }}}}Hunter2x"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    // Simple but longer than the cap: no placeholder.
+    check(&format!("x password={{{{{long}}}}}"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    check(
+        &format!("x password={{{{ {long} }}}} token=Hunter2x"),
+        "x password=[ERK:secret-assignment] token=[ERK:secret-assignment]",
+        &[ASSIGN, ASSIGN],
+    );
+    // No closer on the line: redacted to the line end.
+    check("x password={{ Hunter2x and more\nnext", "x password=[ERK:secret-assignment]\nnext", &[ASSIGN]);
+    for opener in ["{{", "#{", "{%", "<%"] {
+        check(&format!("x password={opener}"), "x password=[ERK:secret-assignment]", &[ASSIGN]);
+    }
+}
+
+#[test]
+fn a_url_password_runs_to_the_last_at_of_the_authority_even_after_digits() {
+    let r = "[ERK:connection-string-password]";
+    for password in ["1234#abcd", "2024/abc", "1234?x"] {
+        check(&format!("postgres://app:{password}@db/app"), &format!("postgres://app:{r}@db/app"), &[CONN]);
+    }
+    // An `@` in the user is part of it: the password starts at the first `:`.
+    check("postgres://a@b:Hunter2x@db/app", &format!("postgres://a@b:{r}@db/app"), &[CONN]);
+    // An IPv6 host after the user info.
+    check("postgres://app:pa[ss@[::1]:5432/db", &format!("postgres://app:{r}@[::1]:5432/db"), &[CONN]);
+    check("https://user:pa]ss@[fe80::1%25en0]:8443/x", "https://user:[ERK:url-password]@[fe80::1%25en0]:8443/x", &[URL]);
+    // A port with an `@` after it may be a password.
+    check("https://example.com:8443/users/@me", "https://example.com:[ERK:url-password]@me", &[URL]);
+    for text in ["https://example.com:8443/users/me", "https://[::1]:8443/a?b=u:p@c", "ssh://git@example.com:22/o/r.git"] {
+        clean(text);
+    }
+}
+
+// --- limits -------------------------------------------------------------------------------------------
+
+/// Two secrets of each kind, with the detector that finds them.
+fn two_of_each() -> Vec<(Box<dyn Detector>, &'static str)> {
+    vec![
+        (Box::new(Header(HeaderKind::Authorization)), "Authorization: Bearer abc123\nAuthorization: Bearer def456\n"),
+        (Box::new(Header(HeaderKind::ApiKey)), "X-Api-Key: abc123\nX-Api-Key: def456\n"),
+        (Box::new(Header(HeaderKind::Cookie)), "Cookie: sid=abc123; session=def456\n"),
+        (Box::new(Url), "https://a:abc123@x https://b:def456@y"),
+        (Box::new(ConnectionString), "postgres://a:abc123@db host=db password=def456"),
+        (Box::new(Assignment(Syntax::Json)), r#"{"password": "abc123", "token": "def456"}"#),
+        (Box::new(Assignment(Syntax::Yaml)), "password: abc123\ntoken: def456\n"),
+        (Box::new(Assignment(Syntax::Env)), "PASSWORD=abc123\nTOKEN=def456\n"),
+        (Box::new(Assignment(Syntax::Generic)), "x password=abc123 token=def456"),
+    ]
+}
+
+#[test]
+fn each_detector_stops_only_after_the_hit_limit_is_exceeded() {
+    for (detector, text) in two_of_each() {
+        let mut hits = Hits::new(1);
+        detector.detect(text.as_bytes(), &mut hits);
+        assert!(hits.overflowed(), "{}: a second hit was not pushed", detector.kind());
+        let mut hits = Hits::new(2);
+        detector.detect(text.as_bytes(), &mut hits);
+        assert!(!hits.overflowed(), "{}", detector.kind());
+        assert_eq!(hits.into_ranges().len(), 2, "{}", detector.kind());
+    }
+}
+
+#[test]
+fn a_scan_past_the_hit_limit_fails_closed() {
+    for (detector, text) in two_of_each() {
+        let kind = detector.kind();
+        let at = |max_hits| {
+            Scanner::new(two_of_each().into_iter().filter(|(d, _)| d.kind() == kind).map(|(d, _)| d).collect())
+                .with_limits(Limits { max_hits, ..Limits::default() })
+                .scan(text.as_bytes())
+        };
+        assert_eq!(at(1), Err(ScanError::TooManyHits { limit: 1 }), "{kind}");
+        assert!(at(2).is_ok(), "{kind}");
+    }
+}
+
+/// Scans each unit repeated to 1 MiB. A quadratic scan of any of them takes minutes; a linear one
+/// well under a second (unoptimized).
+#[expect(clippy::disallowed_methods, reason = "timing is the feature: a quadratic scan takes minutes here, a linear one milliseconds")]
+fn scans_in_linear_time(units: &[&str]) {
+    let size: usize = 1 << 20;
+    let started = std::time::Instant::now();
+    for unit in units {
+        let text = unit.repeat(size.checked_div(unit.len()).unwrap_or(0));
+        let scan = Scanner::default().scan(text.as_bytes());
+        assert!(scan.is_ok() || scan == Err(ScanError::TooManyHits { limit: Limits::DEFAULT_MAX_HITS }), "{unit:?}");
+    }
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+}
+
+#[test]
+fn adversarial_assignments_scan_in_linear_time() {
+    scans_in_linear_time(&[
+        "password= ",
+        "password=",
+        "\"password=\" ",
+        "password: ",
+        "password:",
+        "a=",
+        "PasswordPasswordPassword",
+        "PASSWORD=\\\n",
+    ]);
+}
+
+#[test]
+fn adversarial_quotes_and_blocks_scan_in_linear_time() {
+    scans_in_linear_time(&[
+        "password: \"\n",
+        "password: '\n",
+        "password: |\n",
+        "  - token: >\n",
+        "\"password\": \"",
+        "\"password\":",
+        "{\"token\":\"\\",
+        "export TOKEN=\"",
+        "x token='",
+        "host=db password='",
+    ]);
+}
+
+#[test]
+fn adversarial_connection_string_braces_and_quote_escapes_scan_in_linear_time() {
+    scans_in_linear_time(&["Server=db;Pwd={", "Server=db;Pwd={a}}", "}}", "Server=db;Password=\"a\"\"", "\"\"", "host=db password=ab\\"]);
+}
+
+#[test]
+fn adversarial_generic_brackets_and_templates_scan_in_linear_time() {
+    scans_in_linear_time(&["x password=(", "x password=)a", "x password=[", "x password={{", "x password={{,"]);
+    // Templates read through a closer far away, or never closed on a 1 MiB line.
+    let long = format!("x password={{{{ {} }}}}a ", "a".repeat(4096));
+    scans_in_linear_time(&[&long, "x password={{ ", "x password={{ }}", "x password=#{", "x password={%%}", "{{ a.b | c }}"]);
+}
+
+#[test]
+fn adversarial_quoted_keys_env_values_and_url_paths_scan_in_linear_time() {
+    scans_in_linear_time(&[
+        "\"password\": ",
+        "\"password\": |\n",
+        "DB_PASSWORD=a ",
+        "DB_PASSWORD=\"",
+        "{\\\"password\\\":\\\"",
+        "postgres://a:p/s@",
+        "postgres://a:1/@",
+        "://a@://a:",
+        "https://a@b:1/",
+        "https://a:1/",
+        "https://a:b/",
+        "PassWordPassWord",
+    ]);
+}
+
+// --- the table ----------------------------------------------------------------------------------------
+
+#[test]
+fn the_readme_lists_every_context_kind() {
+    let readme = include_str!("../../README.md");
+    let section = readme.split("## Context detectors").nth(1).expect("a Context detectors section");
+    let rows: Vec<&str> =
+        section.lines().take_while(|l| !l.starts_with("## ")).filter(|l| l.starts_with("| ") && !l.starts_with("| ---")).skip(1).collect();
+    let kinds: Vec<&str> = detectors().iter().map(|d| d.kind().name()).collect();
+    for kind in &kinds {
+        assert!(rows.iter().any(|r| r.contains(&format!("| `{kind}` |"))), "README has no row for {kind}");
+    }
+    // Rows of this table must not start with a backtick: the format table's test counts those.
+    assert!(rows.iter().all(|r| !r.starts_with("| `")), "a context row starts with a backtick");
+    let mut unique = kinds.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    assert_eq!(rows.len(), unique.len(), "README rows and context kinds differ");
+}
+
+#[test]
+fn every_context_kind_has_its_own_name() {
+    let mut names: Vec<&str> = detectors().iter().map(|d| d.kind().name()).collect();
+    let count = names.len();
+    names.sort_unstable();
+    names.dedup();
+    assert_eq!(names.len(), count);
+    let formats: Vec<&str> = crate::formats::detectors().iter().map(|d| d.kind().name()).collect();
+    assert!(names.iter().all(|n| !formats.contains(n)), "a context kind reuses a format's name");
+}
+
+mod props {
+    use super::*;
+    use tear_pbt::prelude::*;
+    use tear_pbt::property;
+
+    /// Pieces of the syntaxes the detectors read, so random sequences make near misses.
+    const PIECES: &[&str] = &[
+        "password",
+        "token",
+        "api_key",
+        "PASSWORD",
+        "Authorization",
+        "Cookie",
+        "X-Api-Key",
+        "sid",
+        "host",
+        "postgres",
+        "https",
+        "://",
+        "=",
+        ":",
+        ": ",
+        " ",
+        "\n",
+        "\r\n",
+        "  ",
+        "- ",
+        "\"",
+        "'",
+        "`",
+        "\\",
+        "\\\n",
+        "|",
+        ">",
+        "#",
+        "@",
+        ";",
+        ",",
+        "{",
+        "}",
+        "[",
+        "]",
+        "(",
+        "$",
+        "<",
+        "abc123",
+        "hunter2",
+        "Bearer ",
+        "export ",
+        "é",
+    ];
+
+    fn text_gen() -> Gen<Vec<usize>> {
+        gens::vec(gens::usize_range(0..=PIECES.len().saturating_sub(1)), 0..=40)
+    }
+
+    fn text(pieces: &[usize]) -> String {
+        pieces.iter().map(|&i| PIECES.get(i).copied().unwrap_or_default()).collect()
+    }
+
+    /// Any mix of the syntaxes scans without panicking, and redacting the output again changes
+    /// nothing.
+    #[test]
+    fn redaction_is_idempotent_on_any_mix_of_syntaxes() {
+        property(text_gen(), |_cx, pieces: Vec<usize>| {
+            let input = text(&pieces);
+            let once = Scanner::default().scan(input.as_bytes()).expect("scans");
+            let twice = Scanner::default().scan(&once.redacted).expect("scans");
+            prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+        })
+        .check();
+    }
+
+    /// Every hit is inside the input and not empty, whatever the bytes.
+    #[test]
+    fn hits_are_valid_ranges_on_any_bytes() {
+        property(gens::bytes_len(0..=96), |_cx, input: Vec<u8>| {
+            for detector in detectors() {
+                let mut hits = Hits::new(usize::MAX);
+                detector.detect(&input, &mut hits);
+                for range in hits.into_ranges() {
+                    prop_assert!(range.start < range.end && range.end <= input.len());
+                }
+            }
+        })
+        .check();
+    }
+}

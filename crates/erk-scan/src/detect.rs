@@ -57,7 +57,14 @@ pub trait Detector: Send + Sync {
     fn detect(&self, input: &[u8], hits: &mut Hits);
 }
 
-/// The detectors [`Scanner::default`](crate::Scanner) runs, one per line.
+/// The detectors [`Scanner::default`](crate::Scanner) runs, one family per line: provider key
+/// formats first. The scan merges overlapping hits into one finding that covers their union and is
+/// named by the hit that starts first; of hits that start at the same byte, the longer, and of hits
+/// with the same range, the earlier detector's. So a format names the finding only when its key
+/// starts where the context's value does (`GITHUB_TOKEN=ghp_…`), not inside it
+/// (`"token": "Bearer ghp_…"` is one `json-secret`).
 pub fn builtin() -> Vec<Box<dyn Detector>> {
-    crate::formats::detectors()
+    let mut all = crate::formats::detectors();
+    all.extend(crate::context::detectors());
+    all
 }
