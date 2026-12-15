@@ -73,6 +73,34 @@ fn clean(text: &str) {
     assert_eq!(redacted, text);
 }
 
+/// Standard base64 of `bytes`, padded.
+fn base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let at = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = at(0).wrapping_shl(16) | at(1).wrapping_shl(8) | at(2);
+        for i in 0..4u32 {
+            let six = usize::try_from(n.wrapping_shr(18u32.wrapping_sub(i.wrapping_mul(6))) & 63).unwrap_or(0);
+            let used = usize::try_from(i).unwrap_or(0) <= chunk.len();
+            out.push(if used { char::from(BASE64[six]) } else { '=' });
+        }
+    }
+    out
+}
+
+/// `len` random bytes.
+fn random_bytes(seed: u64, len: usize) -> Vec<u8> {
+    let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+    (0..len).map(|_| rng.next().to_le_bytes()[0]).collect()
+}
+
+/// A PEM block of `label` with a random body of `lines` 64-column lines.
+fn pem_block(seed: u64, label: &str, lines: usize) -> String {
+    let body = base64(&random_bytes(seed, lines.saturating_mul(48)));
+    let wrapped: Vec<&str> = body.as_bytes().chunks(64).map(|l| std::str::from_utf8(l).unwrap_or_default()).collect();
+    format!("-----BEGIN {label}-----\n{}\n-----END {label}-----\n", wrapped.join("\n"))
+}
+
 // --- hits ----------------------------------------------------------------------------------------
 
 #[test]
@@ -121,6 +149,110 @@ fn a_password_with_symbols_is_redacted_whole() {
     check(&format!("pw {t}\n"), &format!("pw {R}\n"), &["high-entropy"]);
     // Its letters and digits alone are too short for a token; the word as a whole is random.
     check("pw xK9#mQ2$vL7!pR4@wZ\n", &format!("pw {R}\n"), &["high-entropy"]);
+}
+
+#[test]
+fn a_password_with_any_symbol_a_word_can_hold_is_redacted_whole() {
+    const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*-_=+.:?/~";
+    for seed in 0..20 {
+        let t = loop_token(seed, SET, 24, |t| t.bytes().any(|b| b"=.:/".contains(&b)));
+        check(&format!("pw {t}\n"), &format!("pw {R}\n"), &["high-entropy"]);
+    }
+    // After a name and `=` or `:`, only the value.
+    let t = loop_token(40, SET, 20, |t| !t.contains('='));
+    check(&format!("level={t}\n"), &format!("level={R}\n"), &["high-entropy"]);
+}
+
+#[test]
+fn a_password_that_brackets_quotes_or_commas_cut_into_words_is_redacted_whole() {
+    const SET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!#$%&*?@^~(),[]{}<>;|";
+    // The run must hold two of `!#$%&*?@^~`, which code seldom does.
+    let t = loop_token(41, SET, 24, |t| {
+        t.bytes().filter(|b| b"(),[]{}<>;|".contains(b)).count() >= 2 && t.bytes().filter(|b| RARE.contains(b)).count() >= 2
+    });
+    check(&format!("pw {t}\n"), &format!("pw {R}\n"), &["high-entropy"]);
+}
+
+/// A token of `alphabet` from [`token`] that also meets `ok`.
+fn loop_token(seed: u64, alphabet: &[u8], len: usize, ok: impl Fn(&str) -> bool) -> String {
+    (0..10_000u64).map(|i| token(seed.wrapping_mul(1000).wrapping_add(i), alphabet, len)).find(|t| ok(t)).unwrap_or_default()
+}
+
+#[test]
+fn a_token_after_an_escape_is_redacted_and_the_escape_kept_so_json_stays_valid() {
+    let t = token(42, ALNUM, 32);
+    for escape in ["\\n", "\\t", "\\\\", "\\\"", "\\/", "\\u003d", "\\u00e9"] {
+        let json = format!("{{\"log\": \"line one{escape}{t} done\"}}");
+        let (redacted, kinds) = scan_with(&Scanner::default(), &json);
+        assert_eq!(redacted, format!("{{\"log\": \"line one{escape}{R} done\"}}"), "{escape}");
+        assert_eq!(kinds, ["high-entropy"]);
+        let value: serde_json::Value = serde_json::from_str(&redacted).unwrap_or_else(|e| panic!("{redacted:?}: {e}"));
+        assert!(value.get("log").is_some_and(serde_json::Value::is_string));
+    }
+    // A token cut off by the end of the input after `\u`, `\x` or `\` does not panic.
+    for end in ["\\", "\\u0", "\\x", "\\U0001"] {
+        assert_eq!(scan_with(&entropy_only(), &format!("{t}{end}")).0, format!("{R}{end}"));
+        clean(&format!("x{end}"));
+    }
+}
+
+#[test]
+fn a_secret_in_a_url_query_or_a_telegram_bot_path_is_redacted_whole() {
+    // Azure SAS: base64 of a 32-byte signature, percent-escaped.
+    let sig = (0..1000)
+        .map(|seed| base64(&random_bytes(seed, 32)).replace('+', "%2B").replace('/', "%2F").replace('=', "%3D"))
+        .find(|s| s.contains("%2B") || s.contains("%2F"))
+        .unwrap_or_default();
+    let sas =
+        "https://account.blob.core.windows.net/container/file.txt?sv=2022-11-02&ss=b&srt=co&sp=r&se=2026-12-31T00:00:00Z&spr=https&sig=";
+    check(&format!("{sas}{sig}\n"), &format!("{sas}{R}\n"), &["high-entropy"]);
+    let key = token(43, BASE64URL, 39);
+    let maps = "https://maps.example.com/maps/api/js?key=";
+    check(&format!("<script src=\"{maps}{key}&callback=init\">"), &format!("<script src=\"{maps}{R}&callback=init\">"), &["high-entropy"]);
+    let bot = format!("{}:{}", 100_000_000u64.wrapping_add(seed_digits(44)), token(44, BASE64URL, 35));
+    let api = "https://api.telegram.org/bot";
+    check(&format!("curl {api}{bot}/sendMessage?chat_id=42\n"), &format!("curl {api}{R}/sendMessage?chat_id=42\n"), &["high-entropy"]);
+    // Text glued to a URL, before or after it, is read too.
+    let t = token(45, ALNUM, 32);
+    check(&format!("callback?sig={t}&next=https://example.com"), &format!("callback?sig={R}&next=https://example.com"), &["high-entropy"]);
+    check(&format!("X={t}#https://x"), &format!("X={R}#https://x"), &["high-entropy"]);
+    check(&format!("{t}://"), &format!("{R}://"), &["high-entropy"]);
+    check(&format!("https://x.example.com/?x={t}&y=1"), &format!("https://x.example.com/?x={R}&y=1"), &["high-entropy"]);
+}
+
+/// Nine digits for a bot ID.
+fn seed_digits(seed: u64) -> u64 {
+    Rng(seed.max(1)).next().checked_rem(800_000_000).unwrap_or(0)
+}
+
+#[test]
+fn base64_of_a_pem_private_key_is_redacted_whatever_its_length() {
+    let key = base64(pem_block(46, "PRIVATE KEY", 25).as_bytes());
+    assert!(key.starts_with("LS0tLS1CRUdJTi") && key.len() > MAX_TOKEN);
+    for (before, after) in [("    client-key-data: ", "\n"), ("  tls.key: ", "\n"), ("\"tls.key\": \"", "\"")] {
+        let (redacted, kinds) = scan_with(&Scanner::default(), &format!("{before}{key}{after}"));
+        assert_eq!(redacted, format!("{before}{R}{after}"), "{before}");
+        assert_eq!(kinds, ["high-entropy"]);
+    }
+    let rsa = base64(pem_block(47, "RSA PRIVATE KEY", 25).as_bytes());
+    check(&format!("key {rsa}\n"), &format!("key {R}\n"), &["high-entropy"]);
+}
+
+#[test]
+fn a_private_key_is_still_caught_whatever_its_wrapping() {
+    // One finding, from its own detector: the entropy detector skips a block that detector finds.
+    let key = pem_block(48, "PRIVATE KEY", 4);
+    check(&format!("x\n{key}y\n"), "x\n[ERK:private-key-block]\ny\n", &["private-key-block"]);
+    // A PGP private key and a key in a JSON string are no `private-key-block`; the entropy detector
+    // reads their bodies.
+    for text in [pem_block(49, "PGP PRIVATE KEY BLOCK", 4), pem_block(50, "PRIVATE KEY", 4).replace('\n', "\\n")] {
+        let (redacted, kinds) = scan_with(&entropy_only(), &text);
+        assert!(!kinds.is_empty(), "{text:?}");
+        assert!(
+            text.lines().chain(text.split("\\n")).filter(|l| l.len() >= 64 && !l.contains("--")).all(|l| !redacted.contains(l)),
+            "{redacted:?}"
+        );
+    }
 }
 
 #[test]
@@ -230,16 +362,61 @@ fn base64_images_and_data_uris_are_no_hit() {
 }
 
 #[test]
-fn urls_are_no_hit_whatever_their_path_or_query() {
+fn the_host_and_path_of_a_url_are_no_hit() {
     let id = token(60, BASE64URL, 44);
     for text in [
         format!("https://docs.example.com/document/d/{id}/edit"),
-        format!("see <https://example.com/x?id={id}&v=2>"),
+        format!("see <https://example.com/x/{id}?v=2>"),
         format!("git+ssh://git@example.com/org/{id}.git"),
         format!("s3://bucket/{id}/object"),
+        format!("https://example.com/{id}#section-two"),
+        "https://example.com/search?q=release+notes&page=2&lang=en-US".to_owned(),
     ] {
         clean(&text);
     }
+}
+
+#[test]
+fn certificates_and_public_keys_are_no_hit() {
+    let ssh = |seed, kind: &str, len| {
+        let mut blob = vec![0, 0, 0, u8::try_from(kind.len()).unwrap_or(0)];
+        blob.extend_from_slice(kind.as_bytes());
+        blob.extend_from_slice(&random_bytes(seed, len));
+        format!("{kind} {} user@example.com\n", base64(&blob))
+    };
+    let mut texts: Vec<String> = ["CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY", "CERTIFICATE REQUEST", "X509 CRL", "PGP PUBLIC KEY BLOCK"]
+        .iter()
+        .zip(61..)
+        .map(|(label, seed)| pem_block(seed, label, 12))
+        .collect();
+    texts.push(pem_block(70, "PGP PUBLIC KEY BLOCK", 6).replacen(
+        "-----\n",
+        "-----\nVersion: GnuPG v2\nComment: see https://example.com\n\n",
+        1,
+    ));
+    texts.push(format!("{{\"ca\": \"{}\"}}", pem_block(71, "CERTIFICATE", 6).replace('\n', "\\n")));
+    texts.push(ssh(72, "ssh-ed25519", 36));
+    texts.push(ssh(73, "ssh-rsa", 270));
+    texts.push(ssh(74, "ecdsa-sha2-nistp256", 80));
+    let cert = base64(pem_block(75, "CERTIFICATE", 20).as_bytes());
+    texts.push(format!("    client-certificate-data: {cert}\n"));
+    texts.push(format!("  tls.crt: {}\n", base64(pem_block(76, "PUBLIC KEY", 3).as_bytes())));
+    for text in texts {
+        let (redacted, kinds) = scan_with(&Scanner::default(), &text);
+        assert!(kinds.is_empty(), "{text:?}: {redacted:?}");
+    }
+    // A bundle of them, as `/etc/ssl/cert.pem` is: nothing.
+    let bundle: String =
+        (0..20u64).map(|seed| format!("# CA {seed}\n{}\n", pem_block(seed.wrapping_add(100), "CERTIFICATE", 20))).collect();
+    let (redacted, _) = scan_with(&Scanner::default(), &bundle);
+    assert_eq!(redacted, bundle);
+    // Prose after a header is read as usual.
+    let t = token(77, ALNUM, 32);
+    check(
+        &format!("-----BEGIN CERTIFICATE----- goes first, then {t}\n"),
+        &format!("-----BEGIN CERTIFICATE----- goes first, then {R}\n"),
+        &["high-entropy"],
+    );
 }
 
 #[test]
@@ -253,9 +430,27 @@ fn identifiers_and_paths_are_no_hit() {
         "com.apple.CoreSimulator.SimDeviceType.iPad-Pro-11-inch-3rd-generation",
         "getUserAccountSettingsHandler SomeVeryLongTypeNameWithoutDigits",
         "$EnumSwitchMapping$0 test000GoldenCorpusCheck",
+        "iPad-Pro-11-inch-M4-8GB iPad-Pro-13-inch-M5-16GB iPhone-16-Pro-Max-256GB",
+        "lmkPressureX8664Sha256 h264SpsProfileLevelId",
+        "png.writeUInt32BE okhttp3.OkHttp.VERSION com.example.app.MainActivity$onCreate$1",
+        "mSdrScreenBrightness=0.39763778 nowELAPSED=144942 --log-level=Debug2Verbose",
+        "src/main/kotlin/dev/example/Foo2Bar.kt v1.2.3-RC1+Build.20261214 User.Name42@example.com",
+        "<path d=\"M6m8-9.31V4h-4.69L12 15.31V20h4.69L12\"/>",
+        "expect(run![1]!.x).toBe(0) z.string().regex(/^#[0-9a-fA-F]{6}$/) http://127.0.0.1:${port}${PATH}",
     ] {
         clean(text);
     }
+}
+
+#[test]
+fn android_app_directories_mktemp_names_and_swift_symbols_are_no_hit() {
+    let (a, b) = (token(78, BASE64URL, 22), token(79, BASE64URL, 22));
+    clean(&format!("baseDir=/data/app/~~{a}==/com.example.app-{b}==/base.apk\n"));
+    clean(&format!("codePath=/data/app/~~{a}==/com.example.app-{b}==\n"));
+    clean(&format!("/tmp/tmp.{}\n", token(80, ALNUM, 10)));
+    clean("$s10Foundation13URLComponentsV6stringACSgSSh_tcfC");
+    clean("_$s21AutoMobileProtoViewer15PrototypeServerC13listenerQueue33_94476DBC0C32C376E943232FE36DD16ELLSo17OS_dispatch_queueCvpfi");
+    clean("_TtCGC7SwiftUI32NavigationStackHostingControllerVS_7AnyView_P10$1d374148c11HostingView");
 }
 
 #[test]
@@ -326,6 +521,27 @@ fn the_defaults_flag_most_random_tokens() {
             (0..1000u64).filter(|&seed| !scan_with(&scanner, &token(seed.wrapping_add(1000), alphabet, len)).1.is_empty()).count();
         assert!(flagged >= floor, "{name}, {len} bytes: {flagged} of 1000");
     }
+}
+
+/// The name and camel case rules drop a random token only rarely: the README quotes these bounds.
+#[test]
+fn the_name_rules_rarely_drop_a_random_token() {
+    let entropy = Entropy::default();
+    for (alphabet, len, most) in [(ALNUM, 20, 20), (BASE64URL, 20, 30), (ALNUM, 32, 10), (BASE64URL, 32, 10)] {
+        let mut rng = Rng(7_000_u64.wrapping_add(len as u64));
+        let dropped = (0..10_000)
+            .map(|_| rng.token(alphabet, len))
+            .filter(|t| {
+                entropy.random(t.as_bytes(), Charset::Base64) && (camel(t.as_bytes()) || is_name(t.as_bytes())) && !wordy(t.as_bytes())
+            })
+            .count();
+        assert!(dropped <= most, "{len} bytes: {dropped} of 10 000 dropped");
+    }
+}
+
+#[test]
+fn the_symbols_charset_size_is_every_byte_a_word_can_hold() {
+    assert_eq!((0..=255u8).filter(|&b| is_word_byte(b)).count(), Charset::Symbols.size());
 }
 
 #[test]
@@ -406,6 +622,32 @@ fn a_long_url_scans_in_linear_time() {
 }
 
 #[test]
+fn escapes_scan_in_linear_time() {
+    scales_linearly("\\u00");
+}
+
+#[test]
+fn url_queries_scan_in_linear_time() {
+    scales_linearly("x://a?k=");
+}
+
+#[test]
+fn certificate_headers_scan_in_linear_time() {
+    scales_linearly("-----BEGIN CERTIFICATE-----\n");
+}
+
+#[test]
+fn base64_pem_headers_scan_in_linear_time() {
+    scales_linearly("LS0tLS1CRUdJTi");
+    scales_linearly(&(base64(pem_block(81, "PRIVATE KEY", 12).as_bytes()) + " "));
+}
+
+#[test]
+fn words_cut_by_brackets_scan_in_linear_time() {
+    scales_linearly("a!(B3");
+}
+
+#[test]
 fn low_entropy_words_scan_in_linear_time() {
     scales_linearly("bdbdbdbdbdbdbdbdbdbdbdbdbdBD12 ");
 }
@@ -428,7 +670,42 @@ mod props {
         .check();
     }
 
-    const PIECES: &[&str] = &["aB3", "xY7q", "Zk9", "+", "/", "=", "==", "-", "_", ":", ".", "!", "@", "#", " ", "\"", "\n", "://", "é"];
+    const PIECES: &[&str] = &[
+        "aB3",
+        "xY7q",
+        "Zk9",
+        "+",
+        "/",
+        "=",
+        "==",
+        "-",
+        "_",
+        ":",
+        ".",
+        "!",
+        "@",
+        "#",
+        " ",
+        "\"",
+        "\n",
+        "://",
+        "é",
+        "\\",
+        "\\u00",
+        "?",
+        "&",
+        "%2B",
+        "(",
+        "]",
+        ",",
+        "~~",
+        "$s1",
+        "/bot12345:",
+        "-----BEGIN CERTIFICATE-----\n",
+        "-----END CERTIFICATE-----",
+        "LS0tLS1CRUdJTi",
+        "AAAA",
+    ];
 
     /// Any mix of token bytes and separators: redacting the output again changes nothing.
     #[test]

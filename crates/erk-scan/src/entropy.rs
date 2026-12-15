@@ -2,30 +2,49 @@
 //! flagged as `high-entropy`. It catches what the format and context detectors miss, at the price of
 //! false positives, so it has its own thresholds ([`Thresholds`]) and its own exclusions.
 //!
-//! The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, `\` and any byte that is
-//! not printable ASCII. A word is then read two ways:
+//! The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, any byte that is not
+//! printable ASCII, and escapes: `\` with the character after it (`\n`, `\"`, `\\`), and the hex
+//! digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`, so a token in a JSON or C string starts after the
+//! escape and redacting it keeps the string valid. The body of a PEM block that is no private key
+//! (a certificate, a public key, a CRL) is skipped, and so is a private key block that the
+//! `private-key-block` detector finds; any other private key is read like the rest.
 //!
-//! - **as a whole**, over the [`Charset::Symbols`] charset (`A-Za-z0-9` and `!#$%&*?@^~+-_`), for
-//!   passwords such as `x7$Kq!2@pL#9vZm4`; the word must hold one of `!#$%&*?@^~`;
+//! A URL in a word (`scheme://…`) is read by parts: its host and path are skipped, as they are full
+//! of IDs, but for the token of a Telegram bot (`/bot<digits>:<token>`); each value of its query
+//! and fragment is read on its own, percent escapes decoded. The rest of the word is read two ways:
+//!
 //! - **in pieces**: each run of base64 bytes (`A-Za-z0-9+/_-`, with up to two `=` of padding) is a
 //!   token over [`Charset::Hex`] when it is all hex digits of one case, else over
-//!   [`Charset::Base64`].
+//!   [`Charset::Base64`];
+//! - **as a whole**, over the [`Charset::Symbols`] charset (every byte a word can hold), when no piece
+//!   was a hit, for passwords such as `x7$Kq!2@pL#9vZm4` and `qIoK.Ri?vlL5=Xs`; the word must hold
+//!   a symbol outside base64 (`!#$%&*.:?@^~`, or `=` that is not padding). After a name and `=` or
+//!   `:` (`level=…`), only the value is read.
+//!
+//! A run of printable bytes that quotes, brackets, `,`, `;` or `|` cut into words, none of them a hit,
+//! is read whole as a password too (`x7(Kq!2@pL,9vZm4`), when it has two of `!#$%&*?@^~` and none of
+//! [`CODE_MARKS`].
 //!
 //! A token is a hit when it is at least as long as its charset's minimum, has every kind of
 //! character its charset needs (a digit and a letter for hex; a digit, a lower and an upper case
 //! letter for the others), and its Shannon entropy is at least its charset's share of the most a
 //! token of its length can have over that charset. Then [`is_excluded`] drops shapes that are random
 //! but no secret: hex of a digest's length, digests after a hash label (`sha256:`, `sha512-`,
-//! `h1:`), UUIDs, base64 images and data URIs, alphabets and other runs of consecutive characters,
-//! names (words joined by `-`, `_`, `/`, or mostly words in camel case), GitHub node IDs and a
-//! provider key prefix on its own. A word with `://` in it is a URL and is skipped whole.
+//! `h1:`), UUIDs, base64 images and data URIs, SSH public keys, alphabets and other runs of
+//! consecutive characters, names (words joined by punctuation, words in camel case), GitHub node IDs,
+//! Android app directories, Swift mangled symbols and a provider key prefix on its own. Base64 of a
+//! PEM private key (`LS0tLS1CRUdJTi…`, as in a kubeconfig) is a hit whatever its length; base64 of
+//! any other PEM block is no hit.
 //!
 //! Issue #28 lowers false positives further with tot's classifier: [`judge`] is where it plugs in,
 //! for the tokens the rules here call secret.
 //!
-//! Scanning is linear: every byte is in one word, a word shorter than the smallest minimum is
-//! skipped, a longer one is read once in pieces and at most once as a whole, and each test of a
-//! token is one pass over it. Tokens longer than [`MAX_TOKEN`] are skipped before any test.
+//! Scanning is linear: every byte is in at most one word and one run, or in a skipped block; a word
+//! shorter than the smallest minimum is skipped, a longer one is searched once for URLs, read once in
+//! pieces and at most once as a whole; a run is read at most once; and each test of a token is one
+//! pass over it or over a bounded prefix.
+//! Tokens longer than [`MAX_TOKEN`] are skipped before any test, but for base64 of a PEM block,
+//! whose label is read from a bounded prefix.
 
 use std::ops::Range;
 
@@ -39,7 +58,7 @@ impl KindName for HighEntropy {
 }
 
 /// The longest token the detector reads. Longer runs are blobs (images, encoded files, minified
-/// data), not credentials, and are skipped.
+/// data), not credentials, and are skipped; base64 of a PEM private key is the one exception.
 pub(crate) const MAX_TOKEN: usize = 512;
 
 /// The characters a token is made of, which bound how much entropy it can have.
@@ -49,7 +68,7 @@ pub(crate) enum Charset {
     Hex,
     /// `A-Za-z0-9+/_-`: standard and url-safe base64, and alphanumeric tokens.
     Base64,
-    /// `A-Za-z0-9` and `!#$%&*?@^~+-_`, with at least one of `!#$%&*?@^~`.
+    /// Every byte a word can hold: `A-Za-z0-9` and `!#$%&*+-./:=?@^_~`.
     Symbols,
 }
 
@@ -59,7 +78,7 @@ impl Charset {
         match self {
             Self::Hex => 16,
             Self::Base64 => 64,
-            Self::Symbols => 77,
+            Self::Symbols => 79,
         }
     }
 }
@@ -123,6 +142,8 @@ pub(crate) struct Candidate<'a> {
     pub(crate) input: &'a [u8],
     /// The token's range in the input, padding included.
     pub(crate) range: Range<usize>,
+    /// The range of the word the token is in.
+    pub(crate) word: Range<usize>,
     pub(crate) charset: Charset,
 }
 
@@ -145,85 +166,267 @@ impl Detector for Entropy {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         // No token is shorter than the smallest minimum, so a shorter word is skipped unread.
         let shortest = self.thresholds.hex.min_len.min(self.thresholds.base64.min_len).min(self.thresholds.symbols.min_len);
-        let mut start = 0;
-        let mut in_word = false;
+        let mut word: Option<usize> = None;
+        // The run of printable bytes the word is in, and how many hits there were when it started.
+        let mut chunk: Option<(usize, usize)> = None;
+        let mut at = 0;
         // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
-        for (at, &b) in input.iter().enumerate() {
-            match (in_word, is_word_byte(b)) {
-                (false, true) => (start, in_word) = (at, true),
-                (true, false) => {
-                    in_word = false;
-                    if at.saturating_sub(start) >= shortest {
-                        self.word(input, start..at, hits);
-                        if hits.overflowed() {
-                            return;
-                        }
-                    }
-                }
-                _ => {}
+        while let Some(&b) = input.get(at) {
+            if word.is_none()
+                && b == b'-'
+                && let Some(end) = pem_block_end(input, at)
+            {
+                at = end.max(at.saturating_add(1));
+                chunk = None;
+                continue;
             }
+            if is_word_byte(b) {
+                word.get_or_insert(at);
+            } else if let Some(start) = word.take()
+                && at.saturating_sub(start) >= shortest
+            {
+                self.word(input, start..at, hits);
+                if hits.overflowed() {
+                    return;
+                }
+            }
+            if b.is_ascii_graphic() {
+                chunk.get_or_insert((at, hits.len()));
+            } else if let Some((start, before)) = chunk.take()
+                && hits.len() == before
+            {
+                self.chunk(input, start..at, hits);
+            }
+            at = if b == b'\\' { escape_end(input, at) } else { at.saturating_add(1) };
         }
-        if in_word && input.len().saturating_sub(start) >= shortest {
+        if let Some(start) = word
+            && input.len().saturating_sub(start) >= shortest
+        {
             self.word(input, start..input.len(), hits);
+        }
+        if let Some((start, before)) = chunk
+            && hits.len() == before
+        {
+            self.chunk(input, start..input.len(), hits);
         }
     }
 }
 
-impl Entropy {
-    fn word(&self, input: &[u8], word: Range<usize>, hits: &mut Hits) {
-        let bytes = input.get(word.clone()).unwrap_or_default();
-        if contains(bytes, b"://") {
-            // A URL: its path and query are full of IDs. A secret in it sits in the user info or a
-            // keyed parameter, which the context detectors read.
-            return;
-        }
-        let mut found = false;
-        let mut at = word.start;
-        while at < word.end && !hits.overflowed() {
-            let run = input.get(at..word.end).unwrap_or_default().iter().take_while(|&&b| is_base64(b)).count();
-            if run == 0 {
-                at = at.saturating_add(1);
-                continue;
-            }
-            let body_end = at.saturating_add(run);
-            let pad = input.get(body_end..word.end).unwrap_or_default().iter().take(2).take_while(|&&b| b == b'=').count();
-            let padded = body_end.saturating_add(pad);
-            // `=` followed by more of the word is an assignment, not padding.
-            let end = if input.get(padded).is_some_and(|&b| is_base64(b) || b == b'=') { body_end } else { padded };
-            found |= self.token(input, at..body_end, end, hits);
-            at = body_end.max(end);
-        }
-        if !found {
-            self.symbols_word(input, word, hits);
-        }
-    }
+/// The end of the escape that starts with the `\` at `at`: the character after it, and the hex
+/// digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`.
+fn escape_end(input: &[u8], at: usize) -> usize {
+    let letter = at.saturating_add(1);
+    let digits = match input.get(letter) {
+        None => return letter,
+        Some(b'x') => 2,
+        Some(b'u') => 4,
+        Some(b'U') => 8,
+        Some(_) => 0,
+    };
+    let after = letter.saturating_add(1);
+    let hex = input.get(after..).unwrap_or_default().iter().take(digits).take_while(|b| b.is_ascii_hexdigit()).count();
+    after.saturating_add(hex)
+}
 
-    /// Reads the whole word as a password over [`Charset::Symbols`], when none of its pieces was a
-    /// hit.
-    fn symbols_word(&self, input: &[u8], word: Range<usize>, hits: &mut Hits) {
-        let bytes = input.get(word.clone()).unwrap_or_default();
-        if !bytes.iter().all(|&b| is_symbols(b)) || !bytes.iter().any(|&b| SYMBOLS.contains(&b)) || !self.random(bytes, Charset::Symbols) {
+impl Entropy {
+    /// Reads a run of printable bytes with no hit in its words as a password over all printable
+    /// ASCII, when quotes, brackets or `,;|` cut it into words: `x7(Kq!2@pL,9vZm4`.
+    fn chunk(&self, input: &[u8], chunk: Range<usize>, hits: &mut Hits) {
+        let bytes = input.get(chunk.clone()).unwrap_or_default();
+        // A placeholder in the run would make redacting twice redact more.
+        if contains(bytes, b"[ERK:") {
             return;
         }
-        let candidate = Candidate { input, range: word, charset: Charset::Symbols };
+        let lead = bytes.iter().take_while(|&&b| !is_word_byte(b)).count();
+        let trail = bytes.get(lead..).unwrap_or_default().iter().rev().take_while(|&&b| !is_word_byte(b)).count();
+        let range = chunk.start.saturating_add(lead)..chunk.end.saturating_sub(trail);
+        let bytes = input.get(range.clone()).unwrap_or_default();
+        if bytes.iter().all(|&b| is_word_byte(b)) || bytes.contains(&b'\\') {
+            return;
+        }
+        let threshold = self.thresholds.symbols;
+        if bytes.len() < threshold.min_len || bytes.len() > MAX_TOKEN || !mixed(bytes, Charset::Symbols) {
+            return;
+        }
+        let most = (bytes.len().min(94) as f64).log2();
+        if shannon(bytes) < threshold.min_share * most
+            || structured(bytes)
+            || numeric(bytes)
+            || bytes.iter().filter(|b| RARE.contains(b)).count() < 2
+            || CODE_MARKS.iter().any(|mark| contains(bytes, mark))
+        {
+            return;
+        }
+        let candidate = Candidate { input, range: range.clone(), word: range, charset: Charset::Symbols };
         if !is_excluded(&candidate) && judge(&candidate) {
             hits.push(candidate.range);
         }
     }
 
-    /// Reads one base64 run, `body`, whose padding (if any) ends at `end`; true if it was a hit.
-    fn token(&self, input: &[u8], body: Range<usize>, end: usize, hits: &mut Hits) -> bool {
-        let bytes = input.get(body.clone()).unwrap_or_default();
-        let charset = if is_hex(bytes) { Charset::Hex } else { Charset::Base64 };
-        if !self.random(bytes, charset) {
-            return false;
+    /// Reads one word: its URLs by parts, the rest in pieces and as a whole.
+    fn word(&self, input: &[u8], word: Range<usize>, hits: &mut Hits) {
+        let mut at = word.start;
+        let mut next = next_url(input, word.start, word.end);
+        while let Some(url) = next {
+            if hits.overflowed() {
+                return;
+            }
+            self.plain(input, at..url.scheme, &word, hits);
+            let following = next_url(input, url.rest, word.end);
+            let end = following.as_ref().map_or(word.end, |f| f.scheme);
+            self.url(input, url.rest..end, &word, hits);
+            at = end;
+            next = following;
         }
-        let candidate = Candidate { input, range: body.start..end, charset };
-        let hit = !is_excluded(&candidate) && judge(&candidate);
-        if hit {
+        self.plain(input, at..word.end, &word, hits);
+    }
+
+    /// Reads what follows a URL's `://`, up to `rest.end`: the host and path are skipped but for a
+    /// Telegram bot token; each query and fragment value is read on its own.
+    fn url(&self, input: &[u8], rest: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
+        let bytes = input.get(rest.clone()).unwrap_or_default();
+        let path_len = bytes.iter().position(|&b| b == b'?' || b == b'#').unwrap_or(bytes.len());
+        self.telegram(input, rest.start..rest.start.saturating_add(path_len), hits);
+        let mut at = rest.start.saturating_add(path_len);
+        while at < rest.end && !hits.overflowed() {
+            // `at` is on a `?`, `#` or `&`; the parameter runs to the next one.
+            let from = at.saturating_add(1);
+            let tail = input.get(from..rest.end).unwrap_or_default();
+            let len = tail.iter().position(|&b| matches!(b, b'?' | b'#' | b'&')).unwrap_or(tail.len());
+            let param = from..from.saturating_add(len);
+            let eq = input.get(param.clone()).unwrap_or_default().iter().position(|&b| b == b'=');
+            let value = eq.map_or(param.clone(), |eq| param.start.saturating_add(eq).saturating_add(1)..param.end);
+            self.value(input, value, word, hits);
+            at = param.end;
+        }
+    }
+
+    /// A Telegram bot token in a URL path, `/bot<digits>:<token>`: the digits and the token.
+    fn telegram(&self, input: &[u8], path: Range<usize>, hits: &mut Hits) {
+        let mut at = path.start;
+        while let Some(rest) = input.get(at..path.end) {
+            let Some(found) = find(rest, b"/bot") else { return };
+            let digits = at.saturating_add(found).saturating_add(4);
+            at = digits;
+            let id = input.get(digits..path.end).unwrap_or_default().iter().take_while(|b| b.is_ascii_digit()).count();
+            let colon = digits.saturating_add(id);
+            if !(5..=16).contains(&id) || input.get(colon) != Some(&b':') {
+                continue;
+            }
+            let token = colon.saturating_add(1);
+            let len = input.get(token..path.end).unwrap_or_default().iter().take_while(|&&b| is_base64(b) && b != b'/').count();
+            let body = input.get(token..token.saturating_add(len)).unwrap_or_default();
+            if (30..=64).contains(&len) && self.random(body, Charset::Base64) {
+                hits.push(digits..token.saturating_add(len));
+            }
+            at = token.saturating_add(len);
+        }
+    }
+
+    /// Reads a query or fragment value: whole when its percent escapes decode to one token, else like
+    /// any other part of a word.
+    fn value(&self, input: &[u8], value: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
+        let bytes = input.get(value.clone()).unwrap_or_default();
+        if bytes.contains(&b'%')
+            && let Some(decoded) = percent_decoded(bytes)
+        {
+            let body: &[u8] = decoded.strip_suffix(b"==").or_else(|| decoded.strip_suffix(b"=")).unwrap_or(&decoded);
+            if !body.is_empty() && body.iter().all(|&b| is_base64(b)) {
+                let charset = if is_hex(body) { Charset::Hex } else { Charset::Base64 };
+                if self.random(body, charset) && !excluded_body(body, charset) {
+                    let candidate = Candidate { input, range: value, word: word.clone(), charset };
+                    if judge(&candidate) {
+                        hits.push(candidate.range);
+                    }
+                }
+                return;
+            }
+        }
+        self.plain(input, value, word, hits);
+    }
+
+    /// Reads a part of a word with no URL in it: in pieces, then each stretch between the pieces that
+    /// were hits as a whole, unless a piece in it was claimed. The stretches are what the words of the
+    /// redacted text will be (a placeholder's brackets end a word), so redacting twice changes
+    /// nothing.
+    fn plain(&self, input: &[u8], part: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
+        let mut stretch = part.start;
+        let mut claimed = false;
+        let mut at = part.start;
+        while at < part.end && !hits.overflowed() {
+            let run = input.get(at..part.end).unwrap_or_default().iter().take_while(|&&b| is_base64(b)).count();
+            if run == 0 {
+                at = at.saturating_add(1);
+                continue;
+            }
+            let body_end = at.saturating_add(run);
+            let pad = input.get(body_end..part.end).unwrap_or_default().iter().take(2).take_while(|&&b| b == b'=').count();
+            let padded = body_end.saturating_add(pad);
+            // `=` followed by more of the word is an assignment, not padding.
+            let more = padded < part.end && input.get(padded).is_some_and(|&b| is_base64(b) || b == b'=');
+            let end = if more { body_end } else { padded };
+            match self.token(input, at..body_end, end, word, hits) {
+                Piece::Hit => {
+                    if !claimed {
+                        self.symbols(input, stretch..at, word, hits);
+                    }
+                    (stretch, claimed) = (end, false);
+                }
+                Piece::Claimed => claimed = true,
+                Piece::Miss => {}
+            }
+            at = body_end.max(end);
+        }
+        if !claimed {
+            self.symbols(input, stretch..part.end, word, hits);
+        }
+    }
+
+    /// Reads a part of a word whole, as a password over [`Charset::Symbols`]: after a name and `=` or
+    /// `:`, the value only.
+    fn symbols(&self, input: &[u8], part: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
+        let bytes = input.get(part.clone()).unwrap_or_default();
+        let range = assignment_value(bytes).map_or(part.clone(), |at| part.start.saturating_add(at)..part.end);
+        let bytes = input.get(range.clone()).unwrap_or_default();
+        let trimmed = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(bytes);
+        if !trimmed.iter().any(|&b| SYMBOLS.contains(&b) || b == b'=')
+            || !self.random(bytes, Charset::Symbols)
+            || (structured(bytes) && bytes.iter().filter(|b| RARE.contains(b)).count() < 2)
+            || numeric(bytes)
+            || is_mktemp(bytes)
+            || percent_encoded(bytes)
+        {
+            return;
+        }
+        let candidate = Candidate { input, range, word: word.clone(), charset: Charset::Symbols };
+        if !is_excluded(&candidate) && judge(&candidate) {
             hits.push(candidate.range);
         }
-        hit
+    }
+
+    /// Reads one base64 run, `body`, whose padding (if any) ends at `end`.
+    fn token(&self, input: &[u8], body: Range<usize>, end: usize, word: &Range<usize>, hits: &mut Hits) -> Piece {
+        let bytes = input.get(body.clone()).unwrap_or_default();
+        if let Some(private) = base64_pem(bytes) {
+            if private {
+                hits.push(body.start..end);
+                return Piece::Hit;
+            }
+            return Piece::Claimed;
+        }
+        if is_ssh_public_key(bytes) {
+            return Piece::Claimed;
+        }
+        let charset = if is_hex(bytes) { Charset::Hex } else { Charset::Base64 };
+        if !self.random(bytes, charset) {
+            return Piece::Miss;
+        }
+        let candidate = Candidate { input, range: body.start..end, word: word.clone(), charset };
+        if !is_excluded(&candidate) && judge(&candidate) {
+            hits.push(candidate.range);
+            return Piece::Hit;
+        }
+        Piece::Claimed
     }
 
     /// True if `bytes` is long enough, mixed enough and of high enough entropy for `charset`.
@@ -237,6 +440,17 @@ impl Entropy {
     }
 }
 
+/// What reading one base64 run found.
+enum Piece {
+    /// A secret, pushed.
+    Hit,
+    /// Random but no secret (an exclusion), or base64 of a certificate or public key: the stretch
+    /// it is in is not read as a password, which would find the same shape again.
+    Claimed,
+    /// Not random.
+    Miss,
+}
+
 /// Bytes that end a word: blanks, quotes, brackets, `,`, `;`, `|`, `\`, and anything that is not
 /// printable ASCII.
 fn is_word_byte(b: u8) -> bool {
@@ -248,12 +462,18 @@ fn is_base64(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')
 }
 
-/// The symbols that make a word a [`Charset::Symbols`] candidate.
-const SYMBOLS: &[u8] = b"!#$%&*?@^~";
+/// The symbols outside base64 that make a word a [`Charset::Symbols`] candidate (so does `=` that
+/// is not padding).
+const SYMBOLS: &[u8] = b"!#$%&*.:?@^~";
 
-fn is_symbols(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || SYMBOLS.contains(&b) || matches!(b, b'+' | b'-' | b'_')
-}
+/// The symbols that names, paths and versions seldom hold. A word with two of them is read as a
+/// password even when its parts look like names.
+const RARE: &[u8] = b"!#$%&*?@^~";
+
+/// What marks a run of printable bytes as code rather than a password: character ranges of a
+/// regular expression, a template or shell substitution, a percent escape, a call chain (`).`,
+/// `?.`, `!.`), a Rust raw string.
+const CODE_MARKS: &[&[u8]] = &[b"a-z", b"A-Z", b"0-9", b"${", b"$(", b"%2", b"%3", b"%C", b"%E", b").", b"?.", b"!.", b"r#\""];
 
 /// All hex digits, with letters of one case only.
 fn is_hex(bytes: &[u8]) -> bool {
@@ -293,9 +513,177 @@ fn shannon(bytes: &[u8]) -> f64 {
         .sum()
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    find(haystack, needle).is_some()
+}
+
+// --- URLs ------------------------------------------------------------------------------------------
+
+/// The longest URL scheme read (`postgresql+psycopg2`, `chrome-extension`).
+const MAX_SCHEME: usize = 24;
+
+struct Url {
+    /// Where the scheme starts.
+    scheme: usize,
+    /// Just after `://`.
+    rest: usize,
+}
+
+/// The first URL in `input[from..end]`: a scheme of up to [`MAX_SCHEME`] bytes that starts with a
+/// letter and is not itself random, then `://`. A random token before `://` is no scheme, so it is
+/// still read.
+fn next_url(input: &[u8], from: usize, end: usize) -> Option<Url> {
+    let mut at = from;
+    loop {
+        let colon = at.saturating_add(find(input.get(at..end)?, b"://")?);
+        at = colon.saturating_add(3);
+        let before = input.get(from..colon)?;
+        let len = before
+            .iter()
+            .rev()
+            .take(MAX_SCHEME.saturating_add(1))
+            .take_while(|&&b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+            .count();
+        let scheme = before.get(before.len().saturating_sub(len)..)?;
+        if (1..=MAX_SCHEME).contains(&len) && scheme.first().is_some_and(u8::is_ascii_alphabetic) && !mixed(scheme, Charset::Base64) {
+            return Some(Url { scheme: colon.saturating_sub(len), rest: at });
+        }
+    }
+}
+
+/// Decodes `%XX` escapes. None if the result would be longer than a token can be, or an escape is
+/// broken.
+fn percent_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        if out.len() > MAX_TOKEN {
+            return None;
+        }
+        if b == b'%' {
+            let hex = bytes.get(at.saturating_add(1)..at.saturating_add(3))?;
+            out.push(u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()?);
+            at = at.saturating_add(3);
+        } else {
+            out.push(b);
+            at = at.saturating_add(1);
+        }
+    }
+    Some(out)
+}
+
+// --- PEM and SSH -------------------------------------------------------------------------------------
+
+const PEM_BEGIN: &[u8] = b"-----BEGIN ";
+const PEM_END: &[u8] = b"-----END ";
+const PEM_DASHES: &[u8] = b"-----";
+/// The longest label between `BEGIN ` and `-----`.
+const PEM_LABEL_LIMIT: usize = 40;
+/// Base64 of `-----BEGIN`.
+const BASE64_PEM: &[u8] = b"LS0tLS1CRUdJTi";
+/// How many characters of a `LS0tLS1CRUdJTi…` token are decoded to read its label: enough for
+/// `-----BEGIN `, the longest label and `-----`.
+const BASE64_PEM_PREFIX: usize = 80;
+
+/// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits
+/// and spaces, then `-----`.
+fn pem_label(rest: &[u8]) -> Option<&[u8]> {
+    let window = rest.get(..rest.len().min(PEM_LABEL_LIMIT.saturating_add(PEM_DASHES.len())))?;
+    let label = window.get(..find(window, PEM_DASHES)?)?;
+    (!label.is_empty() && label.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')).then_some(label)
+}
+
+/// Where to resume after a PEM block that starts at `at`, if the detector skips it: a block that is
+/// no private key (a certificate, a public key, a CRL), to the end of its body, and a private key
+/// block the `private-key-block` detector finds. Any other private key is read.
+fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
+    let label_start = at.saturating_add(PEM_BEGIN.len());
+    if !input.get(at..)?.starts_with(PEM_BEGIN) {
+        return None;
+    }
+    let label = pem_label(input.get(label_start..)?)?;
+    if contains(label, b"PRIVATE") {
+        return crate::formats::PrivateKeyBlock::block_end(input, at);
+    }
+    let mut pos = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
+    loop {
+        let rest = input.get(pos..).unwrap_or_default();
+        if let Some(after) = rest.strip_prefix(PEM_END) {
+            let close = pem_label(after).map_or(0, |l| l.len().saturating_add(PEM_DASHES.len()));
+            return Some(pos.saturating_add(PEM_END.len()).saturating_add(close));
+        }
+        let len = rest.iter().position(|&b| matches!(b, b'\n' | b'\r' | b'\\')).unwrap_or(rest.len());
+        let line = rest.get(..len).unwrap_or_default();
+        let body = line.iter().all(|&b| is_base64(b) || matches!(b, b'=' | b' ' | b'\t')) && !line.trim_ascii().contains(&b' ');
+        if !body && !is_pem_header(line) {
+            return Some(pos);
+        }
+        pos = pos.saturating_add(len);
+        pos = match (input.get(pos), input.get(pos.saturating_add(1))) {
+            (Some(b'\n' | b'\r'), _) => pos.saturating_add(1),
+            (Some(b'\\'), Some(b'n' | b'r')) => pos.saturating_add(2),
+            _ => return Some(pos),
+        };
+    }
+}
+
+/// A PEM or PGP armor header line: `Name: value`.
+fn is_pem_header(line: &[u8]) -> bool {
+    let name = line.iter().take_while(|&&b| b.is_ascii_alphanumeric() || b == b'-').count();
+    name > 0 && line.get(name..).is_some_and(|rest| rest.starts_with(b": "))
+}
+
+/// Decodes the base64 (standard or url-safe) at the start of `bytes`, at most `max` characters.
+fn base64_prefix(bytes: &[u8], max: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for &b in bytes.iter().take(max) {
+        let v = match b {
+            b'A'..=b'Z' => b.wrapping_sub(b'A'),
+            b'a'..=b'z' => b.wrapping_sub(b'a').wrapping_add(26),
+            b'0'..=b'9' => b.wrapping_sub(b'0').wrapping_add(52),
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => break,
+        };
+        acc = acc.wrapping_shl(6) | u32::from(v);
+        bits = bits.wrapping_add(6);
+        if bits >= 8 {
+            bits = bits.wrapping_sub(8);
+            out.push(acc.wrapping_shr(bits).to_le_bytes()[0]);
+            acc &= 1u32.wrapping_shl(bits).wrapping_sub(1);
+        }
+    }
+    out
+}
+
+/// For base64 of a PEM block (`LS0tLS1CRUdJTi…`, as kubeconfig's `client-key-data:` and a Kubernetes
+/// secret's `tls.key:` hold): whether it is a private key. Only a bounded prefix is decoded.
+fn base64_pem(bytes: &[u8]) -> Option<bool> {
+    if !bytes.starts_with(BASE64_PEM) {
+        return None;
+    }
+    let decoded = base64_prefix(bytes, BASE64_PEM_PREFIX);
+    let label = pem_label(decoded.get(PEM_BEGIN.len()..)?)?;
+    Some(contains(label, b"PRIVATE"))
+}
+
+/// An SSH public key's base64 (`ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…`, in `authorized_keys`,
+/// `known_hosts`, `.pub` files): a length, then the key type's name.
+fn is_ssh_public_key(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"AAAA") {
+        return false;
+    }
+    let decoded = base64_prefix(bytes, 16);
+    let name = decoded.get(4..).unwrap_or_default();
+    name.starts_with(b"ssh-") || name.starts_with(b"ecdsa-") || name.starts_with(b"sk-")
+}
+
+// --- exclusions --------------------------------------------------------------------------------------
 
 /// Hash names that label a digest: `sha256:…`, `h1:…` (go.sum), `sha512-…` (subresource integrity,
 /// npm, yarn, pnpm, Nix).
@@ -315,34 +703,112 @@ fn is_excluded(candidate: &Candidate<'_>) -> bool {
     let range = candidate.range.clone();
     let bytes = input.get(range.clone()).unwrap_or_default();
     let body: &[u8] = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(bytes);
-    (candidate.charset == Charset::Hex && HASH_HEX_LENGTHS.contains(&body.len()))
+    excluded_body(body, candidate.charset)
         || hash_labeled(input, range.start, body)
+        || input.get(..range.start).is_some_and(|before| before.ends_with(b";base64,"))
+        || is_android_app_dir(input, &candidate.word, &range)
+        || is_swift_symbol(input, &candidate.word, range.start)
+}
+
+/// The exclusions that need only the token itself.
+fn excluded_body(body: &[u8], charset: Charset) -> bool {
+    (charset == Charset::Hex && HASH_HEX_LENGTHS.contains(&body.len()))
+        || after_hash_label(body)
         || is_uuid(body)
         || BLOB_PREFIXES.iter().any(|p| body.starts_with(p))
-        || input.get(..range.start).is_some_and(|before| before.ends_with(b";base64,"))
         || consecutive(body)
         || is_name(body)
         || wordy(body)
+        || camel(body)
         || is_github_node_id(body)
         || is_bare_prefix(body)
 }
 
-/// Words joined by `-`, `_` or `/`, each in one case or capitalized: `v0-rust-Linux-x64-0a1b2c3d`,
-/// `AR_x86_64_pc_windows_msvc`, `/api/v1/repos/OWNER/NAME`. A random token with a separator has
-/// a part that mixes cases.
+/// The longest name part that may mix cases just for being [`wordy`] (`iPad`, `iPhone`, `macOS`).
+const SHORT_PART: usize = 8;
+
+/// One part of a name: in one case or capitalized (`inch`, `M4`, `8GB`, `Linux`), short and wordy
+/// (`iPad`, `macOS`), or an identifier in camel case (`lmkPressureX8664Sha256`).
+fn is_name_part(part: &[u8]) -> bool {
+    let rest = part.get(1..).unwrap_or_default();
+    !rest.iter().any(u8::is_ascii_uppercase)
+        || !part.iter().any(u8::is_ascii_lowercase)
+        || (part.len() <= SHORT_PART && wordy(part))
+        || camel(part)
+}
+
+/// Words joined by `-`, `_` or `/`, each a name part: `v0-rust-Linux-x64-0a1b2c3d`,
+/// `AR_x86_64_pc_windows_msvc`, `/api/v1/repos/OWNER/NAME`, `iPad-Pro-13-inch-M4-16GB`. A random
+/// token with a separator has a part that mixes cases.
 fn is_name(body: &[u8]) -> bool {
-    let one_case = |part: &[u8]| {
-        let rest = part.get(1..).unwrap_or_default();
-        !rest.iter().any(u8::is_ascii_uppercase) || !part.iter().any(u8::is_ascii_lowercase)
-    };
-    body.iter().any(|&b| matches!(b, b'-' | b'_' | b'/')) && body.split(|&b| matches!(b, b'-' | b'_' | b'/')).all(one_case)
+    body.iter().any(|&b| matches!(b, b'-' | b'_' | b'/')) && body.split(|&b| matches!(b, b'-' | b'_' | b'/')).all(is_name_part)
+}
+
+/// A word whose letters and digits are all names, joined by punctuation, with parts of three
+/// characters or more on average: a path, a dotted name, a version, `key=value`
+/// (`src/main/Foo2Bar.kt`, `com.example.v2.MainActivity`, `png.writeUInt32BE`, `v1.2.3-RC1`). A
+/// random password's parts are short or mix cases.
+fn structured(bytes: &[u8]) -> bool {
+    let mut parts = 0usize;
+    let mut alnum = 0usize;
+    for part in bytes.split(|b| !b.is_ascii_alphanumeric()).filter(|p| !p.is_empty()) {
+        if !is_identifier(part) {
+            return false;
+        }
+        parts = parts.saturating_add(1);
+        alnum = alnum.saturating_add(part.len());
+    }
+    alnum >= parts.saturating_mul(3)
+}
+
+/// Where the value starts, if `bytes` is a name, then `=` or `:`, then a value: `level=…`,
+/// `--password=…`, `id:…`. The name starts with a letter (after any `-` or `$`) and is a name part.
+fn assignment_value(bytes: &[u8]) -> Option<usize> {
+    let sep = bytes.iter().position(|&b| b == b'=' || b == b':')?;
+    let name = bytes.get(..sep)?;
+    let name = name.get(name.iter().take_while(|&&b| b == b'-' || b == b'$').count()..)?;
+    let ok = name.len() >= 2
+        && name.first().is_some_and(u8::is_ascii_alphabetic)
+        && name.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        && name.split(|&b| matches!(b, b'_' | b'-' | b'.')).all(is_identifier);
+    ok.then(|| sep.saturating_add(1))
+}
+
+/// A name part, a [`wordy`] one of any length, or one of few runs (`OkHttp`, `nowELAPSED`).
+fn is_identifier(part: &[u8]) -> bool {
+    is_name_part(part) || wordy(part) || alnum(part) >= runs(part).saturating_mul(3)
+}
+
+/// Mostly digits: coordinates, SVG path data, versions (`6m8-9.31V4h-4.69L12`). A random password is
+/// mostly letters.
+fn numeric(bytes: &[u8]) -> bool {
+    bytes.iter().filter(|b| b.is_ascii_digit()).count().saturating_mul(2) >= alnum(bytes)
+}
+
+/// Text with percent escapes: `%20`, or two escapes or more (`CN=D-TRUST%20Root%20CA`).
+fn percent_encoded(bytes: &[u8]) -> bool {
+    let escapes = bytes.windows(3).filter(|w| w[0] == b'%' && w[1].is_ascii_hexdigit() && w[2].is_ascii_hexdigit()).count();
+    escapes >= 2 || contains(bytes, b"%20")
+}
+
+/// A temporary file `mktemp` made: `tmp.` and its random suffix, at the end (`/tmp/tmp.81TwxkbMwl`).
+fn is_mktemp(bytes: &[u8]) -> bool {
+    let suffix = bytes.iter().rev().take_while(|b| b.is_ascii_alphanumeric()).count();
+    (6..=16).contains(&suffix) && bytes.get(..bytes.len().saturating_sub(suffix)).is_some_and(|b| b.ends_with(b"tmp."))
 }
 
 /// True when at least 60% of the token's letters and digits are in words of three letters or
 /// more: an optional capital, then lower case letters, with a vowel (`a`, `e`, `i`, `o`, `u`, `y`).
 /// Names with digits (`protoViewerSha256Field`, `ed25519PublicKeyFromPem`) pass the other rules;
-/// few random tokens are this wordy, fewer the longer they are.
+/// few random tokens are this wordy, fewer the longer they are (`wordy_and_camel_rarely_drop_a_random_token`).
 fn wordy(body: &[u8]) -> bool {
+    in_words(body, false).saturating_mul(10) >= alnum(body).saturating_mul(6)
+}
+
+/// How many of the token's letters are in words of three letters or more with a vowel; with `dense`,
+/// only words in which at least a quarter of the letters are vowels (`Pressure`, `Sha`, not
+/// `Xkwzsb`).
+fn in_words(body: &[u8], dense: bool) -> usize {
     let mut in_words = 0usize;
     let mut at = 0;
     while at < body.len() {
@@ -350,13 +816,55 @@ fn wordy(body: &[u8]) -> bool {
         let from = at.saturating_add(cap);
         let lower = body.get(from..).unwrap_or_default().iter().take_while(|b| b.is_ascii_lowercase()).count();
         let word = body.get(at..from.saturating_add(lower)).unwrap_or_default();
-        if lower >= 2 && word.len() >= 3 && word.iter().any(|b| b"aeiouyAEIOUY".contains(b)) {
+        let vowels = word.iter().filter(|b| b"aeiouyAEIOUY".contains(b)).count();
+        if lower >= 2 && word.len() >= 3 && vowels > 0 && (!dense || vowels.saturating_mul(4) >= word.len()) {
             in_words = in_words.saturating_add(word.len());
         }
         at = at.saturating_add(word.len().max(1));
     }
-    let alnum = body.iter().filter(|b| b.is_ascii_alphanumeric()).count();
-    in_words.saturating_mul(10) >= alnum.saturating_mul(6)
+    in_words
+}
+
+fn alnum(body: &[u8]) -> usize {
+    body.iter().filter(|b| b.is_ascii_alphanumeric()).count()
+}
+
+/// An identifier in camel case with short parts and numbers (`lmkPressureX8664Sha256`,
+/// `h264SpsProfileLevelId`): its runs (a lower case run with an optional capital, an upper case run,
+/// a digit run) are three characters long or more on average, and at least 40% of its letters and
+/// digits are in words with a vowel in every four letters. A random token switches case or class
+/// about every other character, and its long lower case runs are short of vowels.
+fn camel(body: &[u8]) -> bool {
+    let alnum = alnum(body);
+    alnum >= runs(body).saturating_mul(3) && in_words(body, true).saturating_mul(10) >= alnum.saturating_mul(4)
+}
+
+/// How many runs `body` has: lower case runs with an optional capital, upper case runs and digit
+/// runs. `XMLHttp` is `XML` and `Http`: the last capital starts a word.
+fn runs(body: &[u8]) -> usize {
+    let run = |from: usize, pred: fn(&u8) -> bool| body.get(from..).unwrap_or_default().iter().take_while(|b| pred(b)).count();
+    let mut runs = 0usize;
+    let mut at = 0;
+    while let Some(&b) = body.get(at) {
+        let len = if b.is_ascii_uppercase() {
+            let upper = run(at, u8::is_ascii_uppercase);
+            match (upper, run(at.saturating_add(upper), u8::is_ascii_lowercase)) {
+                (1, lower) => upper.saturating_add(lower),
+                (_, 0) => upper,
+                _ => upper.saturating_sub(1),
+            }
+        } else if b.is_ascii_lowercase() {
+            run(at, u8::is_ascii_lowercase)
+        } else if b.is_ascii_digit() {
+            run(at, u8::is_ascii_digit)
+        } else {
+            at = at.saturating_add(1);
+            continue;
+        };
+        runs = runs.saturating_add(1);
+        at = at.saturating_add(len.max(1));
+    }
+    runs.max(1)
 }
 
 /// A GitHub GraphQL node ID (`PR_kwDO…`, `PRRT_kwDO…`, `I_kwDO…`, `R_kgDO…`), as `gh` prints them:
@@ -372,15 +880,18 @@ fn is_bare_prefix(body: &[u8]) -> bool {
     crate::formats::formats().iter().any(|format| format.prefixes.contains(&body))
 }
 
-/// A digest after a hash name and `:` or `=` (`sha256:…`, `h1:…`), or with one as its prefix and
-/// `-` (`sha512-…`).
+/// A digest with a hash name and `-`, `:` or `=` as its prefix (`sha512-…`, `h1:…`).
+fn after_hash_label(body: &[u8]) -> bool {
+    HASH_LABELS.iter().any(|label| {
+        body.len() >= label.len()
+            && body.get(..label.len()).is_some_and(|name| name.eq_ignore_ascii_case(label))
+            && matches!(body.get(label.len()), Some(b'-' | b':' | b'='))
+    })
+}
+
+/// A digest after a hash name and `:` or `=` (`sha256:…`, `h1:…`), or with one as its prefix.
 fn hash_labeled(input: &[u8], start: usize, body: &[u8]) -> bool {
-    let after_label = |rest: &[u8]| {
-        HASH_LABELS.iter().any(|label| {
-            rest.len() >= label.len() && rest[..label.len()].eq_ignore_ascii_case(label) && rest.get(label.len()) == Some(&b'-')
-        })
-    };
-    if after_label(body) {
+    if after_hash_label(body) {
         return true;
     }
     let Some(sep) = start.checked_sub(1) else { return false };
@@ -404,6 +915,45 @@ fn is_uuid(body: &[u8]) -> bool {
 fn consecutive(body: &[u8]) -> bool {
     let pairs = body.windows(2).filter(|w| w[1] == w[0].wrapping_add(1)).count();
     pairs.saturating_mul(4) >= body.len()
+}
+
+/// The longest path segment looked at around a token for [`is_android_app_dir`].
+const MAX_SEGMENT: usize = 128;
+
+/// The `/`-separated segment of `word` around `range`, if it is at most [`MAX_SEGMENT`] bytes.
+fn segment(input: &[u8], word: &Range<usize>, range: &Range<usize>) -> Option<Range<usize>> {
+    let before = input.get(word.start..range.start)?;
+    let back = before.iter().rev().take(MAX_SEGMENT).take_while(|&&b| b != b'/').count();
+    let after = input.get(range.end..word.end)?;
+    let ahead = after.iter().take(MAX_SEGMENT).take_while(|&&b| b != b'/').count();
+    let segment = range.start.saturating_sub(back)..range.end.saturating_add(ahead);
+    (segment.len() <= MAX_SEGMENT).then_some(segment)
+}
+
+/// An Android app directory, `/data/app/~~<base64>==/<package>-<base64>==/`: random by design, no
+/// secret.
+fn is_android_app_dir(input: &[u8], word: &Range<usize>, range: &Range<usize>) -> bool {
+    let Some(seg) = segment(input, word, range) else { return false };
+    let bytes = input.get(seg.clone()).unwrap_or_default();
+    if bytes.starts_with(b"~~") && bytes.ends_with(b"==") {
+        return true;
+    }
+    if !bytes.ends_with(b"==") || seg.start <= word.start.saturating_add(1) {
+        return false;
+    }
+    let slash = seg.start.saturating_sub(1);
+    let prev = segment(input, word, &(slash..slash)).and_then(|p| input.get(p.start..slash));
+    prev.is_some_and(|p| p.starts_with(b"~~") && p.ends_with(b"=="))
+}
+
+/// A Swift mangled symbol: a token right after `$s` or `$S` (`$s10Foundation3URLV…`), or in a word
+/// that starts with `$s`, `_$s`, `_T0` or `_Tt` (`_TtC7SwiftUI…`).
+fn is_swift_symbol(input: &[u8], word: &Range<usize>, start: usize) -> bool {
+    let after_dollar = start.checked_sub(1).is_some_and(|d| input.get(d) == Some(&b'$'))
+        && matches!(input.get(start), Some(b's' | b'S'))
+        && input.get(start.saturating_add(1)).is_some_and(u8::is_ascii_digit);
+    let word = input.get(word.clone()).unwrap_or_default();
+    after_dollar || [&b"$s"[..], b"$S", b"_$s", b"_$S", b"_T0", b"_Tt"].iter().any(|p| word.starts_with(p))
 }
 
 #[cfg(test)]

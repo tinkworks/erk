@@ -1,5 +1,10 @@
 - Flags random-looking tokens that no format or key gives away, as `[ERK:high-entropy]`: base64,
-  hex and passwords with symbols, each with its own minimum length and entropy threshold. Hashes
-  of digest length and after a hash label (lockfile checksums, git SHAs), UUIDs, base64 images and
-  data URIs, URLs, and names made of words are left alone. Expect some false positives; the rules
-  are in `crates/erk-scan/README.md`. erk is a best effort, not a guarantee.
+  hex, and passwords with symbols (`=`, `.`, `:`, `/` and the rest included), each with its own
+  minimum length and entropy threshold. Query values in URLs (an Azure SAS `sig=`, a `key=`) and
+  Telegram bot tokens in a URL path are read; base64 of a PEM private key (a kubeconfig
+  `client-key-data:`) is flagged whatever its length. Hashes of digest length and after a hash
+  label (lockfile checksums, git SHAs), UUIDs, base64 images and data URIs, certificates and public
+  keys, URL hosts and paths, and names made of words are left alone, and JSON stays valid after
+  redaction. A hex key of a digest's length (`openssl rand -hex 32`) is found only by its key name.
+  Expect some false positives; the rules are in `crates/erk-scan/README.md`. erk is a best effort,
+  not a guarantee.

@@ -40,6 +40,11 @@ impl Hits {
         self.overflowed
     }
 
+    /// How many hits were recorded.
+    pub(crate) fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
     pub(crate) fn into_ranges(self) -> Vec<Range<usize>> {
         self.ranges
     }
