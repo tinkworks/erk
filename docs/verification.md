@@ -11,7 +11,7 @@ either don't finish or need a proof project nobody maintains.
 | --- | --- | --- | --- | --- |
 | Unit, property and model tests (tear) | every parser, codec and state machine | `props`/`model` modules ([development.md](development.md#property-and-model-tests)) | every Rust change, fixed seed | 50,000 cases, random seed |
 | Fuzzing (`cargo fuzz`) | parsers of network input | `fuzz/` ([fuzzing.md](fuzzing.md)) | 30 s per target, when a fuzzed parser changes | 10 min per target <!-- strip:fuzz --> |
-| TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): a job queue's claim, rescue and finish | safety config, when a spec changes | every config, liveness included |
+| TLA+ (TLC) | a design with several actors and crash exits, before its code | [`JobLease.tla`](verification/JobLease.tla): a job queue's claim, rescue and finish; [`StreamingCarry.tla`](verification/StreamingCarry.tla): a streaming scanner's chunk carry | safety config, when a spec changes | every config, liveness included |
 | loom | a lock-free protocol's atomic steps, in one dependency-free module | `erk_core::quota`: a load generator's request budget | when that module changes | every loom test |
 
 Climb only as far as the bug needs. Tests and fuzzing cover what can be run; TLC covers a design
@@ -76,6 +76,7 @@ jobs.
 | [`JobLease.cfg`](verification/JobLease.cfg) | a runnable row has an attempt left, a running row was claimed, `completed` and `discarded` are final | PRs |
 | [`JobLease.liveness.cfg`](verification/JobLease.liveness.cfg) | every job finishes when handlers complete or fail (one that snoozes forever may) | nightly |
 | [`JobLease.fenced.cfg`](verification/JobLease.fenced.cfg) | the fix for the known gap below | nightly |
+| [`StreamingCarry.cfg`](verification/StreamingCarry.cfg) | no plain emitted byte is inside the secret (any placement, length and chunking), Finish detects and redacts it, scan before emit; no deadlock | PRs |
 
 Conventions: `<Spec>.cfg` is the safety config PRs run and stays at seconds; `<Spec>.<name>.cfg`
 runs nightly. Bound an unbounded model with a `CONSTRAINT`, and spell out the final state (`Quiet`
@@ -100,6 +101,44 @@ the worker was handed (`Fence = "attempt"`, `AND attempt = $2`), TLC finds no st
 model (three workers, up to ten claims), though `snooze` makes attempt numbers repeat; no new
 column would be needed. The template's queue did not have that fence; the spec records the gap rather than
 failing a check on it.
+
+### Streaming carry
+
+[`docs/verification/StreamingCarry.tla`](verification/StreamingCarry.tla) models the streaming
+scanner's chunk carry (#20, before the Rust implementation in #13 and #14): a secret of length
+`1..MaxSecret` placed at any start in a stream of `N` abstract byte positions, delivered in chunks
+of `1..MaxChunk` with every chunk boundary reachable. The scanner keeps an unflushed buffer of
+arrived bytes (`emitted..fed-1`), scans it after each chunk and detects the secret only when its
+whole interval is in that buffer, emits a prefix only while keeping `Carry` bytes, and on `Finish`
+scans the final buffer and flushes the rest.
+
+The safety config checks `TypeOK`, `OutputPositions`, `NoPlainSecretByte` (no plain emitted byte is
+a secret position, for every placement and chunking), `ScannedBeforeEmit`,
+`FinishedDetectsSecret` and `FinishedRedactsSecret` (after `Finish`, every secret byte is a redacted
+placeholder), with TLC's deadlock check flagging any stuck state. Bounds: `N` is 5,
+`MaxSecret` is 3, `MaxChunk` is 4, `Carry` is 2 (`MaxSecret - 1`). Keeping `MaxSecret - 1` unflushed
+bytes is enough because an incomplete secret (end past `fed`) of length at most `MaxSecret` starts
+at least `fed - MaxSecret + 1`, after every flushable position.
+
+Real detectors have their own maximum match spans: context `MAX_QUOTED` 64 KiB, formats
+`KEY_BODY_LIMIT` 64 KiB, known secrets `MAX_SECRET_LEN` 4096 bytes
+([known-secrets.md](known-secrets.md)), plus whatever overlap a detector needs. The eventual
+streaming carry must cover the largest span minus one plus chunk overlap; this model proves the
+carry protocol independently of those detector details.
+
+Teeth check: with `Carry = 1` (below `MaxSecret - 1`), TLC finds the bug immediately: a secret at
+positions 0..2 and a first chunk of 2 lets `Emit` flush position 0 as plain while the secret is
+incomplete. That deliberately failing config is not checked in (it would break `tla-all` and the
+nightly glob); reproduce it locally with:
+
+```bash
+sed 's/^    Carry = 2$/    Carry = 1/' docs/verification/StreamingCarry.cfg > target/StreamingCarry.toosmall.cfg
+jar=$(ls target/tools/tla2tools-*.jar | head -1)
+java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -config target/StreamingCarry.toosmall.cfg docs/verification/StreamingCarry.tla
+```
+
+TLC reports `Invariant NoPlainSecretByte is violated`. `docs/verification/*` already maps to `tla`
+in `ci/paths.txt`, so the spec needs no extra path rule.
 
 ## loom: lock-free protocols
 
