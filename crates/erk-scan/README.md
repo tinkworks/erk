@@ -69,3 +69,57 @@ time from a prefix and a body that has the shape of a key and is no real one.
 
 Adding a format is one line of `formats!` in `src/formats.rs` and one row here; a test fails if the
 two disagree, and every format gets a positive and a negative test from the table.
+
+## Context detectors
+
+Many secrets have no fixed format but a telling place: the value of a `password` key, the
+credentials of an `Authorization` header, the password in a URL. `Scanner::default()` also runs a
+detector for each context below. The hit covers the value only, so the key, the scheme or the user
+and host stay readable: `password=[ERK:secret-assignment]`, `Authorization: Bearer
+[ERK:authorization-header]`, `postgres://app:[ERK:connection-string-password]@db/app`. Where a
+provider key format also matches, the format's kind names the finding.
+
+| Context | Kind | Example | Where a value may span a line end |
+| --- | --- | --- | --- |
+| HTTP `Authorization`, `Proxy-Authorization` | `authorization-header` | `Authorization: Bearer <credentials>` (the scheme is kept) | never: a header ends at its line end, or at a `\` escape inside a quoted string |
+| API key headers (`X-Api-Key`, `X-Auth-Token`, `Private-Token`, `X-Vault-Token` …) | `api-key-header` | `X-Api-Key: <key>` | never |
+| Session cookies in `Cookie` and `Set-Cookie` (a name with `sess` in it, or ending in `sid`, `token`, `auth`, `jwt`) | `session-cookie` | `Cookie: theme=dark; sessionid=<value>` | never |
+| URL with a password in its user info (non-database schemes) | `url-password` | `https://user:<password>@host/` | never: a URL ends at a blank |
+| Database and broker URLs (`postgres`, `mysql`, `mongodb`, `redis`, `amqp` …) and key=value connection strings (`host=… password=…`, `Server=…;Password=…;`) | `connection-string-password` | `postgres://app:<password>@db/app` | never; libpq `'…'` quoting with `\'` and `\\` is read |
+| Quoted key: JSON, and JS or Python literals | `json-secret` | `"password": "<value>"` | a JSON string holds `\n` escapes, not raw line ends: the value is the whole string; JSON inside a JSON string (`{\"password\":\"…\"}`) is read too |
+| YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines; a plain scalar ends at its line end |
+| Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'`, and after a `\` at a line end |
+| Any other `key=value`, `key: value`, `key := value`, `key => value` | `secret-assignment` | `--password=<value>`, `?access_token=<value>&` | only inside backticks (a JS template literal); a cut-off quoted value is redacted to its line end |
+
+A key is secret-like when its last word (split at `_`, `-`, `.` and camel case) is `password`,
+`passwd`, `passphrase`, `secret` or `token`; `pass` or `pwd` after another word (`DB_PASS`,
+`MYSQL_PWD`; `PWD` alone is the working directory); `key` after `api`, `access`, `secret`, `private`,
+`client`, `signing` and a few others; or one word ending in one of those (`PGPASSWORD`,
+`clientsecret`, `apikey`). Values are read in quotes (`"…"`, `'…'`, and backticks where the syntax
+has them) with their escapes (`\"`, `\\`; `''` in YAML single quotes; none in shell single quotes).
+
+False positives are held down by these rules, each with a negative test:
+
+- **The last word decides.** `password_hint`, `passwordless`, `token_count`, `secret_name`,
+  `max_tokens`, `next_page_token` and tokenizer settings (`eos_token`, `pad_token`) are not secret
+  keys.
+- **Placeholders are no hit.** An empty value; `${PASSWORD}`, `$PASSWORD`, `$(cmd)` and backticks in
+  shell; templates (`{{ x }}`, `%(x)s`, `<%= x %>`); a value in angle brackets (`<password>`);
+  `YOUR_API_KEY`-style values; masks (`****`, `xxxx`, `...`); `null`, `none`, `true`, `false`, `~`;
+  and well-known defaults such as `changeme`, `password` and `secret`. A known default reveals
+  nothing, and redacting every example in the docs would hide what they teach. erk's own
+  `[ERK:…]` is a placeholder too, so redacting twice changes nothing.
+- **Code is no hit.** An unquoted value that is a call or an index (`getpass()`, `env["X"]`) or that
+  names the key again (`self.password = password`, `password = args.password`). A comparison
+  (`password == x`) is no assignment. A variable with another name (`password = new_password`) is
+  redacted: erk cannot tell a name from a value, and redacting too much is the safer error.
+- **Prose is no hit.** An unquoted value after `key:` with more words after it on its line (`Enter
+  your password: it is on the card`); a YAML plain scalar with a blank inside; an `Authorization`
+  value of two words or more whose first is no known scheme; an API key header value with a blank.
+  `key:value` with nothing after the colon is a URL or a `user:password` pair, not an assignment.
+- **A URL with a user and no password is no hit** (`ssh://git@host`); a token used as the user
+  (`https://<token>@host`) is found only if its format is known.
+
+Not read yet: a password given as a separate argument (`-p hunter2`, `--password hunter2`), a
+Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line, and values in JSON
+numbers (`"password": 12345`).

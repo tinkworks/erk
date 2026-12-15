@@ -48,6 +48,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+mod context;
 mod detect;
 mod error;
 mod formats;

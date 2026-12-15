@@ -57,7 +57,10 @@ pub trait Detector: Send + Sync {
     fn detect(&self, input: &[u8], hits: &mut Hits);
 }
 
-/// The detectors [`Scanner::default`](crate::Scanner) runs, one per line.
+/// The detectors [`Scanner::default`](crate::Scanner) runs, one family per line: provider key
+/// formats first, so where a context detector finds the same key the format names the finding.
 pub fn builtin() -> Vec<Box<dyn Detector>> {
-    crate::formats::detectors()
+    let mut all = crate::formats::detectors();
+    all.extend(crate::context::detectors());
+    all
 }
