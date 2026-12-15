@@ -27,6 +27,7 @@ publish = false
 # by it. scripts/release/set-version.sh (run by bump.sh) rewrites the pins with the version.
 [workspace.dependencies]
 erk-core = { path = "crates/erk-core", version = "=0.1.0" }
+erk-scan = { path = "crates/erk-scan", version = "=0.1.0" }
 erk-testkit = { path = "crates/erk-testkit", version = "=0.1.0" }
 
 anyhow = "1"

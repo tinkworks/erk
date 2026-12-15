@@ -14,9 +14,11 @@ check() {
     fail=1
   fi
 }
-check rust=false docs/ci.md
+check rust=false docs/diagram.svg
+check rust=true docs/evals.md docs/verification/JobLease.md
 check rust=false CHANGELOG.md LICENSE-MIT
 check rust=true CONTRIBUTING.md
+check rust=true SECURITY.md
 check rust=false .github/workflows/audit.yml .github/workflows/new.yml
 check rust=true .github/workflows/release.yml
 check rust=false scripts/ci/vm.py scripts/ci/vm.test.sh ci/vm/provision.sh
@@ -29,7 +31,7 @@ check rust=false fuzz/fuzz_targets/token_verify.rs .github/workflows/fuzz.yml # 
 check rust=true fuzz/Cargo.toml # strip:fuzz
 check rust=false .github/workflows/hosts.yml changelog.d/x.fixed.md
 check rust=false _typos.toml .shellcheckrc
-check rust=false .bazelrc bazel/crate.bzl .github/workflows/bazel.yml docs/bazel.md # strip:bazel
+check rust=false .bazelrc bazel/crate.bzl .github/workflows/bazel.yml # strip:bazel
 check rust=false scripts/template/init.py scripts/template/update.sh
 check rust=false scripts/repo/labels.sh .github/labels.tsv .github/home-repository
 check rust=true ci/tools.txt
@@ -104,11 +106,11 @@ event workflow_dispatch "rust=true kani=proved release=true" "a dispatch runs ev
 mkdir -p "$repo/docs"
 echo '#[cfg(kani)] mod more {}' >"$repo/crates/proved/src/more.rs"
 commit "a second file with harnesses"
-git -C "$repo" mv crates/proved/src/lib.rs docs/moved.md
+git -C "$repo" mv crates/proved/src/lib.rs docs/moved.svg
 commit "code moved to docs"
 event pull_request "rust=true kani= release=false" "code moved to docs/"
 event push "rust=true kani=proved release=true" "code moved out of a Kani crate"
-git -C "$repo" mv docs/moved.md docs/again.md
+git -C "$repo" mv docs/moved.svg docs/again.svg
 commit "docs moved"
 event pull_request "rust=false kani= release=false" "a document moved within docs/"
 [[ $fail == 0 ]] && echo "changes.sh: ok"

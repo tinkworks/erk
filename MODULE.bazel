@@ -24,6 +24,7 @@ crate.from_cargo(
         "//crates/erk-attest:Cargo.toml",
         "//crates/erk-classify:Cargo.toml",
         "//crates/erk-core:Cargo.toml",
+        "//crates/erk-eval:Cargo.toml",
         "//crates/erk-scan:Cargo.toml",
         "//crates/erk-testkit:Cargo.toml",
     ],

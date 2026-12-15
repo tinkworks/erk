@@ -1,11 +1,17 @@
 # Fast paths for the inner loop. Everything is plain cargo underneath.
-.PHONY: check test stress coverage props lint lint-scripts fmt deny unsafe ci hooks watch worktree run dist docker docker-dev tools release
+.PHONY: check test eval eval-update stress coverage props lint lint-scripts fmt deny unsafe ci hooks watch worktree run dist docker docker-dev tools release
 
 check:            ## type-check everything (no codegen, no link): the inner loop
 	cargo check --all-targets
 
 test:             ## run tests with nextest (falls back to cargo test)
 	@command -v cargo-nextest >/dev/null && cargo nextest run || cargo test
+
+eval:             ## recall, precision and false positives over the corpus; fails if worse than docs/evals-baseline.json (docs/evals.md)
+	cargo run --locked --quiet -p erk-eval -- check
+
+eval-update:      ## rerun the eval and record its numbers as the new baseline
+	cargo run --locked --quiet -p erk-eval -- update
 
 stress:           ## tests on an overloaded host on purpose: libtest + nextest under a CPU/fork burner (ARGS="-p crate")
 	scripts/stress.sh $(ARGS)

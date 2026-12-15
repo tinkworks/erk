@@ -1,0 +1,26 @@
+[package]
+name = "erk-eval"
+description = "Measures erk's recall, precision and false positive rate over a corpus, and fails when they get worse."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[[bin]]
+name = "erk-eval"
+path = "src/main.rs"
+
+[dependencies]
+erk-scan.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

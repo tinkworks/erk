@@ -183,6 +183,10 @@ jobs:
         run: scripts/ci/recover.sh cargo doc --locked --workspace --no-deps --all-features --profile ci
         env:
           RUSTDOCFLAGS: -D warnings
+      # Recall, precision and false positives against docs/evals-baseline.json: fails if one got worse,
+      # or got better and the baseline was not updated (docs/evals.md).
+      - if: steps.changes.outputs.rust == 'true'
+        run: scripts/ci/recover.sh cargo run --locked --quiet --profile ci -p erk-eval -- check
       # Saved from main's pushes only, after the build passed (docs/ci.md "Caches").
       - if: steps.changes.outputs.rust == 'true' && runner.environment == 'github-hosted' && github.event_name == 'push'
         run: scripts/ci/workspace-cache.sh pack "$HOME/.cache/erk-workspace"

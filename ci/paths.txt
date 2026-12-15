@@ -9,8 +9,9 @@
 # unsure, a path is Rust.
 #
 # The checks:
-#   rust     CI's Rust jobs (lint, cross, test); locally, the tests. Tests read README.md, AGENTS.md,
-#            CONTRIBUTING.md, docs/benchmarks.md and every Cargo.toml (e2e's license test).
+#   rust     CI's Rust jobs (lint, cross, test, eval); locally, the tests. Tests read README.md, AGENTS.md,
+#            CONTRIBUTING.md, docs/benchmarks.md and every Cargo.toml (e2e's license test); the eval
+#            reads the corpus, docs/evals-baseline.json, SECURITY.md and every docs/**/*.md.
 #   release  the e2e release-script tests (publish, set-version, changelog, release, preflight): the
 #            scripts, the manifests they copy, the tests and their support, the CI wiring that
 #            skips them. They build no workspace code, so a change to the crates alone skips them.
@@ -107,7 +108,12 @@ changelog.d/*                   -
 .claude/*.rs                    cargo
 .claude/*                       -
 docs/benchmarks.md              rust
+docs/evals-baseline.json        rust
+# erk-eval reads every docs/**/*.md as ordinary text (its false-positive rate), so a docs change reruns
+# the eval, which runs in the Rust job: these need `rust`. The rest of docs/ builds nothing.
+docs/verification/*.md          tla rust
 docs/verification/*             tla
+docs/*.md                       rust
 docs/*                          -
 fuzz/*.rs                       cargo # strip:fuzz
 fuzz/*                          - # strip:fuzz
@@ -119,6 +125,7 @@ bazel/*                         - # strip:bazel
 README.md                       rust
 AGENTS.md                       rust
 CONTRIBUTING.md                 rust
+SECURITY.md                     rust
 *.rs                            rust cargo
 */*.md                          rust
 LICENSE*/*                      rust

@@ -357,10 +357,10 @@ mod tests {
     /// rerun the reader too.
     #[test]
     fn a_new_file_in_a_walked_directory_counts() {
-        let t = tracked(&["docs/a.md", "docs/benchmarks.md", "src/lib.rs"]);
+        let t = tracked(&["docs/a.svg", "docs/benchmarks.md", "src/lib.rs"]);
         let reads = scan("tests/t.rs", "", "let x = repo_root().join(\"docs\");");
         let skipped: Vec<String> = audit(&checkout_rules(), &reads, &t, &[]).into_iter().map(|f| f.path).collect();
-        assert_eq!(skipped, ["docs/a.md".to_owned(), format!("docs/{NEW_FILE}")]);
+        assert_eq!(skipped, ["docs/a.svg".to_owned(), format!("docs/{NEW_FILE}")]);
     }
 
     /// Reading another crate's files is a run-time input though the reader doesn't depend on that
@@ -382,7 +382,7 @@ mod tests {
         let found = audit(&checkout_rules(), &reads, &t, &[]);
         assert_eq!(found.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), [".github/workflows/hosts.yml"]);
         // A path not there yet: whoever adds it runs the reader only if it can't be skipped.
-        assert_eq!(covered(&p("docs/new.md"), &t), ["docs/new.md"]);
+        assert_eq!(covered(&p("docs/new.svg"), &t), ["docs/new.svg"]);
     }
 
     #[test]

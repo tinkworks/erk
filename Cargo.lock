@@ -124,6 +124,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "erk-eval"
+version = "0.1.0"
+dependencies = [
+ "erk-scan",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "erk-scan"
 version = "0.1.0"
 dependencies = [

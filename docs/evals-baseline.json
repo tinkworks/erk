@@ -1,0 +1,144 @@
+{
+  "format": 1,
+  "overall": {
+    "positives": 660,
+    "detected": 660,
+    "true_findings": 660,
+    "false_findings": 0
+  },
+  "detectors": {
+    "age-secret-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "anthropic-api-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "aws-access-key-id": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "databricks-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "digitalocean-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-fine-grained-pat": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-oauth-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-pat": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-refresh-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-server-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "github-user-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "gitlab-pat": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "google-api-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "groq-api-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "huggingface-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "npm-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "openai-api-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "pulumi-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "sendgrid-api-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "slack-bot-token": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "stripe-secret-key": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    },
+    "stripe-webhook-secret": {
+      "positives": 30,
+      "detected": 30,
+      "true_findings": 30,
+      "false_findings": 0
+    }
+  },
+  "negative_findings": 0
+}

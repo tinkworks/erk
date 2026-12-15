@@ -33,6 +33,12 @@ It will find secrets in four ways:
   where it came from, never the secret.
 - erk is open source so that anyone can check what it does.
 
+## How well it works
+
+[docs/evals.md](docs/evals.md) has recall and precision per detector and the false positive rate per
+megabyte of ordinary text, measured by `make eval` on a small synthetic corpus. CI fails when one
+gets worse.
+
 ## Plan
 
 The milestones and issues are in the [issue tracker](https://github.com/tinkworks/erk/milestones).

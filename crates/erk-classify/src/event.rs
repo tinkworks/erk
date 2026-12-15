@@ -86,11 +86,11 @@ mod tests {
         write(&root.join("crates/proved/src/more.rs"), HARNESS);
         commit(root, "a second file with harnesses");
         std::fs::create_dir_all(root.join("docs")).expect("mkdir");
-        run(root, &["mv", "crates/proved/src/lib.rs", "docs/moved.md"]);
+        run(root, &["mv", "crates/proved/src/lib.rs", "docs/moved.svg"]);
         commit(root, "code moved to docs");
         check(root, "pull_request", "rust=true kani=", "code moved to docs/");
         check(root, "push", "rust=true kani=proved", "code moved out of a Kani crate");
-        run(root, &["mv", "docs/moved.md", "docs/again.md"]);
+        run(root, &["mv", "docs/moved.svg", "docs/again.svg"]);
         commit(root, "docs moved");
         check(root, "pull_request", "rust=false kani=", "a document moved within docs/");
     }
