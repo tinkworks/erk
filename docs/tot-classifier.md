@@ -196,7 +196,7 @@ finite maps to `ClassifyError` or an invalid `Decision`, which keeps the hit.
 ## Limits
 
 - **Best effort, not a guarantee.** The classifier can only suppress entropy candidates; it never
-  finds a secret. A mis-trained or overconfident model can suppress a real token, which is why
+  finds a secret. A badly trained or overconfident model can suppress a real token, which is why
   low-confidence, invalid, erroring and gray-band decisions keep the hit and the policy threshold
   is configurable.
 - **Entropy only.** Provider-format, context and known-secret hits are never passed to a
