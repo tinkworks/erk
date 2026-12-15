@@ -437,3 +437,12 @@ out.extend_from_slice(&stream.finish()?);
   64 KiB, JWTs at 4096 bytes per part and known secrets at 4096 bytes. The longest built-in hit is
   just over 64 KiB; the carry also keeps 64 KiB of lookbehind and lookahead margin. The chunk-carry
   design is modeled in `docs/verification/StreamingCarry.tla`.
+- The split tests in `src/stream/splits.rs` cover every built-in detector kind: each provider
+  format kind (including JWT, private key blocks and classic/routable GitLab PATs), every context
+  kind and high-entropy get a realistic runtime-built sample checked at every two-chunk split point,
+  every single-byte chunking, and multi-chunk patterns crossing the secret boundaries with empty
+  chunks interleaved. Known-secret matcher samples include 16/19/24-byte secrets at every split,
+  a shared-middle-window pair, and a 4096-byte maximum-length secret across representative splits.
+  Carry-boundary tests pad past `STREAM_CARRY_BYTES` and place representative secrets from each
+  family around the buffer-full, commit and drain boundaries, feeding byte by byte so every secret
+  is split at every byte while the carry window flushes.
