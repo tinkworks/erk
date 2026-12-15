@@ -4,10 +4,11 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-The scanner, the `scan` and `redact` commands, and the `known` store commands below work.
-Streaming, matching enrolled known secrets during `scan`, and a release are not there yet. A
-failure to scan (an unreadable input, or an input over the scanner's limit) is reported on stderr
-with nothing written, so unscanned text never passes through these commands by mistake.
+The scanner, the `scan` and `redact` commands (including matching enrolled known secrets), and the
+`known` store commands below work. Streaming and a release are not there yet. A failure to scan
+(an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
+missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
+passes through these commands by mistake.
 
 erk will never be a guarantee. It is a best effort to find secrets, and a miss is possible.
 
@@ -23,8 +24,8 @@ It finds secrets by:
 - Known provider key formats and patterns.
 - Entropy: strings that look random.
 - Context: `key=value`, headers, URLs and connection strings.
-- Planned: your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps
-  only the hashes, never the secrets in clear. Later, small decision models from
+- Your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps only the
+  hashes, never the secrets in clear. Later, small decision models from
   [tinkworks/tot](https://github.com/tinkworks/tot) will help tell a secret from look-alike text.
 
 ## Usage
@@ -38,25 +39,33 @@ It finds secrets by:
 | `erk redact` | Redact a file or stdin and write the redacted text to stdout. |
 | `erk scan` | Report each secret in a file or stdin, without printing the text. |
 
-Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin:
+Both `scan` and `redact` take an optional file; omit it or pass `-` to read stdin, and take
+`--state-dir <DIR>` to choose the known-secret store directory described below:
 
 ```console
 erk scan transcript.txt
 cat transcript.txt | erk redact -
-erk scan --json transcript.txt
-erk redact --json < transcript.txt
+erk scan --state-dir "$HOME/.local/share/erk" --json transcript.txt
+erk redact --state-dir "$HOME/.local/share/erk" --json < transcript.txt
 ```
 
 `scan` prints one line per finding, `source:line:col kind placeholder` (line and byte column),
-and nothing when the input is clean. `redact` writes the redacted bytes, so non-UTF-8 input
-passes through apart from the redactions. With `--json`, both print instead
+and nothing when the input is clean. A known-secret finding has kind `known`, placeholder
+`[ERK:known:<digest>]`, and appends ` label <label>` to its line (the label is printed as chosen
+after the single marker, whitespace included; it never appears in the placeholder or in
+`redact` output). `redact` writes the redacted bytes, so non-UTF-8 input passes through apart
+from the redactions. With `--json`, both print instead
 `{"source": ..., "findings": [{"kind", "placeholder", "start", "end"}], "count": N}`, where
-`start` and `end` are byte offsets in the input and `source` is `null` for stdin. No command
-ever prints a secret.
+`start` and `end` are byte offsets in the input and `source` is `null` for stdin. A known-secret
+finding adds `"label": "<label>"` after `placeholder` (escaped like any JSON string); findings of
+other kinds omit the field. No command ever prints a secret.
 
 Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
 found (for `redact` the redacted output is still written), and `2` on error, with the message
-on stderr and nothing on stdout.
+on stderr and nothing on stdout. When a store exists, `scan` and `redact` match its enrolled
+secrets; if `<state-dir>/known.json` exists without its `key` file, or either file is malformed,
+they exit `2` rather than silently skipping the known secrets, and scanning never creates the
+store directory, key or store file.
 
 ### Known secrets
 
@@ -79,10 +88,17 @@ exactly one entry. Values shorter than 16 bytes or longer than 4096 bytes are sk
 never echoed. Labels are clear text, so do not put a secret in a label.
 
 The store is `<state-dir>/known.json` and its key is `<state-dir>/key`, created mode 0600 in a 0700
-directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand) selects the
-directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME` is set and non-empty, else
-`$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. The key is separate from the store
-and never leaves its file; lose it and the store is useless, so re-enroll from the sources.
+directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand, and by `scan`
+and `redact`) selects the directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME`
+is set and non-empty, else `$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. The key
+is separate from the store and never leaves its file; lose it and the store is useless, so
+re-enroll from the sources.
+
+`scan` and `redact` load the store when it exists and match each enrolled secret as kind
+`known`, with placeholder `[ERK:known:<digest>]`; the label is in the report (`label <label>` in
+plain `scan` lines, `"label"` in `--json` findings) and never in the placeholder. A store with no
+entries leaves the built-in detectors as they are, and a missing store directory, store file or
+key is not created by scanning.
 
 `add` prints the labels it added (skipped counts go to stderr), `list` prints sorted labels one per
 line, and `remove` prints the label it removed. `known` exits `0` on success, `1` when `remove`

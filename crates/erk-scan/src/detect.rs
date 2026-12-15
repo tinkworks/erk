@@ -19,6 +19,8 @@ use crate::report::Kind;
 #[derive(Debug)]
 pub struct Hits {
     ranges: Vec<Range<usize>>,
+    /// One optional label per range in `ranges`, always the same length as `ranges`.
+    labels: Vec<Option<String>>,
     capacity: usize,
     /// The most pushes inside `covered`.
     limit: usize,
@@ -39,13 +41,25 @@ impl Hits {
     /// A sink with room for `capacity` new hits and `limit` hits inside one of the earlier detectors'
     /// `covered` ranges (non-empty, none inside another, sorted by start and so by end too).
     pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
-        Self { ranges: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0 }
+        Self { ranges: Vec::new(), labels: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0 }
     }
 
     /// Records that `range` of the input is a secret. Order does not matter and ranges may
     /// overlap. A range must be non-empty and inside the input, or the scan fails with
     /// [`ScanError::InvalidHit`](crate::ScanError::InvalidHit).
     pub fn push(&mut self, range: Range<usize>) {
+        self.record(range, None);
+    }
+
+    /// Records that `range` of the input is a known secret with the user's `label`. The label
+    /// stays out of the placeholder and goes into the finding when this hit is its representative;
+    /// a hit inside an earlier detector's range takes no slot and its label is dropped, as that
+    /// earlier finding wins.
+    pub(crate) fn push_labeled(&mut self, range: Range<usize>, label: String) {
+        self.record(range, Some(label));
+    }
+
+    fn record(&mut self, range: Range<usize>, label: Option<String>) {
         if self.is_covered(&range) {
             if self.repeats < self.limit {
                 self.repeats = self.repeats.saturating_add(1);
@@ -54,6 +68,7 @@ impl Hits {
             }
         } else if self.ranges.len() < self.capacity {
             self.ranges.push(range);
+            self.labels.push(label);
         } else {
             self.overflowed = true;
         }
@@ -83,10 +98,19 @@ impl Hits {
         self.ranges
     }
 
-    /// The ranges this detector added, and the earlier detectors' ranges.
-    pub(crate) fn into_parts(self) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
-        (self.ranges, self.covered)
+    /// The ranges this detector added with their optional labels, and the earlier detectors'
+    /// ranges.
+    pub(crate) fn into_parts(self) -> HitParts {
+        HitParts { ranges: self.ranges, labels: self.labels, covered: self.covered }
     }
+}
+
+/// What a detector added to its [`Hits`] sink, plus the earlier detectors' covered ranges.
+pub(crate) struct HitParts {
+    pub(crate) ranges: Vec<Range<usize>>,
+    /// One optional label per range in `ranges`, always the same length.
+    pub(crate) labels: Vec<Option<String>>,
+    pub(crate) covered: Vec<Range<usize>>,
 }
 
 /// Finds secrets of one kind in the input.

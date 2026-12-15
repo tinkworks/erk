@@ -1111,12 +1111,26 @@ fn run_erk(args: &[&str], stdin: &[u8]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
 }
 
 /// Like [`run_erk`], with `env` set for the child. The child still inherits the host environment
-/// unless a variable is overridden; the known-secret tests always pass `--state-dir`.
+/// otherwise, but its state directory is always a fresh [`erk_testkit::Scratch`] so no test reads
+/// or writes the developer's known-secret store; explicit `env` overrides apply after that.
 fn run_erk_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    run_erk_env_removed(args, stdin, env, &[])
+}
+
+/// Like [`run_erk_env`], with `remove`d variables unset in the child after the scratch state
+/// directory and explicit `env` overrides are applied. The scratch stays alive until the child
+/// is waited on.
+fn run_erk_env_removed(args: &[&str], stdin: &[u8], env: &[(&str, &str)], remove: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_erk"))
-        .args(args)
-        .envs(env.iter().copied())
+    let state = erk_testkit::Scratch::new("e2e-state");
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_erk"));
+    command.args(args).env("XDG_DATA_HOME", state.path()).env("HOME", state.path()).envs(env.iter().copied());
+    #[cfg(windows)]
+    command.env("APPDATA", state.path());
+    for name in remove {
+        command.env_remove(name);
+    }
+    let mut child = command
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1129,6 +1143,7 @@ fn run_erk_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> (Option<i32
     }
     drop(child.stdin.take());
     let out = child.wait_with_output().expect("erk output");
+    drop(state);
     (out.status.code(), out.stdout, out.stderr)
 }
 
@@ -1588,4 +1603,163 @@ fn known_help_mentions_the_best_effort_limit() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("best effort, not a guarantee"), "known --help: {text}");
     assert!(text.contains("add") && text.contains("list") && text.contains("remove"), "known --help: {text}");
+}
+
+/// A runtime-built low-entropy phrase no format, context or entropy detector finds: only a known
+/// matcher does. Never a secret literal, so `make eval` sees nothing secret-shaped in the source.
+fn known_phrase(tag: &str) -> String {
+    format!("{} phrase {} for matching", tag.repeat(3), tag.repeat(2))
+}
+
+#[test]
+fn redact_matches_a_known_secret_from_the_store_and_is_idempotent() {
+    let dir = known_scratch("redact");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("ab");
+    let env = [("ERK_E2E_KNOWN_REDACT", secret.as_str())];
+    let (code, out, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_REDACT", "--label", "my-label"], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "known add");
+
+    let input = format!("before {secret} after\n");
+    let (code, out, err) = run_erk_env(&["redact", "--state-dir", state], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.starts_with("before [ERK:known:"), "redacted: {text}");
+    assert!(text.ends_with(" after\n"), "context kept: {text}");
+    assert!(text.ends_with("]\n") || text.contains("] after\n"), "placeholder closed: {text}");
+    assert!(!text.contains("my-label"), "the label stays out of the redacted text: {text}");
+    assert!(err.is_empty(), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &secret, "redact known");
+
+    let path = dir.join("input.txt");
+    std::fs::write(&path, &input).expect("write input");
+    let path_str = path.to_str().expect("utf-8 path");
+    let (code, from_file, err) = run_erk_env(&["redact", "--state-dir", state, path_str], b"", &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(without_placeholder_digests(&from_file), without_placeholder_digests(&out), "file and stdin agree apart from the digest");
+    assert_no_secret_in_output(&from_file, &err, &secret, "redact known from file");
+
+    let (code, again, err) = run_erk_env(&["redact", "--state-dir", state], &out, &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(again, out, "redacting redacted text changes nothing");
+}
+
+#[test]
+fn scan_reports_a_known_hit_with_kind_placeholder_and_label_and_never_the_secret() {
+    let dir = known_scratch("scan");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("cd");
+    let label = r#"my "label"\name"#;
+    let env = [("ERK_E2E_KNOWN_SCAN", secret.as_str())];
+    let (code, _, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_SCAN", "--label", label], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+
+    let path = dir.join("log.txt");
+    std::fs::write(&path, format!("hello\nvalue {secret} end\n")).expect("write log");
+    let path_str = path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state, path_str], b"", &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    let prefix = format!("{path_str}:2:7 known [ERK:known:");
+    assert!(text.starts_with(&prefix), "scan line: {text}");
+    assert!(text.contains(&format!("] label {label}\n")), "label suffix: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "scan known line");
+
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state, "--json", path_str], b"", &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("\"kind\":\"known\""), "json kind: {text}");
+    assert!(text.contains("\"placeholder\":\"[ERK:known:"), "json placeholder: {text}");
+    assert!(text.contains(r#""label":"my \"label\"\\name""#), "json escaped label: {text}");
+    assert!(text.contains("\"count\":1"), "json count: {text}");
+    assert_no_secret_in_output(&out, &err, &secret, "scan known json");
+
+    // A finding of another kind has no label field.
+    let format_secret = github_token();
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state, "--json"], format!("leak {format_secret}\n").as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("\"kind\":\"github-pat\""), "json format kind: {text}");
+    assert!(!text.contains("\"label\""), "a non-known finding has no label field: {text}");
+}
+
+#[test]
+fn scan_and_redact_without_a_store_keep_existing_behavior_and_write_nothing() {
+    let dir = known_scratch("no-store");
+    let state_path = dir.join("absent-state");
+    let state = state_path.to_str().expect("utf-8 path");
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state], b"plain text, nothing to find\n", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "clean scan prints nothing: {}", String::from_utf8_lossy(&out));
+    let (code, out, err) = run_erk_env(&["redact", "--state-dir", state], b"plain text\n", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(out, b"plain text\n");
+    assert!(!state_path.exists(), "scan/redact must not create the state directory");
+
+    let secret = github_token();
+    let input = format!("token {secret}\n");
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state, "--json"], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&out).contains("\"kind\":\"github-pat\""), "scan: {}", String::from_utf8_lossy(&out));
+    let (code, out, err) = run_erk_env(&["redact", "--state-dir", state], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.windows(b"[ERK:github-pat:".len()).any(|w| w == b"[ERK:github-pat:"), "redact: {out:?}");
+    assert!(!state_path.exists(), "scan/redact must not create the state directory or key");
+}
+
+#[test]
+fn scan_and_redact_without_a_state_dir_env_run_without_a_known_store() {
+    let removed: &[&str] = &["HOME", "XDG_DATA_HOME", "APPDATA"];
+    let (code, out, err) = run_erk_env_removed(&["scan"], b"plain text, nothing to find\n", &[], removed);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "clean scan prints nothing: {}", String::from_utf8_lossy(&out));
+    let (code, out, err) = run_erk_env_removed(&["redact"], b"plain text\n", &[], removed);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(out, b"plain text\n");
+
+    let secret = github_token();
+    let input = format!("token {secret}\n");
+    let (code, out, err) = run_erk_env_removed(&["scan", "--json"], input.as_bytes(), &[], removed);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(String::from_utf8_lossy(&out).contains("\"kind\":\"github-pat\""), "scan: {}", String::from_utf8_lossy(&out));
+    let (code, out, err) = run_erk_env_removed(&["redact"], input.as_bytes(), &[], removed);
+    assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.windows(b"[ERK:github-pat:".len()).any(|w| w == b"[ERK:github-pat:"), "redact: {out:?}");
+}
+
+#[test]
+fn scan_and_redact_fail_closed_when_the_store_key_is_missing_or_the_store_is_malformed() {
+    let dir = known_scratch("broken-store");
+    let state = dir.to_str().expect("utf-8 path");
+    let secret = known_phrase("ef");
+    let env = [("ERK_E2E_KNOWN_KEY", secret.as_str())];
+    let (code, _, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_KEY"], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let key_path = dir.join("key");
+    let key_bytes = std::fs::read(&key_path).expect("read key");
+    std::fs::remove_file(&key_path).expect("remove key");
+
+    let input = format!("value {secret}\n");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env(&[command, "--state-dir", state], input.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{command} without the key: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{command} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "missing key");
+        assert!(!key_path.exists(), "{command} created a new key file instead of failing closed");
+    }
+
+    std::fs::write(&key_path, &key_bytes).expect("restore key");
+    std::fs::write(dir.join("known.json"), b"not json").expect("write malformed store");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env(&[command, "--state-dir", state], input.as_bytes(), &[]);
+        assert_eq!(code, Some(2), "{command} on a malformed store: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "{command} wrote stdout on error: {}", String::from_utf8_lossy(&out));
+        assert!(!err.is_empty(), "{command} said nothing on stderr");
+        assert_no_secret_in_output(&out, &err, &secret, "malformed store");
+        assert!(!String::from_utf8_lossy(&err).contains("not json"), "stderr quoted the store: {}", String::from_utf8_lossy(&err));
+    }
 }

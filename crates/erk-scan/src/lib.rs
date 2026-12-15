@@ -15,13 +15,17 @@
 //! - **Output** is a [`Scan`]: [`Scan::redacted`], the input with every hit replaced by its
 //!   placeholder, and [`Scan::report`]. When the input is valid UTF-8 the output is too: a hit that
 //!   starts or ends inside a character is widened to the whole character.
-//! - **The report** lists each [`Finding`]: its [`Kind`], its byte range in the input and its
-//!   [`Placeholder`]. It holds no bytes of the input. A [`Kind`] is made only from a [`KindName`]
-//!   type, whose name is an associated `const`, and the scanner (not the detector) stamps each hit
-//!   with its detector's kind. A name that can only come from a `const` initializer cannot come
-//!   from the input, so no part of a secret can reach the report.
+//! - **The report** lists each [`Finding`]: its [`Kind`], its byte range in the input, its
+//!   [`Placeholder`], and its [`label`](Finding::label) when a known-secret matcher found it (the
+//!   user-chosen label; `None` for every other kind). It holds no bytes of the input: a label was
+//!   chosen by the user at enrollment, not read from the input. A [`Kind`] is made only from a
+//!   [`KindName`] type, whose name is an associated `const`, and the scanner (not the detector)
+//!   stamps each hit with its detector's kind. A name that can only come from a `const` initializer
+//!   cannot come from the input, so no part of a secret can reach the report.
 //! - **A placeholder** is `[ERK:<kind>:<digest>]`, such as `[ERK:github-pat:3f9a0c21]`: the kind,
-//!   then eight hex digits of a keyed digest of the secret. The key is random, drawn when the
+//!   then eight hex digits of a keyed digest of the secret. A known hit from a
+//!   [`Matcher`](known::Matcher) has kind `known`, placeholder `[ERK:known:<digest>]` and the
+//!   entry's label in the report rather than in the placeholder. The key is random, drawn when the
 //!   [`Scanner`] is built and never shown, so without it the digest reveals neither the secret nor
 //!   its length (every placeholder of a kind is as long). Within one scanner the digest links equal
 //!   secrets, and anyone who can scan chosen text with that scanner and see the output can confirm
@@ -31,8 +35,12 @@
 //!   8,600). The detectors never read a placeholder as a secret, and a scan reads its own output
 //!   again until a pass finds nothing new (a redaction can show a detector a secret it missed), so
 //!   redacting twice changes nothing.
-//! - **Overlapping hits** become one finding covering their union, with the kind of the hit that
-//!   starts first (the longest, on a tie), and one placeholder, whose digest is of the union.
+//! - **Overlapping hits** become one finding covering their union, with the kind and label of the
+//!   hit that starts first (the longest, on a tie; of hits with the same range, the earlier
+//!   detector's), and one placeholder, whose digest is of the union. So a known hit merged into an
+//!   earlier or longer hit of another kind has no label, and of the same secret under two labels
+//!   the first label in the matcher's sorted order (then detector order) wins. Touching hits stay
+//!   separate.
 //!
 //! # Errors and limits
 //!
@@ -69,8 +77,8 @@ mod scan;
 pub use detect::{Detector, Hits, builtin};
 pub use error::{Limits, ScanError};
 pub use known::{
-    EnrollError, Entry, KEY_LEN, Key, KeyError, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record, RecordError,
-    TAG_LEN, WINDOW_LEN, enroll,
+    EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
+    RecordError, TAG_LEN, WINDOW_LEN, enroll,
 };
 pub use report::{Finding, Kind, KindName, Placeholder, Report};
 pub use scan::{MAX_PASSES, Scan, Scanner};

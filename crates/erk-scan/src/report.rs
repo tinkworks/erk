@@ -150,16 +150,21 @@ pub(crate) fn without_digests(bytes: &[u8]) -> String {
 }
 
 /// One redacted secret: what it was, where it was in the input, and what replaced it.
+///
+/// The `label` is the user-chosen label of a known-secret hit (`kind` `known`), and `None` for
+/// every other kind. It is user data chosen at enrollment, never bytes read from the input, and
+/// it is not part of the placeholder.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     kind: Kind,
     range: Range<usize>,
     placeholder: Placeholder,
+    label: Option<String>,
 }
 
 impl Finding {
-    pub(crate) fn new(kind: Kind, range: Range<usize>, digest: Digest) -> Self {
-        Self { kind, placeholder: Placeholder::new(kind, digest), range }
+    pub(crate) fn new(kind: Kind, range: Range<usize>, digest: Digest, label: Option<String>) -> Self {
+        Self { kind, placeholder: Placeholder::new(kind, digest), range, label }
     }
 
     pub fn kind(&self) -> Kind {
@@ -173,6 +178,12 @@ impl Finding {
 
     pub fn placeholder(&self) -> &Placeholder {
         &self.placeholder
+    }
+
+    /// The user-chosen label of a known-secret hit, and `None` for every other kind (or a known
+    /// hit that was merged into another kind's finding).
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
     }
 }
 

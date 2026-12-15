@@ -252,9 +252,10 @@ the hot path:
   #11 calls `add` from env, `.env` and password-manager sources and drops each value; nothing is
   printed or logged.
 - Scanner and report (#12): a known hit has kind `known` and the entry's label in its `Finding`.
-  Recommended placeholder is `[ERK:known:<digest>]`, the existing fixed-width shape and digest,
-  with the label kept in the report rather than inside the placeholder. Redaction stays
-  idempotent and the report never holds secret bytes.
+  The placeholder is `[ERK:known:<digest>]`, the existing fixed-width shape and digest, with the
+  label kept in the report rather than inside the placeholder. `Matcher` implements `Detector`,
+  merging follows the representative hit's kind and label, redaction stays idempotent and the
+  report never holds secret bytes.
 
 Property and regression test hooks for #9-#14: store bytes and serialized records contain no
 secret or substring of it; `enroll` accepts/rejects at the length boundaries; matching finds a
@@ -298,7 +299,8 @@ Recommendations are in bold; the doc can be adjusted once these are decided.
 4. **Store length masking: keep `len_mask` (recommended), or store `len` in clear for
    simplicity.** Masking hides lengths from a store-only thief for negligible cost; plain `len`
    is easier to inspect and the length leaks anyway if the key is stolen.
-5. **Placeholder for #12: `[ERK:known:<digest>]` with the label in the report (recommended), or
+5. **Placeholder for #12: `[ERK:known:<digest>]` with the label in the report (chosen), or
    put the label in the placeholder (`[ERK:known:<label>:<digest>]`).** The fixed shape needs no
-   parser change and keeps labels out of output text; putting it in output requires label
-   sanitizing and extending placeholder parsing.
+   parser change and keeps labels out of `redact` output text; putting it in output requires label
+   sanitizing and extending placeholder parsing. The CLI `scan` report shows the label as plain
+   trailing `label <label>` (escaped in `--json`) and `redact` never writes it.

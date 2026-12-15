@@ -354,7 +354,13 @@ matcher for the user's own secrets:
 - `Matcher::new(&key, &entries)` validates unique labels, lengths and filters and builds an
   immutable, reusable matcher. `Matcher::find(input)` returns every `KnownHit { label, range }`
   where the whole secret occurs, sorted by `range.start` then label; overlapping hits are all
-  returned.
+  returned. `Matcher` implements `Detector`: its kind is `known` (`Kind::of::<Known>()`) and
+  `Scanner::new(builtin() + Box::new(matcher))` reports each known hit with kind `known`, the
+  placeholder `[ERK:known:<digest>]`, and the entry's label in `Finding::label()` rather than in
+  the placeholder. `Finding::label()` is `None` for every other kind. A known hit merged into an
+  earlier or longer hit of another kind takes that finding's kind and no label; a known hit that
+  is the representative keeps its label. The same secret under two labels merges into one finding
+  whose label is the first in the matcher's sorted label order (then detector order).
 - A filter hit computes the middle-window tag, and only a window-tag match computes the
   whole-secret tag; both comparisons are constant time, so a filter or single-window match never
   reports a hit. The matcher slides one fixed 16-byte window with a checked-arithmetic rolling
