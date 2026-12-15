@@ -4,8 +4,8 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 ## Status
 
-The scanner, the `scan` and `redact` commands (including matching enrolled known secrets), and the
-`known` store commands below work. Streaming and a release are not there yet. A failure to scan
+The scanner, the `scan`, `redact` and `hook` commands (including matching enrolled known secrets),
+and the `known` store commands below work. Streaming and a release are not there yet. A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
 missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
 passes through these commands by mistake.
@@ -34,6 +34,7 @@ It finds secrets by:
 
 | Command | What it does |
 | --- | --- |
+| `erk hook` | Filter a Claude Code hook's JSON input: block or redact secrets. |
 | `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
 | `erk known` | Enroll, list and remove your own known secrets, by keyed hashes only. |
 | `erk redact` | Redact a file or stdin and write the redacted text to stdout. |
@@ -66,6 +67,30 @@ on stderr and nothing on stdout. When a store exists, `scan` and `redact` match 
 secrets; if `<state-dir>/known.json` exists without its `key` file, or either file is malformed,
 they exit `2` rather than silently skipping the known secrets, and scanning never creates the
 store directory, key or store file.
+
+### Claude Code hook
+
+`erk hook` reads the JSON that Claude Code command hooks receive on stdin (one JSON object with a
+string `hook_event_name`) and scans every string value and object key, including enrolled known
+secrets with `--state-dir <DIR>`:
+
+```console
+erk hook < hook-input.json
+erk hook --redact --state-dir "$HOME/.local/share/erk" < hook-input.json
+```
+
+With no finding it prints nothing and exits `0`. With a finding it prints one valid JSON decision
+on stdout and exits `0`, never the secret (the reason names only the finding count and kinds).
+Without `--redact` it blocks: `permissionDecision: "deny"` for `PreToolUse`,
+`decision.behavior: "deny"` for `PermissionRequest`, top-level `decision: "block"` for events that
+support it (with `suppressOriginalPrompt: true` for `UserPromptSubmit`), and a `systemMessage`
+warning for events with no decision control. `--redact` returns `updatedInput` with a `PreToolUse`
+`ask` decision, or `updatedToolOutput` for `PostToolUse`, and falls back to the block or warning
+where Claude Code cannot rewrite content in flight. Invalid input or a known-secret store whose key
+is missing or malformed exits `2` with a safe message on stderr and nothing on stdout. The
+per-event table and an example hook configuration are in [docs/claude-code-hook.md](docs/claude-code-hook.md);
+the blockability rules come from the [Claude Code hooks reference](https://code.claude.com/docs/en/hooks).
+erk is a best effort, not a guarantee.
 
 ### Known secrets
 
