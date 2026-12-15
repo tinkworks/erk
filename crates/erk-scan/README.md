@@ -72,7 +72,7 @@ time from a prefix and a body that has the shape of a key and is no real one.
 | `github-refresh-token` | GitHub refresh | `ghr_` | `A-Za-z0-9` | 36 |
 | `github-server-token` | GitHub server-to-server | `ghs_` | `A-Za-z0-9` | 36 |
 | `github-user-token` | GitHub user-to-server | `ghu_` | `A-Za-z0-9` | 36 |
-| `gitlab-pat` | GitLab personal access | `glpat-` | `A-Za-z0-9_-` | 20 |
+| `gitlab-pat` | GitLab personal access | `glpat-` | `A-Za-z0-9_-` (classic), or `A-Za-z0-9_-` then `.<2 [0-9a-z]>.<9 [0-9a-z]>` or `.<9 [0-9a-z]>` (routable) | 20, or 27–300 |
 | `gitlab-runner-token` | GitLab runner | `glrt-` | `A-Za-z0-9_-` | 20 |
 | `gitlab-trigger-token` | GitLab pipeline trigger | `glptt-` | `0-9a-f` | 40 |
 | `google-api-key` | Google API key | `AIza` | `A-Za-z0-9_-` | 35 |
