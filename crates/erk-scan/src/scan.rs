@@ -43,18 +43,28 @@ pub struct Scanner {
     detectors: Vec<Box<dyn Detector>>,
     limits: Limits,
     key: DigestKey,
+    /// True only for [`Scanner::default`] before its limits are changed: the built-in detectors
+    /// under the default limits cannot fail on a small input, so streaming skips the per-feed
+    /// probe for it.
+    builtin_defaults: bool,
 }
 
 impl Default for Scanner {
     /// The [`builtin`] detectors under the default [`Limits`].
     fn default() -> Self {
-        Self::new(builtin())
+        Self { detectors: builtin(), limits: Limits::default(), key: DigestKey::random(), builtin_defaults: true }
     }
 }
 
 impl Scanner {
     pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
-        Self { detectors, limits: Limits::default(), key: DigestKey::random() }
+        Self { detectors, limits: Limits::default(), key: DigestKey::random(), builtin_defaults: false }
+    }
+
+    /// Whether a streaming feed should scan a small buffer immediately to surface errors: not for
+    /// the default built-in scanner under unchanged limits, whose small inputs cannot fail.
+    pub(crate) fn probes_small_streams(&self) -> bool {
+        !self.builtin_defaults || self.limits != Limits::default()
     }
 
     #[must_use]

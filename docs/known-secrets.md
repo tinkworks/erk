@@ -221,7 +221,10 @@ the hot path:
 - **Streaming:** the matcher is a byte-stream automaton (rolling state plus a carry buffer of at
   most `max_enrolled_len` bytes, zero when the store is empty). Bytes older than the longest
   secret that could still start in them are emitted; arbitrary chunk splits give the same hits
-  as a whole-input scan. This is the #13 and #14 interface.
+  as a whole-input scan. In the scanner, `Scanner::stream()` returns a `StreamScanner` that runs
+  every detector (including an attached `Matcher`) over a bounded carry window of
+  `STREAM_CARRY_BYTES`; its placeholders and final bytes equal a whole-input scan. #14 adds the
+  exhaustive per-detector split tests.
 - **Measurement:** no numbers are published here. #10 adds a benchmark row to
   [`benchmarks.md`](benchmarks.md) (bytes per second, date, machine, command) reproducing it and
   a bullet in [`benchmarks-pending.md`](benchmarks-pending.md) until measured.

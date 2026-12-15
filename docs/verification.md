@@ -122,9 +122,11 @@ at least `fed - MaxSecret + 1`, after every flushable position.
 
 Real detectors have their own maximum match spans: context `MAX_QUOTED` 64 KiB, formats
 `KEY_BODY_LIMIT` 64 KiB, known secrets `MAX_SECRET_LEN` 4096 bytes
-([known-secrets.md](known-secrets.md)), plus whatever overlap a detector needs. The eventual
-streaming carry must cover the largest span minus one plus chunk overlap; this model proves the
-carry protocol independently of those detector details.
+([known-secrets.md](known-secrets.md)), plus whatever overlap a detector needs. The Rust
+implementation is `crates/erk-scan/src/stream.rs` (`Scanner::stream`, `StreamScanner`,
+`STREAM_CARRY_BYTES` = 512 KiB): it keeps a 64 KiB lookbehind lead and a trailing span plus
+lookahead margin, scans the window with the whole-input fixed point and emits only at a finding
+boundary. This model proves the carry protocol independently of those detector details.
 
 Teeth check: with `Carry = 1` (below `MaxSecret - 1`), TLC finds the bug immediately: a secret at
 positions 0..2 and a first chunk of 2 lets `Emit` flush position 0 as plain while the secret is

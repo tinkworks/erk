@@ -50,8 +50,9 @@
 //! - [`ScanError::InputTooLarge`]: the input is longer than [`Limits::max_input_bytes`]. The
 //!   default is [`Limits::DEFAULT_MAX_INPUT_BYTES`]; raise it with [`Scanner::with_limits`]. Do not
 //!   split a larger input into pieces to scan one by one: a secret that crosses a split is in
-//!   neither piece and is missed, and passes through unredacted. Scanning a stream, with chunks
-//!   that overlap or carry state, is future work.
+//!   neither piece and is missed, and passes through unredacted. To scan input that arrives in
+//!   chunks, use [`Scanner::stream`] ([`StreamScanner`]): it carries bounded state and gives the
+//!   same redacted bytes as a whole-input scan.
 //! - [`ScanError::TooManyHits`]: the detectors reported more than [`Limits::max_hits`] hits in all
 //!   (default [`Limits::DEFAULT_MAX_HITS`]). Each detector appends to its own [`Hits`], so none can
 //!   remove another's.
@@ -59,6 +60,11 @@
 //!   bug in that detector. The error names the detector's kind and the range, not the input.
 //! - [`ScanError::Unsettled`]: the last of [`MAX_PASSES`] passes over the scan's own output still
 //!   found a new secret, so redacting the output again could change it.
+//! - [`ScanError::StreamCarryExceeded`]: a streaming scan's full carry window could not emit
+//!   safely because a detector reported a hit or read context wider than the window allows. The
+//!   built-in detectors and the known-secret matcher are bounded (context/entropy values and
+//!   tokens over their 64 KiB caps are no hit); a custom [`Detector`] must report bounded spans
+//!   within [`STREAM_CARRY_BYTES`]. Earlier stream output cannot be retracted: stop on the error.
 //!
 //! Scanning does no I/O, starts no threads and needs no async runtime.
 
@@ -74,6 +80,7 @@ mod formats;
 pub mod known;
 mod report;
 mod scan;
+mod stream;
 
 pub use classifier::{
     CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution, Verdict, classify_decision,
@@ -86,3 +93,4 @@ pub use known::{
 };
 pub use report::{Finding, Kind, KindName, Placeholder, Report};
 pub use scan::{MAX_PASSES, Scan, Scanner};
+pub use stream::{STREAM_CARRY_BYTES, StreamScanner};

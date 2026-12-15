@@ -212,7 +212,8 @@ Not read yet: a password given as a separate argument (`-p hunter2`, `--password
 Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line, a YAML flow
 collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
 scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
-(`password: correct horse battery staple`).
+(`password: correct horse battery staple`). Values over the 64 KiB cap (`MAX_QUOTED`) are no hit,
+which bounds the streaming carry buffer.
 
 ## Entropy
 
@@ -339,7 +340,8 @@ Not handled yet: base64 data wrapped over several lines (each line is a token of
 of JSON that is no JWT (`eyJ…` with no dots), both flagged. The tot classifier seam is in
 `src/classifier.rs` (design in `docs/tot-classifier.md`); issue #28 attaches a model where the rules
 end (`judge` in `src/entropy.rs`). The false-positive rate on the evaluation corpus is to be recorded
-once that corpus lands.
+once that corpus lands. Base64 PEM tokens over 64 KiB are skipped as blobs, and public PEM blocks
+over 64 KiB are read line by line, bounding the entropy detector's spans and lookahead.
 
 Scanning is linear in the input, base64 PEM decoding included (at most 64 KiB per token); a test
 scans 1, 2 and 4 MiB of adversarial inputs under a time cap a quadratic scan cannot meet.
@@ -391,3 +393,47 @@ Matching is byte-exact: a changed, escaped, wrapped, encoded or unenrolled secre
 another detector finds it, and secrets shorter than 16 or longer than 4096 bytes are skipped. The
 matcher does no I/O and keeps no secret bytes; erk is a best effort, not a guarantee. The design,
 parameters and false-match bounds are in `docs/known-secrets.md`.
+
+## Streaming
+
+`Scanner::stream()` returns a `StreamScanner<'_>` that borrows the scanner (same detectors, limits
+and digest key) and redacts input in chunks:
+
+```text
+let mut stream = scanner.stream();
+let mut out = Vec::new();
+for chunk in chunks {
+    out.extend_from_slice(&stream.feed(chunk)?);
+}
+out.extend_from_slice(&stream.finish()?);
+// out == scanner.scan(&whole_input)?.redacted
+```
+
+- `feed(&[u8]) -> Result<Vec<u8>, ScanError>` appends a chunk and returns the newly emitted
+  redacted bytes (empty is fine). An empty chunk is a no-op, and a chunk larger than the internal
+  buffer is split into bounded slices; the returned `Vec` holds all output for the chunk.
+- `finish(self) -> Result<Vec<u8>, ScanError>` flushes the remaining bytes redacted.
+- `buffered_bytes()` is the number of input bytes held internally (the un-emitted window plus the
+  already-emitted lead kept as lookbehind context, excluding output just returned). It never
+  exceeds `STREAM_CARRY_BYTES` (512 KiB), independent of the input length and chunk sizes.
+- Concatenating every `feed` output and the `finish` output equals `Scanner::scan(whole).redacted`
+  byte for byte for every chunk split, including secrets split across chunks, multi-pass redaction
+  and known-secret `Matcher` hits (same placeholders). The carry keeps enough raw input bytes that
+  no future chunk can change an emitted finding or create one overlapping it; the tail is kept in
+  input bytes, so placeholder shrinking does not shorten the context.
+- `Limits::max_input_bytes` applies to the total bytes fed: the feed that would exceed it returns
+  `ScanError::InputTooLarge` and adds nothing. `Limits::max_hits` counts across the stream and
+  returns `ScanError::TooManyHits` when exceeded; `InvalidHit` and `Unsettled` pass through. A
+  custom `Detector` must report hits and read context within the carry window's bounds; if a full
+  buffer cannot emit safely because a hit spans more than the un-emitted tail allows, the stream
+  fails closed with `ScanError::StreamCarryExceeded` instead of dropping input or returning a
+  partial result. Unlike `Scanner::scan`, a stream cannot retract bytes an earlier `feed` already
+  returned when a later `feed` or `finish` fails: stop on the first error and discard the output
+  collected so far. Small inputs are scanned on each feed so an error surfaces on the feed that
+  carries it.
+- Every detector's match span is bounded so the carry is fixed: context values, line values,
+  templates, URLs, headers and block scalars are capped at 64 KiB (a longer value is no hit, like
+  an entropy token over 512 bytes), private key blocks at 64 KiB of body, base64 PEM tokens at
+  64 KiB, JWTs at 4096 bytes per part and known secrets at 4096 bytes. The longest built-in hit is
+  just over 64 KiB; the carry also keeps 64 KiB of lookbehind and lookahead margin. The chunk-carry
+  design is modeled in `docs/verification/StreamingCarry.tla`.

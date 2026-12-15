@@ -52,6 +52,13 @@ pub enum ScanError {
     /// secret in the redacted text, so the output was not settled: redacting it again could change
     /// it.
     Unsettled { passes: usize },
+    /// A streaming scan could not free carry space while its buffer was full: a detector reported
+    /// a hit spanning more than the carry window's un-emitted tail allows, or read farther ahead
+    /// than the window, so the stream cannot keep its bounded-memory and whole-input-equality
+    /// guarantees at once. The built-in detectors and the known-secret matcher report bounded
+    /// spans within [`STREAM_CARRY_BYTES`](crate::STREAM_CARRY_BYTES); a custom [`crate::Detector`] must
+    /// too. Earlier `feed` output cannot be retracted (see [`Scanner::stream`](crate::Scanner::stream)).
+    StreamCarryExceeded { limit: usize },
 }
 
 impl fmt::Display for ScanError {
@@ -65,6 +72,9 @@ impl fmt::Display for ScanError {
                 write!(f, "detector {kind} returned the range {}..{} for an input of {input_len} bytes", range.start, range.end)
             }
             Self::Unsettled { passes } => write!(f, "redaction did not settle: pass {passes} of the detectors still found a new secret"),
+            Self::StreamCarryExceeded { limit } => {
+                write!(f, "a detector hit or context exceeds the streaming carry window of {limit} bytes")
+            }
         }
     }
 }
