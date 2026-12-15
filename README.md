@@ -11,20 +11,20 @@ unscanned text never passes through these commands by mistake.
 
 erk will never be a guarantee. It is a best effort to find secrets, and a miss is possible.
 
-## What it will do
+## What it does
 
 erk is a library and a command-line tool. It reads text, finds secrets in it, and writes the text
 back with each secret replaced by a stable placeholder. It also writes a report of where each hit
-was, and never the secret itself. It will work on a stream, so a long transcript does not have to fit
-in memory.
+was, and never the secret itself. It is planned to work on a stream too, so a long transcript does
+not have to fit in memory.
 
-It will find secrets in four ways:
+It finds secrets by:
 
 - Known provider key formats and patterns.
 - Entropy: strings that look random.
 - Context: `key=value`, headers, URLs and connection strings.
-- Your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps only the
-  hashes, never the secrets in clear. Later, small decision models from
+- Planned: your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps
+  only the hashes, never the secrets in clear. Later, small decision models from
   [tinkworks/tot](https://github.com/tinkworks/tot) will help tell a secret from look-alike text.
 
 ## Usage
