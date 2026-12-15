@@ -913,6 +913,8 @@ mod tests {
     }
 
     mod props {
+        use std::collections::HashMap;
+
         use super::*;
         use tear_pbt::prelude::*;
         use tear_pbt::property;
@@ -1023,6 +1025,461 @@ mod tests {
                     prop_assert!(String::from_utf8(scan.redacted).is_ok());
                 }
             })
+            .check();
+        }
+
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        const DIGITS: &[u8] = b"0123456789";
+        const LOWER: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
+
+        /// Upper-case letters no report field or kind name spells: a four-byte window of every
+        /// generated secret body holds one, so a report that never quotes input cannot contain a
+        /// secret by accident, while a report that leaks one still does.
+        const SAFE_UPPER: &[u8] = b"ABCDGHIJLMNOQSTUVWXYZ";
+
+        /// A deterministic xorshift64 stream, so generated secrets repeat from run to run and no
+        /// secret literal is spelled out in the source.
+        struct Rng(u64);
+
+        impl Rng {
+            fn next(&mut self) -> u64 {
+                self.0 ^= self.0 << 13;
+                self.0 ^= self.0 >> 7;
+                self.0 ^= self.0 << 17;
+                self.0
+            }
+
+            fn byte(&mut self, alphabet: &[u8]) -> u8 {
+                let at = usize::try_from(self.next().checked_rem(alphabet.len() as u64).unwrap_or(0)).unwrap_or(0);
+                alphabet.get(at).copied().unwrap_or(b'Q')
+            }
+        }
+
+        fn token(seed: u64, alphabet: &[u8], len: usize) -> String {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+            (0..len).map(|_| char::from(rng.byte(alphabet))).collect()
+        }
+
+        /// `token` with a safe upper-case letter every fourth byte, so every four-byte window has
+        /// one and is absent from static report text.
+        fn safe_token(seed: u64, alphabet: &[u8], len: usize) -> String {
+            let mut bytes = token(seed, alphabet, len).into_bytes();
+            let mut slot = 0usize;
+            for (i, byte) in bytes.iter_mut().enumerate() {
+                if i.checked_rem(4) == Some(0) {
+                    let at = slot.checked_rem(SAFE_UPPER.len()).unwrap_or(0);
+                    if let Some(&safe) = SAFE_UPPER.get(at) {
+                        *byte = safe;
+                    }
+                    slot = slot.saturating_add(1);
+                }
+            }
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+
+        fn shannon(bytes: &[u8]) -> f64 {
+            let mut counts = [0u32; 256];
+            for &b in bytes {
+                if let Some(slot) = counts.get_mut(usize::from(b)) {
+                    *slot = slot.saturating_add(1);
+                }
+            }
+            let len = bytes.len() as f64;
+            counts
+                .iter()
+                .filter(|&&n| n > 0)
+                .map(|&n| {
+                    let p = f64::from(n) / len;
+                    -p * p.log2()
+                })
+                .sum()
+        }
+
+        /// A 32-byte random token of the shape the entropy detector flags: a safe upper-case
+        /// letter at `i % 4 == 0`, a digit at `i % 4 == 1`, a lower-case letter at `i % 4 == 2`,
+        /// and an alphanumeric byte at `i % 4 == 3`, so it has every character class and is no
+        /// word or name.
+        fn entropy_token(seed: u64) -> String {
+            let mut attempt = 0u64;
+            loop {
+                let mut rng = Rng(seed.wrapping_add(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+                let mut bytes = Vec::new();
+                for i in 0..32usize {
+                    let byte = match i.checked_rem(4).unwrap_or(0) {
+                        0 => rng.byte(SAFE_UPPER),
+                        1 => rng.byte(DIGITS),
+                        2 => rng.byte(LOWER),
+                        _ => rng.byte(ALNUM),
+                    };
+                    bytes.push(byte);
+                }
+                let candidate = String::from_utf8(bytes).unwrap_or_default();
+                if shannon(candidate.as_bytes()) >= 0.82 * 32f64.log2() {
+                    return candidate;
+                }
+                attempt = attempt.wrapping_add(1);
+            }
+        }
+
+        /// A generated secret of one family: `0` a provider key, `1` a high-entropy token, `2` a
+        /// short context value (too short for the entropy detector, so only context catches it).
+        fn secret(family: usize, seed: u64) -> String {
+            match family.checked_rem(3).unwrap_or(0) {
+                0 => format!("ghp_{}", safe_token(seed, ALNUM, 36)),
+                1 => entropy_token(seed),
+                _ => safe_token(seed, ALNUM, 12),
+            }
+        }
+
+        const CLEAN_FAMILY: usize = 3;
+
+        const CONTEXT_TEMPLATES: &[&str] = &[
+            "password={s}",
+            "x password = {s}; y",
+            "export API_TOKEN=\"{s}\"",
+            "{\"token\": \"{s}\"}",
+            "token: {s}",
+            "Authorization: Bearer {s}",
+            "X-Api-Key: {s}",
+            "Cookie: session={s}",
+            "https://bob:{s}@example.com/x",
+            "postgres://app:{s}@db:5432/app",
+            "GITHUB_TOKEN={s}",
+        ];
+
+        const STANDALONE_TEMPLATES: &[&str] = &["{s}", "deploy with {s} today", "api value {s} end", "\"quoted {s} value\""];
+
+        const CLEAN_TEMPLATES: &[&str] =
+            &["hello world", "status: ok", "user=bob note=done", "path/to/file.txt 42", "plain line with words"];
+
+        const NOISE_PIECES: &[&str] = &[
+            "hello",
+            "world",
+            "path/to/file.txt",
+            "user=bob",
+            "status: ok",
+            "deploy finished",
+            "note",
+            "done",
+            "two words",
+            "--verbose",
+            "é",
+        ];
+
+        const SEPARATORS: &[&str] = &["\n", "\r\n", "\n\n"];
+        const TEMPLATE_SLOTS: usize = 32;
+
+        /// A line: template index, secret family (`CLEAN_FAMILY` for no secret), secret seed,
+        /// separator index, surrounding noise before and after.
+        type Line = (usize, usize, u64, usize, Vec<usize>, Vec<usize>);
+
+        fn noise_gen() -> Gen<Vec<usize>> {
+            gens::vec(gens::usize_range(0..=NOISE_PIECES.len().saturating_sub(1)), 0..=3)
+        }
+
+        fn lines_gen() -> Gen<Vec<Line>> {
+            let noise = noise_gen();
+            let line = gens::tuple((
+                gens::usize_range(0..=TEMPLATE_SLOTS.saturating_sub(1)),
+                gens::usize_range(0..=CLEAN_FAMILY),
+                gens::u64_range(0..=u64::MAX),
+                gens::usize_range(0..=SEPARATORS.len().saturating_sub(1)),
+                noise.clone(),
+                noise,
+            ));
+            gens::vec(line, 0..=4)
+        }
+
+        fn noise(pieces: &[usize]) -> String {
+            pieces.iter().filter_map(|&i| NOISE_PIECES.get(i).copied()).collect::<Vec<_>>().join(" ")
+        }
+
+        fn template(family: usize, idx: usize) -> &'static str {
+            if family != 2 && idx.checked_rem(4) == Some(0) {
+                let pool = STANDALONE_TEMPLATES.len();
+                let at = idx.checked_div(4).unwrap_or(0).checked_rem(pool).unwrap_or(0);
+                STANDALONE_TEMPLATES.get(at).copied().unwrap_or("{s}")
+            } else {
+                let at = idx.checked_rem(CONTEXT_TEMPLATES.len()).unwrap_or(0);
+                CONTEXT_TEMPLATES.get(at).copied().unwrap_or("{s}")
+            }
+        }
+
+        /// The input of a case and the secrets placed in it.
+        fn render(lines: &[Line]) -> (String, Vec<String>) {
+            let mut input = String::new();
+            let mut secrets = Vec::new();
+            for &(template_idx, family, seed, sep_idx, ref before, ref after) in lines {
+                let sep = SEPARATORS.get(sep_idx).copied().unwrap_or("\n");
+                let before = noise(before);
+                if !before.is_empty() {
+                    input.push_str(&before);
+                    input.push_str(sep);
+                }
+                if family == CLEAN_FAMILY {
+                    let at = template_idx.checked_rem(CLEAN_TEMPLATES.len()).unwrap_or(0);
+                    input.push_str(CLEAN_TEMPLATES.get(at).copied().unwrap_or("hello world"));
+                } else {
+                    let secret = secret(family, seed);
+                    input.push_str(&template(family, template_idx).replace("{s}", &secret));
+                    secrets.push(secret);
+                }
+                input.push_str(sep);
+                let after = noise(after);
+                if !after.is_empty() {
+                    input.push_str(&after);
+                    input.push_str(sep);
+                }
+            }
+            (input, secrets)
+        }
+
+        /// Every generated secret, in generated surrounding text with the built-in detectors, is
+        /// gone from the output; every finding is replaced by its placeholder at its range; clean
+        /// input is unchanged.
+        #[test]
+        fn the_output_never_contains_a_generated_secret() {
+            property(lines_gen(), |cx, lines: Vec<Line>| {
+                let (input, secrets) = render(&lines);
+                let scan = Scanner::default().scan(input.as_bytes()).expect("scans");
+                let findings = scan.report.findings();
+                if !findings.is_empty() {
+                    cx.collect("a hit");
+                }
+                if findings.len() >= 2 {
+                    cx.collect("several hits");
+                }
+                if findings.is_empty() {
+                    cx.collect("no hits");
+                }
+                if secrets.is_empty() {
+                    prop_assert!(findings.is_empty(), "{input:?} was a hit: {:?}", String::from_utf8_lossy(&scan.redacted));
+                    prop_assert_eq!(&scan.redacted, input.as_bytes());
+                }
+                for secret in &secrets {
+                    prop_assert!(
+                        !contains(&scan.redacted, secret.as_bytes()),
+                        "{secret} remains in {:?}",
+                        String::from_utf8_lossy(&scan.redacted)
+                    );
+                }
+                let mut expected = Vec::new();
+                let mut at = 0;
+                for finding in findings {
+                    let range = finding.range();
+                    prop_assert!(at <= range.start && range.start < range.end && range.end <= input.len());
+                    expected.extend_from_slice(&input.as_bytes()[at..range.start]);
+                    expected.extend_from_slice(finding.placeholder().as_str().as_bytes());
+                    at = range.end;
+                }
+                expected.extend_from_slice(&input.as_bytes()[at..]);
+                prop_assert_eq!(scan.redacted, expected);
+            })
+            .cover("a hit", 50.0)
+            .cover("several hits", 20.0)
+            .cover("no hits", 5.0)
+            .check();
+        }
+
+        /// No field of the report, its findings or their placeholders holds any generated secret:
+        /// not the whole, not any four-byte window of it, which is the existing unit test's bound.
+        #[test]
+        fn the_report_never_contains_a_generated_secret() {
+            property(lines_gen(), |cx, lines: Vec<Line>| {
+                let (input, secrets) = render(&lines);
+                let scan = Scanner::default().scan(input.as_bytes()).expect("scans");
+                let findings = scan.report.findings();
+                if !findings.is_empty() {
+                    cx.collect("a hit");
+                }
+                if findings.len() >= 2 {
+                    cx.collect("several hits");
+                }
+                if findings.is_empty() {
+                    cx.collect("no hits");
+                }
+                if secrets.is_empty() {
+                    prop_assert!(scan.report.is_empty(), "{input:?}");
+                }
+                let mut fields = vec![format!("{:?}", scan.report)];
+                for finding in findings {
+                    let kind = finding.kind().to_string();
+                    let placeholder = finding.placeholder().as_str().to_owned();
+                    let prefix = format!("[ERK:{kind}:");
+                    let digest = placeholder.strip_prefix(&prefix).and_then(|p| p.strip_suffix(']')).map(str::to_owned);
+                    prop_assert!(
+                        digest
+                            .as_deref()
+                            .is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                        "{placeholder}"
+                    );
+                    fields.push(format!("{finding:?}"));
+                    fields.push(format!("{} {} {:?}", finding.kind(), finding.placeholder(), finding.range()));
+                    fields.push(kind);
+                    fields.push(placeholder);
+                    fields.push(finding.placeholder().to_string());
+                    fields.push(format!("{:?}", finding.range()));
+                    if let Some(digest) = digest {
+                        fields.push(digest);
+                    }
+                }
+                for secret in &secrets {
+                    for window in secret.as_bytes().windows(4) {
+                        for field in &fields {
+                            prop_assert!(
+                                !contains(field.as_bytes(), window),
+                                "report field {field:?} holds {:?} of {secret}",
+                                String::from_utf8_lossy(window)
+                            );
+                        }
+                    }
+                }
+            })
+            .cover("a hit", 50.0)
+            .cover("several hits", 20.0)
+            .cover("no hits", 5.0)
+            .check();
+        }
+
+        /// Redacting generated secrets in generated text twice changes nothing, with the same
+        /// scanner and with a fresh one: the second pass finds nothing.
+        #[test]
+        fn redaction_is_idempotent_for_generated_secrets_and_surrounding_text() {
+            property(lines_gen(), |cx, lines: Vec<Line>| {
+                let (input, _secrets) = render(&lines);
+                let scanner = Scanner::default();
+                let once = scanner.scan(input.as_bytes()).expect("scans");
+                if !once.report.is_empty() {
+                    cx.collect("redacted something");
+                }
+                if once.report.findings().len() >= 2 {
+                    cx.collect("several hits");
+                }
+                if once.report.is_empty() {
+                    cx.collect("no hits");
+                }
+                for again in [&scanner, &Scanner::default()] {
+                    let twice = again.scan(&once.redacted).expect("scans");
+                    prop_assert!(twice.report.is_empty(), "{input:?}: {:?}", String::from_utf8_lossy(&once.redacted));
+                    prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+                }
+            })
+            .cover("redacted something", 50.0)
+            .cover("several hits", 20.0)
+            .cover("no hits", 5.0)
+            .check();
+        }
+
+        /// One generated secret repeated: family, seed, surrounding noise before and after,
+        /// separator.
+        type StabilitySecret = (usize, u64, Vec<usize>, Vec<usize>, usize);
+
+        fn stability_gen() -> Gen<Vec<StabilitySecret>> {
+            let noise = noise_gen();
+            let secret = gens::tuple((
+                gens::usize_range(0..=2),
+                gens::u64_range(0..=u64::MAX),
+                noise.clone(),
+                noise,
+                gens::usize_range(0..=SEPARATORS.len().saturating_sub(1)),
+            ));
+            gens::vec(secret, 1..=3)
+        }
+
+        /// Input around one snippet of each secret, in order or reversed; `twice` repeats each
+        /// snippet in the same input.
+        fn stability_input(secrets: &[StabilitySecret], twice: bool) -> String {
+            let mut input = String::new();
+            let mut line = |family: usize, seed: u64, before: &[usize], after: &[usize], sep_idx: usize| {
+                let sep = SEPARATORS.get(sep_idx).copied().unwrap_or("\n");
+                let before = noise(before);
+                if !before.is_empty() {
+                    input.push_str(&before);
+                    input.push_str(sep);
+                }
+                let secret = secret(family, seed);
+                if family == 2 {
+                    input.push_str(&format!("password={secret}"));
+                } else {
+                    input.push_str(&secret);
+                }
+                input.push_str(sep);
+                let after = noise(after);
+                if !after.is_empty() {
+                    input.push_str(&after);
+                    input.push_str(sep);
+                }
+            };
+            let order: Vec<&StabilitySecret> = if twice { secrets.iter().collect() } else { secrets.iter().rev().collect() };
+            for entry in order {
+                let &(family, seed, ref before, ref after, sep_idx) = entry;
+                line(family, seed, before, after, sep_idx);
+            }
+            if twice {
+                for entry in secrets {
+                    let &(family, seed, ref before, ref after, sep_idx) = entry;
+                    line(family, seed, before, after, sep_idx);
+                }
+            }
+            input
+        }
+
+        /// In one scanner the same generated secret gets the same placeholder within one scan and
+        /// across scans, different secrets get different digests, and every placeholder is
+        /// `[ERK:<kind>:<8 hex>]` with one length per kind.
+        #[test]
+        fn placeholders_are_stable_for_generated_secrets() {
+            property(stability_gen(), |cx, secrets: Vec<StabilitySecret>| {
+                let scanner = Scanner::default();
+                let inputs = [stability_input(&secrets, true), stability_input(&secrets, false)];
+                let mut placeholders: HashMap<Vec<u8>, String> = HashMap::new();
+                let mut digests: HashMap<Vec<u8>, String> = HashMap::new();
+                let mut kind_lengths: HashMap<String, usize> = HashMap::new();
+                for input in &inputs {
+                    let scan = scanner.scan(input.as_bytes()).expect("scans");
+                    for finding in scan.report.findings() {
+                        let kind = finding.kind().to_string();
+                        let placeholder = finding.placeholder().as_str().to_owned();
+                        let prefix = format!("[ERK:{kind}:");
+                        let digest = placeholder.strip_prefix(&prefix).and_then(|p| p.strip_suffix(']')).map(str::to_owned);
+                        prop_assert!(
+                            digest
+                                .as_deref()
+                                .is_some_and(|d| d.len() == 8 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+                            "{placeholder}"
+                        );
+                        prop_assert_eq!(placeholder.len(), prefix.len().saturating_add(8).saturating_add(1), "{placeholder}");
+                        if let Some(&len) = kind_lengths.get(&kind) {
+                            prop_assert_eq!(len, placeholder.len(), "length changed for kind {kind}");
+                        } else {
+                            kind_lengths.insert(kind, placeholder.len());
+                        }
+                        let slice = input.as_bytes().get(finding.range()).unwrap_or_default().to_vec();
+                        if let Some(earlier) = placeholders.get(&slice) {
+                            cx.collect("a secret seen again");
+                            prop_assert_eq!(earlier, &placeholder);
+                        } else {
+                            placeholders.insert(slice.clone(), placeholder);
+                        }
+                        let digest = digest.unwrap_or_default();
+                        if let Some(earlier) = digests.get(&slice) {
+                            prop_assert_eq!(earlier, &digest);
+                        } else {
+                            digests.insert(slice, digest);
+                        }
+                    }
+                }
+                if digests.len() >= 2 {
+                    cx.collect("two or more distinct secrets");
+                }
+                let mut distinct: Vec<&String> = digests.values().collect();
+                distinct.sort();
+                let total = distinct.len();
+                distinct.dedup();
+                prop_assert_eq!(distinct.len(), total, "two secrets share a digest");
+            })
+            .cover("a secret seen again", 50.0)
+            .cover("two or more distinct secrets", 20.0)
             .check();
         }
     }
