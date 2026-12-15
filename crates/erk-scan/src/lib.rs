@@ -62,10 +62,14 @@ mod digest;
 mod entropy;
 mod error;
 mod formats;
+pub mod known;
 mod report;
 mod scan;
 
 pub use detect::{Detector, Hits, builtin};
 pub use error::{Limits, ScanError};
+pub use known::{
+    EnrollError, Entry, KEY_LEN, Key, KeyError, MAX_SECRET_LEN, MIN_SECRET_LEN, Record, RecordError, TAG_LEN, WINDOW_LEN, enroll,
+};
 pub use report::{Finding, Kind, KindName, Placeholder, Report};
 pub use scan::{MAX_PASSES, Scan, Scanner};
