@@ -31,7 +31,7 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
 
 - Known-secret matching (milestone 2; design in `docs/known-secrets.md`).
 - Streaming scanner and transcript, diff and hook inputs (milestone 3).
-- Verification: property tests, fuzz targets, TLA+ and Lean (milestone 4).
+- Verification: property tests, fuzz targets and TLA+ (milestone 4; Lean not adopted per #21).
 - Measure erk's own benchmark rows (`docs/benchmarks.md`; the template's rows are deleted).
 
 ## Working rules

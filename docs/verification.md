@@ -190,7 +190,10 @@ cargo install --locked "kani-verifier@$(scripts/ci/tools.sh version kani-verifie
 
 ## Not worth it here
 
-- **Lean 4**: a separate proof project, in another language, that nobody maintains beside the code.
+- **Lean 4**: not adopted (owner decision on #21, 2026-12-15). A separate proof project in another
+  language would not sit maintained beside the code; the core properties are covered by tear
+  properties, fuzz targets, the TLA+ streaming-carry model and the unit/property tests, and no
+  Lean toolchain or CI job is added. Revisit only if the owner asks.
 - **Verus, Creusot, Prusti**: each needs its own toolchain or accepts only a subset of Rust, and
   Prusti has gone stale.
 - **Miri where the `unsafe` is FFI or mmap**: it can't execute foreign calls. Miri stays on the
