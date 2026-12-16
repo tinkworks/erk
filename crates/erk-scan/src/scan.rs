@@ -6,12 +6,15 @@ use crate::detect::{Detector, Hits, builtin};
 use crate::digest::{DigestKey, digest};
 use crate::error::{Limits, ScanError};
 use crate::report::{Finding, Kind, Report};
+use crate::stream::MAX_MATCH_SPAN;
 
 /// The most passes of the detectors over one input: the first reads the input, and each later one the
 /// redacted text, until one finds nothing new. Text with no secret takes one pass and text with
 /// secrets two; a third or fourth is needed only where a redaction uncovers another secret (2 of
 /// 1,000,000 random mixes of key, URL and header syntax needed four). A scan whose last pass still
-/// finds something new fails with [`ScanError::Unsettled`].
+/// finds something new fails with [`ScanError::Unsettled`]; a merged or fixed-point finding wider
+/// than `MAX_MATCH_SPAN` fails with [`ScanError::MergedFindingTooLarge`]. Both fail closed with no
+/// output.
 pub const MAX_PASSES: usize = 8;
 
 /// A detector's range with the detector's kind and optional user label (known hits only).
@@ -95,7 +98,11 @@ impl Scanner {
         let mut hits = self.detect(input, Vec::new(), 0)?;
         let mut passes: usize = 1;
         loop {
-            let findings = self.findings(input, merge(hits.clone()));
+            let merged = merge(hits.clone());
+            if let Some(hit) = merged.iter().find(|hit| hit.range.len() > MAX_MATCH_SPAN) {
+                return Err(ScanError::MergedFindingTooLarge { span: hit.range.len(), limit: MAX_MATCH_SPAN });
+            }
+            let findings = self.findings(input, merged);
             let (redacted, spans) = redact(input, &findings);
             if spans.is_empty() {
                 return Ok(Scan { redacted, report: Report::new(findings) });

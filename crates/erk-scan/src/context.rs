@@ -733,6 +733,9 @@ fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize,
     if line_start && sep == Sep::Colon {
         let comment = line_value_end(input, v, true, false);
         let end = line_end(input, comment);
+        if comment.saturating_sub(v) >= MAX_QUOTED {
+            return (None, end);
+        }
         let mut range = trim_end(input, v..comment);
         if range.end > range.start && before(input, range.end) == Some(b',') {
             range = trim_end(input, range.start..range.end.saturating_sub(1));
@@ -801,6 +804,9 @@ fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, inte
         return (accept(input, q.inner, interp), q.end);
     }
     let first = open.saturating_add(1);
+    if q.inner.end.saturating_sub(first) >= MAX_QUOTED {
+        return (None, q.inner.end);
+    }
     let end = if multiline { q.inner.end } else { line_end(input, first) };
     (accept(input, trim_end(input, first..end), interp), end)
 }
@@ -826,6 +832,9 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
         }
     }
     let end = at.min(limit);
+    if end.saturating_sub(first) >= MAX_QUOTED {
+        return (None, end);
+    }
     (accept(input, trim_end(input, first..end), Interp::Literal), end)
 }
 
@@ -853,6 +862,9 @@ fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
         Some(b'\'') => quoted_line_value(input, v, Escape::None, true, interp),
         _ => {
             let end = line_value_end(input, v, dotenv, true);
+            if end.saturating_sub(v) >= MAX_QUOTED {
+                return (None, end);
+            }
             (accept(input, trim_end(input, v..end), interp), end)
         }
     }
@@ -937,6 +949,9 @@ fn quoted_line_value(input: &[u8], open: usize, escape: Escape, multiline: bool,
     if rest.iter().all(|&b| is_blank(b) || b"\r;,".contains(&b)) {
         return (accept(input, q.inner, interp), q.end);
     }
+    if end.saturating_sub(open) >= MAX_QUOTED {
+        return (None, end);
+    }
     (accept(input, trim_end(input, open..end), Interp::Verbatim), end)
 }
 
@@ -953,8 +968,11 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
     match get(input, v) {
         Some(q) if QUOTES.contains(&q) => quoted_line_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
         _ => {
-            let run = generic_end(input, v);
             let end = line_value_end(input, v, false, true);
+            if end.saturating_sub(v) >= MAX_QUOTED {
+                return (None, end);
+            }
+            let run = generic_end(input, v);
             let range = trim_end(input, v..end);
             let code_end = if get(input, run).is_some_and(|q| QUOTES.contains(&q)) {
                 // The string argument and the closer of a call or an index.
@@ -1022,6 +1040,9 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
 fn yaml_plain(input: &[u8], v: usize, dotted: bool) -> Value {
     let stop = line_value_end(input, v, !dotted, dotted);
     let end = line_end(input, stop);
+    if stop.saturating_sub(v) >= MAX_QUOTED {
+        return (None, end);
+    }
     let range = trim_end(input, v..stop);
     let prose = !dotted && !starts_template(input, v) && input.get(range.clone()).is_some_and(|value| value.iter().any(|&b| is_blank(b)));
     let interp = if dotted { Interp::Verbatim } else { Interp::Literal };
@@ -1032,7 +1053,8 @@ fn yaml_plain(input: &[u8], v: usize, dotted: bool) -> Value {
 /// than `column`, from the first content byte to the end of the last line with content. `None` if
 /// `v` starts no block scalar header.
 fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
-    let limit = v.saturating_add(MAX_QUOTED).min(input.len());
+    let cap = v.saturating_add(MAX_QUOTED);
+    let limit = cap.min(input.len());
     let mut h = skip_bounded(input, v.saturating_add(1), 64, |b| b == b'+' || b == b'-' || b.is_ascii_digit());
     h = skip_blank(input, h);
     if get(input, h) == Some(b'#') {
@@ -1044,6 +1066,7 @@ fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
     let header_end = line_end(input, h).min(limit);
     let mut line = header_end.saturating_add(1).min(limit);
     let (mut first, mut last) = (None, header_end);
+    let mut truncated = false;
     while line < limit {
         let content = skip(input, line, |b| b == b' ');
         let end = line_end(input, line).min(limit);
@@ -1056,9 +1079,15 @@ fn block_scalar(input: &[u8], v: usize, column: usize) -> Option<Value> {
             last = text.end;
         }
         if end >= limit {
+            if limit == cap {
+                truncated = true;
+            }
             break;
         }
         line = end.saturating_add(1);
+    }
+    if truncated {
+        return Some((None, header_end));
     }
     Some(match first {
         Some(first) => (accept(input, trim_end(input, first..last), Interp::Literal), last),
@@ -1171,7 +1200,7 @@ fn generic_end(input: &[u8], v: usize) -> usize {
     let mut templated = false;
     loop {
         if at >= limit {
-            return trim_end(input, v..limit).end;
+            return limit;
         }
         match template_at(input, at) {
             Some(TemplateEnd::Closed(end)) => {
@@ -1179,7 +1208,10 @@ fn generic_end(input: &[u8], v: usize) -> usize {
                 templated = true;
                 continue;
             }
-            Some(TemplateEnd::Line(end)) => return trim_end(input, v..end.min(limit)).end,
+            Some(TemplateEnd::Line(end)) => {
+                let end = end.min(limit);
+                return if end >= limit { limit } else { trim_end(input, v..end).end };
+            }
             None => {}
         }
         let Some(b) = get(input, at) else { break };
@@ -1208,7 +1240,8 @@ fn generic_end(input: &[u8], v: usize) -> usize {
                 }
             },
             _ if is_blank(b) && templated && starts_template(input, skip_blank(input, at)) => {
-                return trim_end(input, v..line_end(input, at).min(limit)).end;
+                let end = line_end(input, at).min(limit);
+                return if end >= limit { limit } else { trim_end(input, v..end).end };
             }
             _ if b.is_ascii_whitespace() || GENERIC_STOP.contains(&b) => break,
             _ => {}
@@ -1552,18 +1585,20 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         let v = skip_blank(input, p.saturating_add(1));
         // A cookie value may be quoted, so a cookie header runs on past a `"`.
         let stops: &[u8] = if kind == HeaderKind::Cookie { b"'`\\" } else { b"\"'`\\" };
-        let (region, resume) = match get(input, v) {
+        let (region, resume, capped) = match get(input, v) {
             Some(q) if QUOTES.contains(&q) => {
                 let quoted = quoted(input, v, Escape::Backslash, false);
-                (trim_end(input, quoted.inner), quoted.end)
+                let capped = !quoted.closed && quoted.inner.len() >= MAX_QUOTED;
+                (trim_end(input, quoted.inner), quoted.end, capped)
             }
             _ => {
                 let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
-                (trim_end(input, v..end), end)
+                let capped = end.saturating_sub(v) >= MAX_QUOTED;
+                (trim_end(input, v..end), end, capped)
             }
         };
         at = at.max(resume);
-        if kind != which {
+        if capped || kind != which {
             continue;
         }
         match kind {
