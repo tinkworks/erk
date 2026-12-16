@@ -30,6 +30,7 @@ erk-core = { path = "crates/erk-core", version = "=0.1.0" }
 erk-scan = { path = "crates/erk-scan", version = "=0.1.0" }
 erk-store = { path = "crates/erk-store", version = "=0.1.0" }
 erk-testkit = { path = "crates/erk-testkit", version = "=0.1.0" }
+erk-tot = { path = "crates/erk-tot", version = "=0.1.0" }
 
 anyhow = "1"
 base64 = "0.23"
@@ -46,6 +47,9 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad0
 # Model checking of the few lock-free protocols (docs/verification.md): a dev-dependency only under
 # RUSTFLAGS="--cfg loom", so ordinary builds never compile it.
 loom = { version = "0.7", default-features = false }
+# tot's model loader and linear classifier library, optional behind erk-tot's `model` feature
+# (docs/tot-classifier.md). Pinned to tag v0.1.0; default builds never compile it.
+tot-model = { git = "https://github.com/tinkworks/tot", rev = "bdc99a6dcd1d01c2c15c6f65be991d443bca5fe7", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

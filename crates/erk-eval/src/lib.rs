@@ -9,4 +9,5 @@
 pub mod baseline;
 pub mod corpus;
 pub mod eval;
+pub mod real_corpus;
 pub mod rng;

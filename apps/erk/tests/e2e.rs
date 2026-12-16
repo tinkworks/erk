@@ -1125,15 +1125,18 @@ fn run_erk_env(args: &[&str], stdin: &[u8], env: &[(&str, &str)]) -> (Option<i32
 }
 
 /// Like [`run_erk_env`], with `remove`d variables unset in the child after the scratch state
-/// directory and explicit `env` overrides are applied. The scratch stays alive until the child
-/// is waited on.
+/// directory and explicit `env` overrides are applied. The classifier variables are cleared from
+/// the inherited host environment first, so a developer's configuration cannot change a test;
+/// explicit `env` entries set them again. The scratch stays alive until the child is waited on.
 fn run_erk_env_removed(args: &[&str], stdin: &[u8], env: &[(&str, &str)], remove: &[&str]) -> (Option<i32>, Vec<u8>, Vec<u8>) {
     use std::io::Write as _;
     let state = erk_testkit::Scratch::new("e2e-state");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_erk"));
-    command.args(args).env("XDG_DATA_HOME", state.path()).env("HOME", state.path()).envs(env.iter().copied());
+    command.args(args).env("XDG_DATA_HOME", state.path()).env("HOME", state.path());
     #[cfg(windows)]
     command.env("APPDATA", state.path());
+    command.env_remove("ERK_CLASSIFIER_MODEL").env_remove("ERK_CLASSIFIER_PIN");
+    command.envs(env.iter().copied());
     for name in remove {
         command.env_remove(name);
     }
@@ -1156,6 +1159,41 @@ fn run_erk_env_removed(args: &[&str], stdin: &[u8], env: &[(&str, &str)], remove
 
 fn github_token() -> String {
     format!("ghp_{}", "aB3".repeat(12))
+}
+
+/// A runtime-built mixed-case alphanumeric token the default scanner flags as `high-entropy`.
+/// Made at run time so the source holds no secret-shaped literal.
+fn entropy_token(seed: u64) -> String {
+    const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    for attempt in 0..1000u64 {
+        let mut rng = seed.wrapping_add(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+        let mut candidate = String::with_capacity(32);
+        for _ in 0..32usize {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let at = usize::try_from(rng.checked_rem(ALNUM.len() as u64).unwrap_or(0)).unwrap_or(0);
+            candidate.push(char::from(ALNUM[at]));
+        }
+        let mixed = candidate.bytes().any(|b| b.is_ascii_digit())
+            && candidate.bytes().any(|b| b.is_ascii_lowercase())
+            && candidate.bytes().any(|b| b.is_ascii_uppercase());
+        if !mixed {
+            continue;
+        }
+        let text = format!("deploy with {candidate} today");
+        if erk_scan::Scanner::default()
+            .scan(text.as_bytes())
+            .expect("scans")
+            .report
+            .findings()
+            .iter()
+            .any(|finding| finding.kind().name() == "high-entropy")
+        {
+            return candidate;
+        }
+    }
+    panic!("no entropy-shaped fixture token found");
 }
 
 /// `bytes` with each placeholder's digest dropped: every process draws a fresh scanner key, so
@@ -1961,6 +1999,209 @@ fn scan_and_redact_without_a_state_dir_env_run_without_a_known_store() {
     let (code, out, err) = run_erk_env_removed(&["redact"], input.as_bytes(), &[], removed);
     assert_eq!(code, Some(1), "stderr: {}", String::from_utf8_lossy(&err));
     assert!(out.windows(b"[ERK:github-pat:".len()).any(|w| w == b"[ERK:github-pat:"), "redact: {out:?}");
+}
+
+#[test]
+fn classifier_env_absent_and_partial_are_safe() {
+    let candidate = entropy_token(401);
+    let input = format!("deploy with {candidate}\n");
+    let removed = ["ERK_CLASSIFIER_MODEL", "ERK_CLASSIFIER_PIN"];
+
+    // Absent both: unchanged default scanner, the entropy candidate is still redacted.
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk_env_removed(&[command], input.as_bytes(), &[], &removed);
+        assert_eq!(code, Some(1), "{command} absent env: stderr {}", String::from_utf8_lossy(&err));
+        if command == "scan" {
+            assert!(String::from_utf8_lossy(&out).contains("high-entropy"), "{command}: {}", String::from_utf8_lossy(&out));
+        } else {
+            assert!(out.windows(b"[ERK:high-entropy:".len()).any(|w| w == b"[ERK:high-entropy:"), "{command}: {out:?}");
+        }
+    }
+
+    // Partial pair: exit 2, nothing on stdout, a safe message naming the variables.
+    let model_dir = scratch("classifier-partial");
+    let model_path = model_dir.join("model.json");
+    let model = model_path.to_str().expect("utf-8 path");
+    let pin = format!("sha256:{}", "0".repeat(64));
+    for (env, remove) in [
+        (vec![("ERK_CLASSIFIER_MODEL", model)], vec!["ERK_CLASSIFIER_PIN"]),
+        (vec![("ERK_CLASSIFIER_PIN", pin.as_str())], vec!["ERK_CLASSIFIER_MODEL"]),
+    ] {
+        for command in ["scan", "redact"] {
+            let (code, out, err) = run_erk_env_removed(&[command], input.as_bytes(), &env, &remove);
+            assert_eq!(code, Some(2), "{command} partial env: stderr {}", String::from_utf8_lossy(&err));
+            assert!(out.is_empty(), "{command} partial env wrote stdout: {:?}", String::from_utf8_lossy(&out));
+            assert!(
+                String::from_utf8_lossy(&err).contains("ERK_CLASSIFIER"),
+                "{command} partial env stderr: {}",
+                String::from_utf8_lossy(&err)
+            );
+            assert_no_secret_in_output(&out, &err, &candidate, "partial classifier env");
+        }
+        let hook_input = serde_json::to_string(&hook_sample("UserPromptSubmit", &candidate)).expect("serialize hook input");
+        let (code, out, err) = run_erk_env_removed(&["hook"], hook_input.as_bytes(), &env, &remove);
+        assert_eq!(code, Some(2), "hook partial env: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "hook partial env wrote stdout: {:?}", String::from_utf8_lossy(&out));
+        assert_no_secret_in_output(&out, &err, &candidate, "hook partial classifier env");
+    }
+}
+
+#[cfg(not(feature = "tot-classifier"))]
+#[test]
+fn classifier_env_full_pair_without_feature_exits_two_safely() {
+    let candidate = entropy_token(402);
+    let input = format!("deploy with {candidate}\n");
+    let model = scratch("classifier-no-feature");
+    let model_path = model.join("model.json");
+    std::fs::write(&model_path, b"{}").expect("write placeholder model");
+    let path = model_path.to_str().expect("utf-8 path");
+    let pin = format!("sha256:{}", "0".repeat(64));
+    let env = [("ERK_CLASSIFIER_MODEL", path), ("ERK_CLASSIFIER_PIN", pin.as_str())];
+    let (code, out, err) = run_erk_env(&["scan"], input.as_bytes(), &env);
+    assert_eq!(code, Some(2), "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "stdout: {:?}", String::from_utf8_lossy(&out));
+    assert!(String::from_utf8_lossy(&err).contains("tot-classifier"), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &candidate, "classifier configured without feature");
+}
+
+#[cfg(feature = "tot-classifier")]
+fn synthetic_model_json() -> String {
+    const FEATURE_NAMES: &[&str] = &[
+        "len_bytes",
+        "len_truncated",
+        "count_upper",
+        "count_lower",
+        "count_digit",
+        "count_symbol",
+        "count_space",
+        "count_control",
+        "count_non_ascii",
+        "ratio_upper",
+        "ratio_lower",
+        "ratio_digit",
+        "ratio_symbol",
+        "ratio_space",
+        "ratio_control",
+        "ratio_non_ascii",
+        "class_kinds",
+        "utf8_valid",
+        "entropy_bytes",
+        "entropy_bytes_share",
+        "entropy_hex",
+        "entropy_hex_share",
+        "entropy_base64",
+        "entropy_base64_share",
+        "bigram_distinct_ratio",
+        "bigram_repeat_ratio",
+        "bigram_sequential_ratio",
+        "bigram_class_change_ratio",
+        "vowel_ratio",
+        "name_present",
+        "name_secret_word",
+        "name_key_word",
+        "name_benign_word",
+        "prefix_secret_word",
+        "prefix_assignment",
+        "prefix_auth_scheme",
+        "prefix_quote",
+        "surrounding_secret_word",
+        "path_present",
+        "file_env",
+        "file_lock",
+        "file_key",
+        "file_config",
+        "file_code",
+        "file_doc",
+        "file_test_path",
+        "provider_prefix",
+        "format_hex",
+        "format_base64",
+        "format_base64url",
+        "format_jwt",
+        "format_uuid",
+        "format_pem",
+        "format_pem_private",
+    ];
+    let names: Vec<String> = FEATURE_NAMES.iter().map(|name| format!("\"{name}\"")).collect();
+    let weights: Vec<&str> = FEATURE_NAMES.iter().map(|_| "0.0").collect();
+    format!(
+        "{{\"format\":1,\"features\":{},\"input_precision\":\"f64\",\"feature_names\":[{}],\"margin_threshold\":0.0,\"meta\":{{\"features\":\"tot-string-features-v2\"}},\"model\":{{\"linear\":{{\"bias\":-5.0,\"weights\":[{}]}}}}}}",
+        FEATURE_NAMES.len(),
+        names.join(","),
+        weights.join(",")
+    )
+}
+
+#[cfg(feature = "tot-classifier")]
+#[test]
+fn classifier_env_loads_a_pinned_model_and_gates_entropy_only_in_cli_modes() {
+    let dir = scratch("classifier-model");
+    let model_path = dir.join("model.json");
+    let model_json = synthetic_model_json();
+    std::fs::write(&model_path, &model_json).expect("write model");
+    let pin = erk_tot::model_id_of(model_json.as_bytes()).expect("model id");
+    assert!(pin.starts_with("sha256:"), "{pin}");
+    let model = model_path.to_str().expect("utf-8 path");
+
+    let candidate = entropy_token(403);
+    let input = format!("deploy with {candidate}\n");
+    let env = [("ERK_CLASSIFIER_MODEL", model), ("ERK_CLASSIFIER_PIN", pin.as_str())];
+
+    // The synthetic model has bias -5 and zero weights: a confident low score suppresses the
+    // entropy candidate in every CLI mode that scans.
+    let (code, out, err) = run_erk_env_removed(&["scan"], input.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(0), "scan with classifier: stderr {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "scan output: {:?}", String::from_utf8_lossy(&out));
+    assert!(err.is_empty(), "scan stderr: {}", String::from_utf8_lossy(&err));
+
+    let (code, out, err) = run_erk_env_removed(&["redact"], input.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(0), "redact with classifier: stderr {}", String::from_utf8_lossy(&err));
+    assert_eq!(out, input.as_bytes());
+    let (code, out, err) = run_erk_env_removed(&["scan", "--log"], input.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(0), "scan --log with classifier: stderr {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "scan --log output: {:?}", String::from_utf8_lossy(&out));
+    let transcript = format!("{{\"message\":\"deploy with {candidate}\"}}\n");
+    let (code, out, err) = run_erk_env_removed(&["scan", "--transcript"], transcript.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(0), "scan --transcript with classifier: stderr {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "scan --transcript output: {:?}", String::from_utf8_lossy(&out));
+    let hook_input = serde_json::to_string(&hook_sample("UserPromptSubmit", &candidate)).expect("serialize hook input");
+    let (code, out, err) = run_erk_env_removed(&["hook"], hook_input.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(0), "hook with classifier: stderr {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty() && err.is_empty(), "hook output {:?} stderr {:?}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+
+    // Format and context hits are never gated by the configured model.
+    let secret = github_token();
+    let header = format!("{name}: {scheme} {value}\n", name = "Authorization", scheme = "Bearer", value = "opaque-token");
+    let other = format!("token {secret}\n{header}");
+    let (code, out, err) = run_erk_env_removed(&["scan", "--json"], other.as_bytes(), &env, &[]);
+    assert_eq!(code, Some(1), "scan format/context: stderr {}", String::from_utf8_lossy(&err));
+    let json = String::from_utf8_lossy(&out);
+    assert!(json.contains("\"kind\":\"github-pat\""), "{json}");
+    assert!(json.contains("\"kind\":\"authorization-header\""), "{json}");
+    assert_no_secret_in_output(&out, &err, &secret, "scan with classifier");
+
+    // Missing, mismatched and invalid models fail closed (exit 2, empty stdout, static message).
+    let wrong_pin = format!("sha256:{}", "0".repeat(64));
+    for (bad_model, bad_pin, marker) in [
+        (model, wrong_pin.as_str(), "ERK_CLASSIFIER_PIN"),
+        (dir.join("absent.json").to_str().expect("utf-8 path"), pin.as_str(), "cannot be read"),
+    ] {
+        let bad_env = [("ERK_CLASSIFIER_MODEL", bad_model), ("ERK_CLASSIFIER_PIN", bad_pin)];
+        let (code, out, err) = run_erk_env_removed(&["scan"], input.as_bytes(), &bad_env, &[]);
+        assert_eq!(code, Some(2), "bad classifier env: stderr {}", String::from_utf8_lossy(&err));
+        assert!(out.is_empty(), "bad classifier env wrote stdout: {:?}", String::from_utf8_lossy(&out));
+        assert!(String::from_utf8_lossy(&err).contains(marker), "stderr: {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &candidate, "bad classifier env");
+    }
+    let invalid_marker = "not a model marker-xyz";
+    let invalid_path = dir.join("invalid.json");
+    std::fs::write(&invalid_path, invalid_marker).expect("write invalid model");
+    let invalid_env = [("ERK_CLASSIFIER_MODEL", invalid_path.to_str().expect("utf-8 path")), ("ERK_CLASSIFIER_PIN", pin.as_str())];
+    let (code, out, err) = run_erk_env_removed(&["scan"], input.as_bytes(), &invalid_env, &[]);
+    assert_eq!(code, Some(2), "invalid model: stderr {}", String::from_utf8_lossy(&err));
+    assert!(out.is_empty(), "invalid model wrote stdout");
+    assert!(!String::from_utf8_lossy(&err).contains(invalid_marker), "stderr quoted model bytes: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &candidate, "invalid classifier model");
 }
 
 #[test]

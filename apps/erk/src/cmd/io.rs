@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use erk_scan::{Limits, Report, Scan, Scanner, builtin};
+use erk_scan::{Classifier, DecisionPolicy, Limits, Report, Scan, Scanner, builtin, builtin_with_classifier};
 use erk_store::Store;
 
 /// Reads the whole input, bounded one byte past the scanner's limit so an oversized input
@@ -25,20 +25,54 @@ pub(crate) fn read_input(file: Option<&Path>) -> Result<(Option<String>, Vec<u8>
     Ok((Some(path.to_string_lossy().into_owned()), bytes))
 }
 
+/// Loads the optional tot classifier configured by `ERK_CLASSIFIER_MODEL` and
+/// `ERK_CLASSIFIER_PIN`.
+///
+/// Neither set is no classifier and unchanged scanning. With the feature enabled the pair must
+/// name a readable model whose tot model id matches the pin; a partial, invalid or mismatched pair
+/// is a safe error (no model or input bytes). Without the feature, any set variable is an error
+/// naming the feature, so an explicitly configured classifier never silently degrades to no model.
+fn configured_classifier() -> Result<Option<Box<dyn Classifier>>, String> {
+    #[cfg(feature = "tot-classifier")]
+    {
+        erk_tot::load_from_env().map_err(|err| format!("erk: {err}"))
+    }
+    #[cfg(not(feature = "tot-classifier"))]
+    {
+        if std::env::var_os("ERK_CLASSIFIER_MODEL").is_some() || std::env::var_os("ERK_CLASSIFIER_PIN").is_some() {
+            return Err(
+                "erk: ERK_CLASSIFIER_MODEL/ERK_CLASSIFIER_PIN is set, but this build has no tot-classifier feature (rebuild with --features tot-classifier)"
+                    .to_owned(),
+            );
+        }
+        Ok(None)
+    }
+}
+
+/// A default built-in scanner, with the configured classifier attached to entropy candidates only
+/// when one is loaded. Policy is the provisional `DecisionPolicy::DEFAULT` pending tot#13.
+fn builtin_scanner(classifier: Option<Box<dyn Classifier>>) -> Scanner {
+    match classifier {
+        Some(classifier) => Scanner::with_classifier(classifier, DecisionPolicy::DEFAULT),
+        None => Scanner::default(),
+    }
+}
+
 /// Builds the scanner for a run from `state_dir` without creating or changing anything.
 ///
 /// With neither `<state-dir>/known.json` nor `<state-dir>/key`, the built-in detectors run as
-/// before. With a store, its entries become a known-secret matcher after the built-in detectors;
-/// an empty store leaves the default scanner. A store file whose key file is missing is an error:
-/// the key cannot be recreated and the known secrets would be silently unmatched, so we fail
-/// closed instead. Errors quote no secret or file content.
-fn scanner_for(state_dir: &Path) -> Result<Scanner, String> {
+/// before (plus the configured classifier on entropy candidates, if any). With a store, its
+/// entries become a known-secret matcher after the built-in detectors; an empty store leaves the
+/// built-in scanner. A store file whose key file is missing is an error: the key cannot be
+/// recreated and the known secrets would be silently unmatched, so we fail closed instead. Errors
+/// quote no secret or file content.
+fn scanner_for(state_dir: &Path, classifier: Option<Box<dyn Classifier>>) -> Result<Scanner, String> {
     let store_path = state_dir.join("known.json");
     let key_path = state_dir.join("key");
     let store_exists = path_exists(&store_path)?;
     let key_exists = path_exists(&key_path)?;
     if !store_exists && !key_exists {
-        return Ok(Scanner::default());
+        return Ok(builtin_scanner(classifier));
     }
     if store_exists && !key_exists {
         return Err(format!(
@@ -49,10 +83,13 @@ fn scanner_for(state_dir: &Path) -> Result<Scanner, String> {
     }
     let store = Store::open(&store_path, &key_path).map_err(|err| format!("erk: {err}"))?;
     if store.entries().is_empty() {
-        return Ok(Scanner::default());
+        return Ok(builtin_scanner(classifier));
     }
     let matcher = store.matcher().map_err(|err| format!("erk: {err}"))?;
-    let mut detectors = builtin();
+    let mut detectors = match classifier {
+        Some(classifier) => builtin_with_classifier(classifier, DecisionPolicy::DEFAULT),
+        None => builtin(),
+    };
     detectors.push(Box::new(matcher));
     Ok(Scanner::new(detectors))
 }
@@ -65,12 +102,14 @@ fn path_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
-/// Builds the scanner for a run with the built-in detectors and any enrolled known secrets in
-/// `state_dir`, or with only the built-in detectors when there is no state directory.
+/// Builds the scanner for a run with the built-in detectors, the optional classifier configured by
+/// the environment, and any enrolled known secrets in `state_dir`, or with only the built-in
+/// detectors and classifier when there is no state directory.
 pub(crate) fn scanner(state_dir: Option<&Path>) -> Result<Scanner, String> {
+    let classifier = configured_classifier()?;
     match state_dir {
-        Some(dir) => scanner_for(dir),
-        None => Ok(Scanner::default()),
+        Some(dir) => scanner_for(dir, classifier),
+        None => Ok(builtin_scanner(classifier)),
     }
 }
 

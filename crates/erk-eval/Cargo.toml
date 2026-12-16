@@ -17,8 +17,14 @@ doctest = false
 name = "erk-eval"
 path = "src/main.rs"
 
+[features]
+default = []
+# Compile the optional tot model loader for `erk-eval corpus` (the default seed eval is unchanged).
+tot-classifier = ["dep:erk-tot", "erk-tot/model"]
+
 [dependencies]
 erk-scan.workspace = true
+erk-tot = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 

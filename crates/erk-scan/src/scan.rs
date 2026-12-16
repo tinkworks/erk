@@ -2,7 +2,8 @@
 
 use std::ops::Range;
 
-use crate::detect::{Detector, Hits, builtin};
+use crate::classifier::{Classifier, DecisionPolicy};
+use crate::detect::{Detector, Hits, builtin, builtin_with_classifier};
 use crate::digest::{DigestKey, digest};
 use crate::error::{Limits, ScanError};
 use crate::report::{Finding, Kind, Report};
@@ -62,6 +63,23 @@ impl Default for Scanner {
 impl Scanner {
     pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
         Self { detectors, limits: Limits::default(), key: DigestKey::random(), builtin_defaults: false }
+    }
+
+    /// The [`builtin`] detectors under the default [`Limits`] with `classifier` attached to the
+    /// entropy detector only, and `policy` deciding when its decision suppresses a candidate.
+    ///
+    /// Only entropy candidates reach the classifier; provider-format, context and known-secret
+    /// hits are never gated by a model. Chain [`Self::with_limits`] to change limits (the
+    /// classifier stays attached). [`Self::default`] and [`builtin`] attach no classifier and
+    /// scanning without one is unchanged. Use [`builtin_with_classifier`] directly to add
+    /// detectors, such as a known-secret matcher, alongside the classifier.
+    pub fn with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Self {
+        Self {
+            detectors: builtin_with_classifier(classifier, policy),
+            limits: Limits::default(),
+            key: DigestKey::random(),
+            builtin_defaults: false,
+        }
     }
 
     /// Whether a streaming feed should scan a small buffer immediately to surface errors: not for
@@ -800,6 +818,200 @@ mod tests {
     #[test]
     fn the_default_limit_is_64_mib() {
         assert_eq!(Scanner::default().limits().max_input_bytes, 64 * 1024 * 1024);
+    }
+
+    /// The public classifier wiring: `Scanner::with_classifier` gates entropy candidates only,
+    /// keeps on every fail-safe path, and `Scanner::default()`/`builtin()` attach no classifier.
+    mod classifier_wiring {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::*;
+        use crate::classifier::{ClassifyError, Context, Decision, FeatureContribution};
+        use crate::known::{Key, Matcher, enroll};
+        use crate::{builtin, builtin_with_classifier};
+
+        const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+        /// A deterministic mixed-case alphanumeric token made at run time, so the source holds
+        /// nothing shaped like a secret.
+        fn token(seed: u64, len: usize) -> String {
+            let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+            loop {
+                let text: String = (0..len)
+                    .map(|_| {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let at = usize::try_from(rng.checked_rem(ALNUM.len() as u64).unwrap_or(0)).unwrap_or(0);
+                        char::from(ALNUM[at])
+                    })
+                    .collect();
+                let mixed = text.bytes().any(|b| b.is_ascii_digit())
+                    && text.bytes().any(|b| b.is_ascii_lowercase())
+                    && text.bytes().any(|b| b.is_ascii_uppercase());
+                if mixed {
+                    return text;
+                }
+            }
+        }
+
+        enum Outcome {
+            Decision(Decision),
+            Error(ClassifyError),
+            Panic,
+        }
+
+        struct Fake {
+            outcome: Outcome,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Classifier for Fake {
+            fn model_id(&self) -> &'static str {
+                "fake-model"
+            }
+
+            fn model_version(&self) -> &'static str {
+                "test"
+            }
+
+            fn classify(&self, _candidate: &[u8], _context: &Context<'_>) -> Result<Decision, ClassifyError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match &self.outcome {
+                    Outcome::Decision(decision) => Ok(decision.clone()),
+                    Outcome::Error(error) => Err(*error),
+                    Outcome::Panic => panic!("fake classifier panic"),
+                }
+            }
+        }
+
+        fn decision(score: f32, confidence: f32) -> Decision {
+            Decision { score, confidence, explanation: vec![FeatureContribution { feature: "fake-feature", contribution: 0.25 }] }
+        }
+
+        fn classified(outcome: Outcome, policy: DecisionPolicy) -> (Scanner, Arc<AtomicUsize>) {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let classifier = Box::new(Fake { outcome, calls: calls.clone() });
+            (Scanner::with_classifier(classifier, policy), calls)
+        }
+
+        fn found_kinds(scan: &Scan) -> Vec<&'static str> {
+            scan.report.findings().iter().map(|f| f.kind().name()).collect()
+        }
+
+        #[test]
+        fn a_confident_low_score_suppresses_an_entropy_false_positive_and_a_high_score_keeps_it() {
+            let candidate = token(301, 32);
+            let text = format!("deploy with {candidate} today\n");
+
+            let (suppressed, calls) = classified(Outcome::Decision(decision(0.01, 0.99)), DecisionPolicy::DEFAULT);
+            let scan = suppressed.scan(text.as_bytes()).expect("scans");
+            assert!(scan.report.is_empty());
+            assert_eq!(scan.redacted, text.as_bytes());
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            let (kept, calls) = classified(Outcome::Decision(decision(0.99, 0.99)), DecisionPolicy::DEFAULT);
+            let scan = kept.scan(text.as_bytes()).expect("scans");
+            assert_eq!(found_kinds(&scan), ["high-entropy"]);
+            assert!(!contains(&scan.redacted, candidate.as_bytes()));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_low_confidence_gray_band_error_invalid_decision_and_panic_all_keep_the_hit() {
+            let candidate = token(302, 32);
+            let text = format!("deploy with {candidate} today\n");
+            let outcomes = [
+                Outcome::Decision(decision(0.01, 0.25)),
+                Outcome::Decision(decision(0.01, 0.7499)),
+                Outcome::Error(ClassifyError::ModelUnavailable),
+                Outcome::Error(ClassifyError::Failed { reason: "model error" }),
+                Outcome::Decision(decision(f32::NAN, 0.99)),
+                Outcome::Decision(decision(f32::INFINITY, 0.99)),
+                Outcome::Decision(decision(0.01, 1.5)),
+                Outcome::Decision(decision(0.01, f32::NAN)),
+                Outcome::Decision(Decision {
+                    score: 0.01,
+                    confidence: 0.99,
+                    explanation: vec![FeatureContribution { feature: "bad", contribution: f32::NAN }],
+                }),
+                Outcome::Panic,
+            ];
+            for outcome in outcomes {
+                let (scanner, calls) = classified(outcome, DecisionPolicy::DEFAULT);
+                let scan = scanner.scan(text.as_bytes()).expect("scans");
+                assert_eq!(found_kinds(&scan), ["high-entropy"]);
+                assert!(!contains(&scan.redacted, candidate.as_bytes()));
+                assert_eq!(calls.load(Ordering::SeqCst), 1);
+            }
+        }
+
+        #[test]
+        fn format_context_and_known_hits_are_never_gated_by_the_classifier() {
+            let pat = format!("ghp_{}", token(303, 36));
+            let entropy = token(304, 32);
+            let known = "the known secret phrase";
+            let key = Key::generate().expect("key");
+            let entry = enroll(&key, "label-one", known.as_bytes()).expect("enroll");
+            let matcher = Matcher::new(&key, &[entry]).expect("matcher");
+            let input = format!(
+                "Authorization: Bearer opaque-token\n\
+                 token {pat}\n\
+                 known {known} here\n\
+                 deploy with {entropy} today\n"
+            );
+            let calls = Arc::new(AtomicUsize::new(0));
+            let classifier = Box::new(Fake { outcome: Outcome::Decision(decision(0.0, 1.0)), calls: calls.clone() });
+            let mut detectors = builtin_with_classifier(classifier, DecisionPolicy::DEFAULT);
+            detectors.push(Box::new(matcher));
+            let scan = Scanner::new(detectors).scan(input.as_bytes()).expect("scans");
+
+            let found: Vec<(&str, Option<&str>)> = scan.report.findings().iter().map(|f| (f.kind().name(), f.label())).collect();
+            assert!(found.contains(&("github-pat", None)), "{found:?}");
+            assert!(found.contains(&("authorization-header", None)), "{found:?}");
+            assert!(found.contains(&("known", Some("label-one"))), "{found:?}");
+            assert!(!found.iter().any(|(kind, _)| *kind == "high-entropy"), "{found:?}");
+            assert!(!contains(&scan.redacted, pat.as_bytes()));
+            assert!(!contains(&scan.redacted, known.as_bytes()));
+            assert!(contains(&scan.redacted, entropy.as_bytes()), "the suppressed entropy candidate stays readable");
+            assert!(calls.load(Ordering::SeqCst) >= 1);
+        }
+
+        #[test]
+        fn no_classifier_scan_matches_default_output_and_report_shape() {
+            let pat = format!("ghp_{}", token(305, 36));
+            let entropy = token(306, 32);
+            let input = format!("token {pat}\nAuthorization: Bearer opaque-token\npassword=hunter2x\ndeploy with {entropy}\n");
+            let default = Scanner::default().scan(input.as_bytes()).expect("scans");
+            let built = Scanner::new(builtin()).scan(input.as_bytes()).expect("scans");
+            assert_eq!(without_digests(&default.redacted), without_digests(&built.redacted));
+            assert_eq!(without_digests(default.report.to_json(None).as_bytes()), without_digests(built.report.to_json(None).as_bytes()));
+            let shape = |scan: &Scan| -> Vec<(Kind, Range<usize>, Option<String>, usize)> {
+                scan.report
+                    .findings()
+                    .iter()
+                    .map(|f| (f.kind(), f.range(), f.label().map(str::to_owned), f.placeholder().as_str().len()))
+                    .collect()
+            };
+            assert_eq!(shape(&default), shape(&built));
+            assert!(default.report.findings().iter().any(|f| f.kind().name() == "high-entropy"));
+        }
+
+        #[test]
+        fn with_classifier_keeps_its_classifier_across_with_limits() {
+            let candidate = token(307, 32);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let scanner = Scanner::with_classifier(
+                Box::new(Fake { outcome: Outcome::Decision(decision(0.01, 0.99)), calls: calls.clone() }),
+                DecisionPolicy::DEFAULT,
+            )
+            .with_limits(Limits { max_input_bytes: 4, ..Limits::default() });
+            let text = format!("deploy with {candidate} today\n");
+            assert_eq!(scanner.scan(text.as_bytes()), Err(ScanError::InputTooLarge { len: text.len(), limit: 4 }));
+            assert_eq!(scanner.limits().max_input_bytes, 4);
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        }
     }
 
     /// The placeholders of the built-in detectors, read back by them.

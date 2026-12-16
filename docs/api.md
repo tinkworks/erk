@@ -21,8 +21,9 @@ match text that is not a secret. Read what a report says before relying on it.
 
 Everything else in the repository is not part of the public contract and may change without a
 major version change. That includes `erk-core`, `erk-attest`, `erk-classify`, `erk-eval`,
-`erk-testkit`, the fuzz workspace, examples, private modules, private fields, test helpers and
-scripts. Do not depend on them from waaagh or mek. Consumers that need to match known secrets
+`erk-testkit`, `erk-tot` (the optional CLI classifier adapter, also not published to crates.io),
+the fuzz workspace, examples, private modules, private fields, test helpers and scripts. Do not
+depend on them from waaagh or mek. Consumers that need to match known secrets
 should depend on `erk-scan` for the matcher types and on `erk-store` only if they manage the
 known-secret store themselves.
 
@@ -37,8 +38,12 @@ runtime. Error types never carry input bytes, and reports never carry secret byt
 Re-exported from the crate root:
 
 - **`Scanner`**: the configured set of detectors and limits.
-  - `Scanner::default()` uses `builtin()` under `Limits::default()`.
+  - `Scanner::default()` uses `builtin()` under `Limits::default()`, with no classifier.
   - `Scanner::new(Vec<Box<dyn Detector>>)` uses the detectors given, in order.
+  - `Scanner::with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Scanner`
+    builds the built-in detectors under default limits with `classifier` attached to the entropy
+    detector only; chain `with_limits` to change limits (the classifier stays attached). A
+    classifier error, invalid decision, low confidence, invalid policy or panic keeps the hit.
   - `my_scanner.with_limits(limits)` returns a `Scanner` with new `Limits`; `limits()` returns the
     current `Limits`.
   - `scan(input: &[u8]) -> Result<Scan, ScanError>` scans the whole input.
@@ -73,14 +78,17 @@ Re-exported from the crate root:
   the digest is eight lowercase hex digits of a keyed digest of the secret under this scanner's
   key. Every placeholder of a kind is the same length whatever the secret's length. Only this
   crate constructs one.
-- **`Detector`, `Hits`, `builtin`**: a `Detector` is `Send + Sync`, with `kind() -> Kind` and
-  `detect(&self, input: &[u8], hits: &mut Hits)`. It records each secret's non-empty, in-bounds
-  byte range with `hits.push(range)` and must not panic on any input. `Hits` is an append-only
-  sink owned by the scan; a detector cannot remove another detector's hit or choose a kind at run
-  time. `hits.overflowed()` reports whether a push was refused by the hit limit. A hit that lies
-  inside one range an earlier detector reported takes no slot of the limit. `builtin()` returns
-  the default detectors in order: provider key formats, context detectors, then the entropy
-  detector. No classifier is attached by default.
+- **`Detector`, `Hits`, `builtin`, `builtin_with_classifier`**: a `Detector` is `Send + Sync`,
+  with `kind() -> Kind` and `detect(&self, input: &[u8], hits: &mut Hits)`. It records each
+  secret's non-empty, in-bounds byte range with `hits.push(range)` and must not panic on any
+  input. `Hits` is an append-only sink owned by the scan; a detector cannot remove another
+  detector's hit or choose a kind at run time. `hits.overflowed()` reports whether a push was
+  refused by the hit limit. A hit that lies inside one range an earlier detector reported takes no
+  slot of the limit. `builtin()` returns the default detectors in order: provider key formats,
+  context detectors, then the entropy detector. `builtin_with_classifier(classifier, policy)`
+  returns the same list with `classifier` attached to the entropy detector only; pass it to
+  `Scanner::new` to add other detectors (such as a known-secret matcher) alongside the classifier.
+  No classifier is attached by default.
 - **`Limits`**: `max_input_bytes` (default `Limits::DEFAULT_MAX_INPUT_BYTES`, 64 MiB) and
   `max_hits` (default `Limits::DEFAULT_MAX_HITS`, 100,000). `Default` gives those defaults.
 - **`ScanError`** (`#[non_exhaustive]`; match with a wildcard arm):
@@ -166,10 +174,12 @@ parameters and limits are in [known-secrets.md](known-secrets.md).
 ### Classifier seam (tot)
 
 The types in `classifier` are re-exported at the crate root. They are the seam between the
-entropy detector and a local tot decision model; the full design and the model contract are in
-[tot-classifier.md](tot-classifier.md). A classifier is attached only inside `erk-scan` today
-(issue #28 supplies the model and the user-facing attachment); no model is attached by default,
-and without one scanning is unchanged.
+entropy detector and a local tot decision model; the full design, public `Scanner::with_classifier`
+/ `builtin_with_classifier` wiring, optional `crates/erk-tot` adapter and CLI environment
+configuration are in [tot-classifier.md](tot-classifier.md). No classifier is attached by default
+and no model ships in erk; without one scanning is unchanged. The CLI loads a model only when
+built with the optional `tot-classifier` feature and explicitly configured with
+`ERK_CLASSIFIER_MODEL` and `ERK_CLASSIFIER_PIN` (see the CLI contract below).
 
 - **`CONTEXT_BYTES`**: 256, the default bound on context bytes kept on each side of a candidate.
 - **`Context<'a>`**: `before: &'a [u8]`, `after: &'a [u8]`, `kind: &'static str` (the detector's
@@ -290,6 +300,13 @@ The `erk` binary is the command-line surface; its detailed contract is the
   sections. `scan` and `redact` accept a file, `-` or stdin, `--state-dir`, `--json`,
   `--transcript`, `--diff` and `--log`; `known` manages the store; `hook` filters Claude Code hook
   input.
+- Optional classifier: when built with `--features tot-classifier`, `scan`, `redact` (all modes)
+  and `hook` load a pinned tot model when both `ERK_CLASSIFIER_MODEL` (model path) and
+  `ERK_CLASSIFIER_PIN` (tot model id, `sha256:` plus 64 lowercase hex digits) are set; neither set
+  leaves scanning unchanged. A partial, empty, malformed, unreadable or mismatched pair, or either
+  variable set in a build without the feature, exits `2` with a static message and nothing on
+  stdout. Errors never quote model, candidate or context bytes. `known` does not scan and ignores
+  these variables. The provisional policy is `DecisionPolicy::DEFAULT` pending tot#13.
 - Exit codes: `scan`, `redact` and `known` use `0` on success or no finding, `1` when a secret
   was found (or `known remove` names an absent label), and `2` on error with a safe message on
   stderr and nothing on stdout. `erk hook` prints nothing and exits `0` with no finding, prints

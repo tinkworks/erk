@@ -8,11 +8,12 @@ and how waaagh and mek should pin erk. The stable interface itself is in [api.md
 
 - **Workspace version:** `0.1.0` in the root `Cargo.toml` (`[workspace.package] version`). Every
   workspace crate inherits it, and the internal path dependencies carry exact `=0.1.0` pins
-  (`erk-core`, `erk-scan`, `erk-store`, `erk-testkit`). One version covers the whole workspace.
+  (`erk-core`, `erk-scan`, `erk-store`, `erk-testkit`, `erk-tot`). One version covers the whole
+  workspace.
 - **No release has been cut yet:** there are no `v*` tags. The release tooling exists
   (`Makefile` target `release`, `scripts/release/`); the first release will be cut with it.
-- **Changelog fragments pending:** 24 fragments are in `changelog.d/` under `## [Unreleased]` in
-  `CHANGELOG.md`; the next release folds them in.
+- **Changelog fragments pending:** the fragments in `changelog.d/` are folded into `## [Unreleased]`
+  in `CHANGELOG.md` by the next release.
 - **crates.io publishing is approved in principle for public library crates only:** the owner
   decided (2026-12-15, issue #33) to publish `erk-scan` (and `erk-store` if it stays a public
   library) to crates.io, keeping the CLI on its GitHub/Homebrew/container channels. No crate is
@@ -169,8 +170,11 @@ contract in `erk-scan` and follows the crate's SemVer policy; design in
   provisional interface default pending the owner's operating-point decision in tot#13; #28 may
   change the default, which is why it is configurable and documented.
 - No classifier is attached by default; `Scanner::default()`, `builtin()` and the CLI behave
-  identically without a model. A model can only suppress entropy candidates; provider-format,
-  context and known-secret hits are never gated.
+  identically without a model. `Scanner::with_classifier` and `builtin_with_classifier` attach a
+  classifier to entropy candidates only; the CLI loads an opt-in adapter (`crates/erk-tot`,
+  feature `tot-classifier`, pinned git tot-model) only when explicitly configured with
+  `ERK_CLASSIFIER_MODEL` and `ERK_CLASSIFIER_PIN`. A model can only suppress entropy candidates;
+  provider-format, context and known-secret hits are never gated.
 
 ## How waaagh and mek pin erk
 
@@ -210,8 +214,9 @@ so an upstream release cannot change behavior or break the build unexpectedly.
 **Status: approved in principle for public library crates only (owner decision, 2026-12-15,
 issue #33).** Publish `erk-scan`, and `erk-store` if it stays a public library; keep the CLI on
 its existing GitHub/Homebrew/container release channels and keep the template, CI and testkit
-crates (`erk-core`, `erk-attest`, `erk-classify`, `erk-eval`, `erk-testkit`) unpublished with
-`publish = false`. Publishing uses crates.io trusted publishing after a one-time manual first
+crates (`erk-core`, `erk-attest`, `erk-classify`, `erk-eval`, `erk-testkit`) and the optional
+`erk-tot` adapter (which needs the git-pinned `tot-model`) unpublished with `publish = false`.
+Publishing uses crates.io trusted publishing after a one-time manual first
 publish, then `trustpub_only` is set once the trusted publisher is live. The first publish is an
 owner console step at erk's next release, flagged by the owner; until then no crate is published
 and consumers pin by git tag or commit revision.

@@ -93,6 +93,7 @@ dependencies = [
  "erk-scan",
  "erk-store",
  "erk-testkit",
+ "erk-tot",
  "serde_json",
  "tokio",
 ]
@@ -131,6 +132,7 @@ name = "erk-eval"
 version = "0.1.0"
 dependencies = [
  "erk-scan",
+ "erk-tot",
  "serde",
  "serde_json",
 ]
@@ -159,6 +161,15 @@ dependencies = [
 [[package]]
 name = "erk-testkit"
 version = "0.1.0"
+
+[[package]]
+name = "erk-tot"
+version = "0.1.0"
+dependencies = [
+ "erk-scan",
+ "erk-testkit",
+ "tot-model",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -486,6 +497,17 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "tot-model"
+version = "0.1.0"
+source = "git+https://github.com/tinkworks/tot?rev=bdc99a6dcd1d01c2c15c6f65be991d443bca5fe7#bdc99a6dcd1d01c2c15c6f65be991d443bca5fe7"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
