@@ -199,12 +199,14 @@ fn quoted_path(args: &str) -> Option<String> {
 
 /// `binary::name` when an `execve` line starts a test: a binary under a `deps` directory run with
 /// `--exact <name>`. The binary's hash suffix is dropped (`e2e-1a2b3c` is `e2e`).
+///
+/// Since nextest 0.9.152 the test is started by a double spawn: the exec'd file is nextest itself
+/// (`/proc/self/exe`) and the test binary is an argument after `--`, as in
+/// `execve("/proc/self/exe", ["/proc/self/exe", "__double-spawn", "--", "<test binary>",
+/// "--exact", "<name>", ...])`. Then the argument names the binary, and the `deps` check is on it.
 fn test_name(rest: &str) -> Option<String> {
     let args = rest.strip_prefix("execve(")?;
     let (binary, after) = literal(args)?;
-    if !binary.contains("/deps/") {
-        return None;
-    }
     let mut list = after.trim_start().strip_prefix(',')?.trim_start().strip_prefix('[')?;
     let mut argv = Vec::new();
     while let Some((arg, next)) = literal(list) {
@@ -215,6 +217,21 @@ fn test_name(rest: &str) -> Option<String> {
         }
     }
     let name = argv.iter().position(|a| a == "--exact").and_then(|i| argv.get(i + 1))?;
+    let binary = if let Some(at) = argv.iter().position(|a| a == "__double-spawn") {
+        let after = argv.get(at..)?;
+        let dash = after.iter().position(|a| a == "--")?;
+        // A binary is a path; this rejects a flag (no test binary was given).
+        let binary = after.get(dash + 1)?;
+        if !binary.contains('/') {
+            return None;
+        }
+        binary.clone()
+    } else {
+        if !binary.contains("/deps/") {
+            return None;
+        }
+        binary
+    };
     let file = binary.rsplit('/').next().unwrap_or(&binary);
     let stem = file.rsplit_once('-').map_or(file, |(s, _)| s);
     Some(format!("{stem}::{name}"))
@@ -357,6 +374,15 @@ mod tests {
         assert_eq!(test_name("execve(\"/t/deps/e2e-ab\", [\"e2e\", \"--list\"], 0x0) = 0"), None);
         assert_eq!(test_name("execve(\"/usr/bin/cargo\", [\"cargo\", \"--exact\", \"x\"], 0x0) = 0"), None);
         assert_eq!(test_name("execve(\"/t/deps/e2e\", [\"e2e\", \"--exact\", \"x\"], 0x0) = 0").as_deref(), Some("e2e::x"));
+        // nextest 0.9.152's double spawn: the test binary is an argument after `--`, not the
+        // exec'd file (`/proc/self/exe` is nextest itself).
+        let double = "execve(\"/proc/self/exe\", [\"/proc/self/exe\", \"__double-spawn\", \"--\", \
+                      \"/w/repo/target/ci/build/erk-scan/50f8/out/erk_scan-50f8\", \
+                      \"--exact\", \"context::tests::a_test\", \"--nocapture\"], 0x0) = 0";
+        assert_eq!(test_name(double).as_deref(), Some("erk_scan::context::tests::a_test"));
+        // The same form with no test binary after `--` starts nothing.
+        let empty = "execve(\"/proc/self/exe\", [\"/proc/self/exe\", \"__double-spawn\", \"--\", \"--exact\", \"x\"], 0x0) = 0";
+        assert_eq!(test_name(empty), None);
         assert_eq!(quoted_path("AT_FDCWD, \"rel\", O_RDONLY"), None);
         assert_eq!(quoted_path("AT_FDCWD</a/b>, \"../c\", O_RDONLY").as_deref(), Some("/a/c"));
         assert_eq!(quoted_path("3</a>, \"\", AT_EMPTY_PATH"), None);
