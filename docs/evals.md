@@ -109,6 +109,6 @@ CI (the `test` job) runs `cargo run -p erk-eval -- check`, which compares with t
   diff.
 
 The eval reads the corpus, the baseline, and every `docs/**/*.md`, `AGENTS.md`, README and crate
-README as negatives. `ci/paths.txt` marks all of them `rust`, so a pull request that changes any
+README as negatives. `ci-verdict.toml` marks all of them `rust`, so a pull request that changes any
 of them runs the `ci` job's eval step: a doc that gets flagged fails the pull request, not `main`.
-Keep `ci/paths.txt` in step with `NEGATIVE_FILES` and `NEGATIVE_DIRS` in `crates/erk-eval/src/corpus.rs`.
+Keep `ci-verdict.toml` in step with `NEGATIVE_FILES` and `NEGATIVE_DIRS` in `crates/erk-eval/src/corpus.rs`.

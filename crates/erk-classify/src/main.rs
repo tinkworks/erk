@@ -1,7 +1,7 @@
 //! `erk-classify`: which CI jobs a change needs, each job's inputs, and the run-time read audit.
 //!
 //!   erk-classify [--root DIR] classify < paths   # rust=…, tla=…, loom=…, kani=… for a path list
-//!   erk-classify [--root DIR] event EVENT        # what a CI event runs (as `EVENT=… changes.sh`)
+//!   erk-classify [--root DIR] event EVENT        # what a CI event runs (as the changes step decides)
 //!   erk-classify [--root DIR] inputs [JOB]       # `job<TAB>path` per input, or JOB's paths
 //!   erk-classify [--root DIR] audit [--report]   # reads a change could skip; exit 1 on any
 //!   erk-classify [--root DIR] trace LOG [--report]  # an strace log's reads the audit missed

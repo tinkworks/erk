@@ -6,7 +6,7 @@ crates/              # e2e walks every crate's src/ for includes from outside th
 tools/               # erk-classify's audit scans every Rust source; e2e's license test reads every Cargo.toml
 fuzz/Cargo.toml      # e2e's license test reads every Cargo.toml # strip:fuzz
 ci/runtime-reads.txt # erk-classify reads these declarations
-a.rs                 # rules_agree_with_changes_sh feeds changes.sh a made-up top-level a.rs, which formal() greps for loom
+ci-verdict.toml     # erk-classify's rules and tests read the CI rules (ci-verdict itself also reads it)
 # What `lint`, `cross` and `test` run: rust_jobs_scripts_are_rust follows them, and fails when one is missing here.
 .github/actions/toolchain/action.yml
 .github/workflows/ci.yml
@@ -18,6 +18,7 @@ scripts/ci/ci-setup.sh
 scripts/ci/stale-base.py
 scripts/ci/pinned-binary.sh
 scripts/ci/tools.sh
+scripts/ci/verdict.sh
 scripts/ci/vm-tools.sh
 scripts/cloud-env-setup.sh
 scripts/cross-clippy.sh

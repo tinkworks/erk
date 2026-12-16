@@ -40,6 +40,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time"] }
+# ci-verdict.toml (the CI path rules, shared with ci-verdict and scripts/prepush.sh), read by
+# erk-classify. Same version and features as ci-verdict's parser.
+toml = { version = "1.2.3", default-features = false, features = ["parse", "serde", "std"] }
 # Property and model tests (dev-dependency only): tear's engine, with shrinking and `tpbt2_`
 # replay tokens (docs/development.md#property-and-model-tests). Not on crates.io: pinned to a
 # commit, and Dependabot bumps the rev. Dev-dependencies without a version are dropped on publish.

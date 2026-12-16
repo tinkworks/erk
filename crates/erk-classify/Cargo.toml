@@ -17,6 +17,10 @@ doctest = false
 name = "erk-classify"
 path = "src/main.rs"
 
+[dependencies]
+serde.workspace = true
+toml.workspace = true
+
 [dev-dependencies]
 erk-testkit.workspace = true
 tear-pbt.workspace = true

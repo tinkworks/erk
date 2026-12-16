@@ -29,5 +29,5 @@ rust_binary(
     deps = all_crate_deps(normal = True) + [":erk-classify"],
 )
 
-# The unit tests read the whole checkout (git ls-files, scripts/ci/changes.sh), which a Bazel
-# sandbox doesn't have: `cargo test -p erk-classify` runs them.
+# The unit tests read the whole checkout (git ls-files, ci-verdict.toml, scripts/ci/verdict.sh),
+# which a Bazel sandbox doesn't have: `cargo test -p erk-classify` runs them.
