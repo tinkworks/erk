@@ -6,8 +6,13 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines, `--diff`
 for unified diffs and `--log` for line-oriented logs) and `hook` commands (including matching
-enrolled known secrets), and the `known` store commands below work. Streaming and a release are not
-there yet. A failure to scan
+enrolled known secrets), and the `known` store commands below work, and the library streams input
+with a bounded carry buffer. Release tooling exists (`make release VERSION=X.Y.Z`), but no release
+has been cut yet. Crates.io publishing of the public library crates is approved in principle; the
+first publish is an owner step at the next release (see
+[docs/versioning.md](docs/versioning.md)). The public library contract is in
+[docs/api.md](docs/api.md); versioning, release and pinning rules are in
+[docs/versioning.md](docs/versioning.md). A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
 missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
 passes through these commands by mistake.
@@ -18,8 +23,8 @@ erk will never be a guarantee. It is a best effort to find secrets, and a miss i
 
 erk is a library and a command-line tool. It reads text, finds secrets in it, and writes the text
 back with each secret replaced by a stable placeholder. It also writes a report of where each hit
-was, and never the secret itself. It is planned to work on a stream too, so a long transcript does
-not have to fit in memory.
+was, and never the secret itself. It also works on a stream, so a long transcript does not have
+to fit in memory.
 
 It finds secrets by:
 
@@ -59,13 +64,14 @@ and nothing when the input is clean. A known-secret finding has kind `known`, pl
 `[ERK:known:<digest>]`, and appends ` label <label>` to its line (the label is printed as chosen
 after the single marker, whitespace included; it never appears in the placeholder or in
 `redact` output). `redact` writes the redacted bytes, so non-UTF-8 input passes through apart
-from the redactions. With `--json`, both print instead
-`{"source": ..., "findings": [{"kind", "placeholder", "start", "end"}], "count": N}`, where
-`start` and `end` are byte offsets in the input and `source` is `null` for stdin (with
+from the redactions. With `--json`, both print one line of JSON instead:
+`{"version": 1, "source": ..., "findings": [{"kind", "placeholder", "start", "end"}], "count": N}`,
+where `start` and `end` are byte offsets in the input and `source` is `null` for stdin (with
 `--transcript`, findings have `line` and `field` instead; see
 [Claude Code transcripts](#claude-code-transcripts)). A known-secret finding adds
 `"label": "<label>"` after `placeholder` (escaped like any JSON string); findings of other kinds
-omit the field. No command ever prints a secret.
+omit the field. No command ever prints a secret. The [Report JSON](#report-json) section covers the
+schema and versioning.
 
 Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
 found (for `redact` the redacted output is still written), and `2` on error, with the message
@@ -73,6 +79,16 @@ on stderr and nothing on stdout. When a store exists, `scan` and `redact` match 
 secrets; if `<state-dir>/known.json` exists without its `key` file, or either file is malformed,
 they exit `2` rather than silently skipping the known secrets, and scanning never creates the
 store directory, key or store file.
+
+### Report JSON
+
+Every `--json` summary starts with `"version": 1` and is described by
+[docs/report.schema.json](docs/report.schema.json): the whole-input shape from `scan`/`redact`, the
+transcript shape with `line` and `field`, and the diff/log shape with `path`, `line` and `column`.
+`erk-scan`'s `Report::to_json` writes the same whole-input JSON for library callers (the CLI appends
+a newline); see the [erk-scan README](crates/erk-scan/README.md). Version 1 is additive: new
+optional finding fields may be added within it, and a breaking change bumps `version`. No report
+ever includes a secret.
 
 ### Claude Code hook
 
@@ -130,7 +146,7 @@ stderr, so stdout stays usable as a transcript. A clean transcript prints nothin
 copied unchanged by `redact`.
 
 With `--json`, both commands print on stdout instead
-`{"source": ..., "findings": [{"line": N, "field": "...", "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
+`{"version": 1, "source": ..., "findings": [{"line": N, "field": "...", "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
 where `source` is `null` for stdin, `line` is the 1-based line number and `field` is the field
 path; `label` is present only for a known-secret finding. For `redact --transcript --json`, stdout
 is only the summary (no transcript output) and stderr is empty. Exit codes match plain
@@ -171,7 +187,7 @@ nothing on stdout and only the input path and physical line number on stderr, ne
 secret; all lines are parsed and scanned before any output.
 
 With `--json`, both print on stdout instead
-`{"source": ..., "findings": [{"path": ..., "line": N, "column": N, "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
+`{"version": 1, "source": ..., "findings": [{"path": ..., "line": N, "column": N, "kind": "...", "placeholder": "...", "label": "..."}], "count": N}`,
 where `source` is `null` for stdin, `path` is `null` for `--log` and the reported file path for
 `--diff`, and `label` is present only for a known-secret finding. For `redact --diff/--log --json`,
 stdout is only the summary. Exit codes are `0` (nothing found), `1` (at least one secret; redacted
@@ -240,8 +256,9 @@ The milestones and issues are in the [issue tracker](https://github.com/tinkwork
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the rules and commands, and [docs/](docs/) for the build, CI,
-fuzzing and verification notes. The repository started from
+See [AGENTS.md](AGENTS.md) for the rules and commands, [docs/api.md](docs/api.md) for the public
+library contract, [docs/versioning.md](docs/versioning.md) for versioning, release and pinning,
+and [docs/](docs/) for the build, CI, fuzzing and verification notes. The repository started from
 [tinkworks/rust-build](https://github.com/tinkworks/rust-build).
 
 ## License

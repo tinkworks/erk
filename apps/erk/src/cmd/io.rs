@@ -98,40 +98,10 @@ pub(crate) fn write_stderr(bytes: &[u8]) -> Result<(), String> {
     stderr.write_all(bytes).and_then(|()| stderr.flush()).map_err(|e| format!("erk: stderr: {e}"))
 }
 
-/// The fixed-shape JSON summary both commands print with `--json`:
-/// `{"source":...,"findings":[{"kind":...,"placeholder":...,"start":...,"end":...}],"count":N}`
-/// with byte offsets from each finding. A known-secret finding adds `"label":"..."`, escaped and
-/// placed after `placeholder`; findings of other kinds omit the field. `source` is `null` for
-/// stdin. No secret can appear: a kind and a placeholder are made only by the scanner, a label is
-/// the user's text at enrollment, and the source and label are escaped.
+/// The versioned JSON summary both commands print with `--json`: the canonical
+/// [`Report::to_json`] output, one line with no trailing newline (the caller adds it).
 pub(crate) fn json_summary(source: Option<&str>, report: &Report) -> String {
-    let mut out = String::from("{\"source\":");
-    match source {
-        Some(source) => {
-            out.push('"');
-            escape_json(&mut out, source);
-            out.push('"');
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"findings\":[");
-    for (i, finding) in report.findings().iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let range = finding.range();
-        out.push_str("{\"kind\":\"");
-        escape_json(&mut out, &finding.kind().to_string());
-        out.push_str("\",\"placeholder\":\"");
-        escape_json(&mut out, finding.placeholder().as_str());
-        if let Some(label) = finding.label() {
-            out.push_str("\",\"label\":\"");
-            escape_json(&mut out, label);
-        }
-        let _ = write!(out, "\",\"start\":{},\"end\":{}}}", range.start, range.end);
-    }
-    let _ = write!(out, "],\"count\":{}}}", report.findings().len());
-    out
+    report.to_json(source)
 }
 
 pub(crate) fn escape_json(out: &mut String, text: &str) {

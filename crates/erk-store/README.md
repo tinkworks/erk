@@ -3,7 +3,8 @@
 The local store of known secrets for erk: [`Store`] adds a secret once, keeps only keyed hashes,
 lists labels, removes entries and persists a JSON file. The design is in
 [`docs/known-secrets.md`](../../docs/known-secrets.md) (issue #8); the pure keyed-hash types live in
-`erk-scan`.
+`erk-scan`. The public contract is in [docs/api.md](../../docs/api.md) and versioning and pinning
+rules are in [docs/versioning.md](../../docs/versioning.md).
 
 erk is a best effort, not a guarantee: a transformed or unenrolled secret is missed unless another
 detector finds it, and a lost key makes the store useless. Labels are clear text, so do not put a
