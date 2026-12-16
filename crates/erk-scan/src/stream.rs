@@ -7,12 +7,20 @@
 //!
 //! # Carry protocol
 //!
-//! Every built-in detector has a bounded match span and bounded lookaround once the context and
-//! entropy caps are applied: the longest span is `MAX_MATCH_SPAN` (a private key block, quoted
-//! value, line value, URL password, header value, block scalar or base64 PEM token; all capped at
-//! `context::MAX_QUOTED` plus a label), and the longest lookbehind and lookahead are
-//! `WINDOW_LEAD_BYTES` and `WINDOW_TRAIL_BYTES`. A known-secret hit is at most
+//! Every built-in detector has a bounded single-pass match span and bounded lookaround once the
+//! context and entropy caps are applied: the longest single detector span is `MAX_DETECTOR_SPAN`
+//! (a private key block, quoted value, line value, URL password, header value, block scalar or
+//! base64 PEM token; all capped at `context::MAX_QUOTED` plus a label), and the longest lookbehind
+//! and lookahead are `WINDOW_LEAD_BYTES` and `WINDOW_TRAIL_BYTES`. A known-secret hit is at most
 //! [`crate::MAX_SECRET_LEN`] bytes and a JWT is at most three 4096-byte parts.
+//!
+//! Fixed-point redaction can merge overlapping hits and map a later-pass hit back over earlier
+//! placeholders, widening a finding past one detector's span. `MAX_MATCH_SPAN` is the maximum
+//! merged finding span a scan may report: two maximum detector spans bridged by a known-secret hit
+//! of at most [`crate::MAX_SECRET_LEN`] bytes. A merge or fixed-point widening past
+//! `MAX_MATCH_SPAN` fails the scan closed with [`ScanError::MergedFindingTooLarge`], so every
+//! successful scan's findings fit in `MAX_MATCH_SPAN`, and `WINDOW_TRAIL_BYTES` covers one plus the
+//! lookahead margin. The stream maps that scan error to [`ScanError::StreamCarryExceeded`].
 //!
 //! The scanner keeps the un-emitted input in `buf`, together with a lead of `WINDOW_LEAD_BYTES`
 //! bytes already emitted as context for detectors that look behind a value (a key before its
@@ -36,8 +44,9 @@
 //! [`Limits::max_hits`](crate::Limits::max_hits) counts hits across the stream; exceeding it fails
 //! with [`ScanError::TooManyHits`], [`ScanError::InvalidHit`] and [`ScanError::Unsettled`] pass
 //! through from the scanner. A custom [`Detector`](crate::Detector) must report hits and read
-//! context within the carry window's bounds, like the built-ins do; if a full window cannot free
-//! space because a hit spans more than the un-emitted tail allows, the stream fails closed with
+//! context within `MAX_MATCH_SPAN` and the carry window's bounds, like the built-ins do; a hit or
+//! merged finding wider than `MAX_MATCH_SPAN`, or a full window that cannot free space because a
+//! hit spans more than the un-emitted tail allows, fails closed with
 //! [`ScanError::StreamCarryExceeded`] rather than dropping input or emitting a partial result.
 //! Unlike [`Scanner::scan`], a stream cannot retract bytes already returned by an earlier `feed`
 //! when a later `feed` or `finish` returns an error: stop on the first error and do not send the
@@ -51,10 +60,16 @@ use crate::error::ScanError;
 use crate::report::Finding;
 use crate::scan::Scanner;
 
-/// The longest match span any built-in detector can report: a private key block is the largest
-/// (`-----BEGIN <label>-----`, at most 64 KiB of body, and its optional footer), with a little room
-/// for the other context and base64 PEM caps.
-pub(crate) const MAX_MATCH_SPAN: usize = context::MAX_QUOTED.saturating_add(256);
+/// The longest match span any built-in detector can report in one pass: a private key block is the
+/// largest (`-----BEGIN <label>-----`, at most 64 KiB of body, and its optional footer), with a
+/// little room for the other context and base64 PEM caps.
+pub(crate) const MAX_DETECTOR_SPAN: usize = context::MAX_QUOTED.saturating_add(256);
+
+/// The longest merged or fixed-point finding a scan may report: two maximum single-pass detector
+/// spans bridged by one known-secret hit of at most [`crate::MAX_SECRET_LEN`] bytes. A wider merge
+/// or fixed-point widening fails the scan closed with [`ScanError::MergedFindingTooLarge`], so
+/// every successful scan's findings fit this bound and `WINDOW_TRAIL_BYTES` covers one.
+pub(crate) const MAX_MATCH_SPAN: usize = MAX_DETECTOR_SPAN.saturating_mul(2).saturating_add(crate::MAX_SECRET_LEN);
 
 /// The most bytes before a hit a detector reads to decide it: a key, separator, blanks, line start
 /// or base64 PEM block cap.
@@ -75,7 +90,13 @@ pub const STREAM_CARRY_BYTES: usize = 512 * 1024;
 /// The largest input scanned on every feed so errors in a small stream surface promptly.
 const EARLY_SCAN_BYTES: usize = 4096;
 
-// The carry must leave room to emit after keeping the lead and the trail margin.
+// The carry covers the longest merged finding and leaves room to emit after keeping the lead and
+// the trail margin.
+const _: () = assert!(MAX_DETECTOR_SPAN <= MAX_MATCH_SPAN);
+const _: () = assert!(crate::MAX_SECRET_LEN <= MAX_MATCH_SPAN);
+const _: () = assert!(MAX_MATCH_SPAN <= WINDOW_TRAIL_BYTES);
+const _: () = assert!(WINDOW_TRAIL_BYTES <= STREAM_CARRY_BYTES);
+const _: () = assert!(STREAM_CARRY_BYTES >= MAX_MATCH_SPAN + WINDOW_LOOKAHEAD);
 const _: () = assert!(STREAM_CARRY_BYTES > WINDOW_LEAD_BYTES + WINDOW_TRAIL_BYTES);
 
 impl Scanner {
@@ -163,7 +184,7 @@ impl<'a> StreamScanner<'a> {
             } else if self.committed_abs == 0 && self.buf.len() <= EARLY_SCAN_BYTES && self.scanner.probes_small_streams() {
                 // Scan small prefixes so an error in a small input is reported on the feed that
                 // carries it rather than only on finish. The report is not emitted here.
-                let _ = self.scanner.scan(&self.buf)?;
+                let _ = self.scan_window(&self.buf)?;
             }
         }
         Ok(out)
@@ -182,12 +203,22 @@ impl<'a> StreamScanner<'a> {
         self.buf.len()
     }
 
+    /// Scans a window, mapping a merged-finding span-cap failure to the stream carry error (a
+    /// finding wider than `MAX_MATCH_SPAN` cannot fit the carry's trail margin).
+    fn scan_window(&self, input: &[u8]) -> Result<crate::scan::Scan, ScanError> {
+        match self.scanner.scan(input) {
+            Ok(scan) => Ok(scan),
+            Err(ScanError::MergedFindingTooLarge { .. }) => Err(ScanError::StreamCarryExceeded { limit: STREAM_CARRY_BYTES }),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Scans the buffered window and emits the safe prefix (or all of it when `finish` is set).
     fn emit_ready(&mut self, finish: bool) -> Result<Vec<u8>, ScanError> {
         if self.buf.is_empty() {
             return Ok(Vec::new());
         }
-        let scan = self.scanner.scan(&self.buf)?;
+        let scan = self.scan_window(&self.buf)?;
         let findings = scan.report.findings();
         let local_committed = self.committed_abs.saturating_sub(self.base_abs);
         let mut candidate = if finish { self.buf.len() } else { self.buf.len().saturating_sub(WINDOW_TRAIL_BYTES) };
@@ -254,6 +285,9 @@ impl<'a> StreamScanner<'a> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod span;
 
 #[cfg(test)]
 mod splits;
