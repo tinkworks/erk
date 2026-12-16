@@ -97,7 +97,9 @@ jobs:
             echo "execve lines: $(grep -c ' execve(' "$RUNNER_TEMP/strace.txt" || true)"
             echo "deps lines: $(grep -c '/deps/' "$RUNNER_TEMP/strace.txt" || true)"
             grep ' execve(' "$RUNNER_TEMP/strace.txt" | head -n 3 || true
-            grep -m1 '/deps/' "$RUNNER_TEMP/strace.txt" || true
+            echo "deps execve lines: $(grep ' execve(' "$RUNNER_TEMP/strace.txt" | grep -c '/deps/' || true)"
+            grep ' execve(' "$RUNNER_TEMP/strace.txt" | grep -m3 '/deps/' || true
+            echo "--exact lines: $(grep -c -- '--exact' "$RUNNER_TEMP/strace.txt" || true)"
             tail -n 3 "$RUNNER_TEMP/strace.txt" || true
           fi
           { echo '### Run-time reads'; echo '```'; cat "$RUNNER_TEMP/report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
