@@ -16,6 +16,11 @@ exclude = ["tests/"]
 name = "erk"
 path = "src/main.rs"
 
+[features]
+default = []
+# Forward to erk-tot's model adapter so the CLI loads a pinned tot model from the environment.
+tot-classifier = ["dep:erk-tot", "erk-tot/model"]
+
 [lints]
 workspace = true
 
@@ -25,6 +30,7 @@ clap.workspace = true
 erk-core.workspace = true
 erk-scan.workspace = true
 erk-store.workspace = true
+erk-tot = { workspace = true, optional = true }
 serde_json.workspace = true
 tokio.workspace = true
 

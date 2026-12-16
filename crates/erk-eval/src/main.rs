@@ -4,15 +4,20 @@
 //!   Exit 1 when something got worse, or when the numbers differ and the baseline is stale.
 //! - `run`: print the numbers.
 //! - `update`: write the baseline.
+//! - `corpus --corpus PATH`: evaluate the materialized #23 corpus JSONL instead of the seed. With
+//!   the `tot-classifier` feature built and `ERK_CLASSIFIER_MODEL`/`ERK_CLASSIFIER_PIN` set, the
+//!   tot model is attached to entropy candidates; without them it runs the no-classifier baseline.
 
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use erk_eval::baseline::{Baseline, Verdict, compare};
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
-use erk_scan::builtin;
+use erk_eval::real_corpus::{evaluate_corpus, read_corpus, render_corpus};
+use erk_scan::{Classifier, DecisionPolicy, builtin};
 
 const SPECS: &str = "crates/erk-eval/corpus/seed.jsonl";
 const BASELINE: &str = "docs/evals-baseline.json";
@@ -21,8 +26,24 @@ const SEED: u64 = 0x6572_6b2d_6576_616c;
 
 enum Command {
     Check,
+    Corpus,
     Run,
     Update,
+}
+
+/// The optional tot classifier configured by the same environment variables as the CLI.
+fn configured_classifier() -> Result<Option<Arc<dyn Classifier>>, String> {
+    #[cfg(feature = "tot-classifier")]
+    {
+        erk_tot::load_from_env().map(|classifier| classifier.map(Arc::from)).map_err(|err| err.to_string())
+    }
+    #[cfg(not(feature = "tot-classifier"))]
+    {
+        if std::env::var_os("ERK_CLASSIFIER_MODEL").is_some() || std::env::var_os("ERK_CLASSIFIER_PIN").is_some() {
+            return Err("ERK_CLASSIFIER_MODEL/ERK_CLASSIFIER_PIN is set, but this build has no tot-classifier feature".to_owned());
+        }
+        Ok(None)
+    }
 }
 
 fn measure(root: &std::path::Path) -> Result<Results, String> {
@@ -35,15 +56,31 @@ fn measure(root: &std::path::Path) -> Result<Results, String> {
 fn run() -> Result<bool, String> {
     let mut command = Command::Check;
     let mut root = PathBuf::from(".");
+    let mut corpus = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "check" => command = Command::Check,
+            "corpus" => command = Command::Corpus,
             "run" => command = Command::Run,
             "update" => command = Command::Update,
             "--root" => root = args.next().ok_or("--root needs a directory")?.into(),
-            _ => return Err(format!("usage: erk-eval [check|run|update] [--root DIR] (got `{arg}`)")),
+            "--corpus" => corpus = Some(PathBuf::from(args.next().ok_or("--corpus needs a file")?)),
+            _ => return Err(format!("usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE (got `{arg}`)")),
         }
+    }
+    if let Command::Corpus = command {
+        let path = corpus.ok_or("corpus needs --corpus FILE")?;
+        let corpus = read_corpus(&path)?;
+        let classifier = configured_classifier()?;
+        let policy = DecisionPolicy::DEFAULT;
+        let results = evaluate_corpus(classifier.as_ref(), &corpus, policy).map_err(|err| err.to_string())?;
+        print!("{}", render_corpus(&results, classifier.as_ref(), policy));
+        println!("erk is a best effort, not a guarantee: these numbers describe a small synthetic corpus.");
+        return Ok(true);
+    }
+    if corpus.is_some() {
+        return Err("--corpus is only valid with corpus".to_owned());
     }
     let results = measure(&root)?;
     print!("{}", render(&results));
@@ -51,7 +88,7 @@ fn run() -> Result<bool, String> {
     let now = Baseline::from_results(&results);
     let path = root.join(BASELINE);
     match command {
-        Command::Run => Ok(true),
+        Command::Corpus | Command::Run => Ok(true),
         Command::Update => {
             fs::write(&path, now.to_json()).map_err(|e| format!("{BASELINE}: {e}"))?;
             println!("wrote {BASELINE}");

@@ -32,10 +32,36 @@ It finds secrets by:
 - Entropy: strings that look random.
 - Context: `key=value`, headers, URLs and connection strings.
 - Your own known secrets, matched by keyed hashes (HMAC over windows of text). erk keeps only the
-  hashes, never the secrets in clear. Later, small decision models from
-  [tinkworks/tot](https://github.com/tinkworks/tot) will help tell a secret from look-alike text.
+  hashes, never the secrets in clear.
+- Optional: a local tot classifier can gate `high-entropy` candidates when explicitly configured
+  in a build with the `tot-classifier` feature; no model ships and scanning without one is
+  unchanged (see [Optional tot classifier](#optional-tot-classifier)).
 
 ## Usage
+
+### Optional tot classifier
+
+No model ships and the default build has no classifier: without the variables below, `scan`,
+`redact` and `hook` behave exactly as before. To let a local
+[tot](https://github.com/tinkworks/tot) model gate only `high-entropy` candidates, build the CLI
+with the optional feature and set both variables:
+
+```console
+cargo build -p erk --features tot-classifier
+ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
+ERK_CLASSIFIER_PIN=sha256:<64 lowercase hex digits of tot's canonical model id> \
+erk scan input.txt
+```
+
+`ERK_CLASSIFIER_MODEL` is the model file path and `ERK_CLASSIFIER_PIN` is its tot model id
+(`sha256:` plus 64 lowercase hex digits from `tot_model::id_of`, not the raw file hash). Both or
+neither are required; a partial, invalid, unreadable or mismatched pair, or either set in a build
+without `tot-classifier`, exits 2 with a safe message and nothing on stdout. The model runs
+locally, only entropy candidates are gated (provider-format, context and known-secret hits are
+never), and `DecisionPolicy::DEFAULT` (keep at score 0.10, suppress below only with confidence at
+least 0.75) is provisional pending tot#13. See
+[docs/tot-classifier.md](docs/tot-classifier.md) for the API, failure semantics and #23 corpus
+measurements.
 
 ### Commands
 

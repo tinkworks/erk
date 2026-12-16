@@ -1,0 +1,31 @@
+[package]
+name = "erk-tot"
+description = "Optional adapter that attaches tot's secret classifier behind erk-scan's classifier seam."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[features]
+default = []
+# Compile the real tot model adapter and loader. Off by default: default builds of erk and the
+# workspace compile no tot-model dependency, and `load_from_env` returns `None` when no classifier
+# is configured or `FeatureDisabled` when one is.
+model = ["dep:tot-model"]
+
+[dependencies]
+erk-scan.workspace = true
+tot-model = { workspace = true, optional = true }
+
+[dev-dependencies]
+erk-testkit.workspace = true
+
+[lints]
+workspace = true

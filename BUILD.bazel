@@ -47,6 +47,7 @@ filegroup(
         "//crates/erk-scan:repo_files",
         "//crates/erk-store:repo_files",
         "//crates/erk-testkit:repo_files",
+        "//crates/erk-tot:repo_files",
     ],
     visibility = ["//visibility:public"],
 )

@@ -86,7 +86,7 @@ mod stream;
 pub use classifier::{
     CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution, Verdict, classify_decision,
 };
-pub use detect::{Detector, Hits, builtin};
+pub use detect::{Detector, Hits, builtin, builtin_with_classifier};
 pub use error::{Limits, ScanError};
 pub use known::{
     EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,

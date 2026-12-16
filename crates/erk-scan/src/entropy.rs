@@ -150,10 +150,6 @@ impl Entropy {
 
     /// Attaches a classifier and its policy; `Self::default()` and the other constructors build no
     /// classifier, so their output is unchanged.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the seam #27 defines; tests attach fake classifiers and #28 attaches the first model")
-    )]
     pub(crate) fn with_classifier(mut self, classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Self {
         self.classifier = Some(Arc::from(classifier));
         self.policy = policy;
@@ -210,6 +206,11 @@ impl Entropy {
 /// The entropy detector.
 pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
     vec![Box::new(Entropy::default())]
+}
+
+/// The entropy detector with `classifier` and `policy` attached.
+pub(crate) fn detectors_with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Vec<Box<dyn Detector>> {
+    vec![Box::new(Entropy::default().with_classifier(classifier, policy))]
 }
 
 impl Detector for Entropy {

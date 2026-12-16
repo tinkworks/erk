@@ -28,6 +28,7 @@ crate.from_cargo(
         "//crates/erk-scan:Cargo.toml",
         "//crates/erk-store:Cargo.toml",
         "//crates/erk-testkit:Cargo.toml",
+        "//crates/erk-tot:Cargo.toml",
     ],
 )
 use_repo(crate, "crates")

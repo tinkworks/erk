@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::classifier::{Classifier, DecisionPolicy};
 use crate::report::Kind;
 
 /// Where one detector reports what it found: an append-only list of byte ranges of the input.
@@ -135,5 +136,20 @@ pub fn builtin() -> Vec<Box<dyn Detector>> {
     let mut all = crate::formats::detectors();
     all.extend(crate::context::detectors());
     all.extend(crate::entropy::detectors());
+    all
+}
+
+/// The [`builtin`] detectors with `classifier` attached to the entropy detector only, and `policy`
+/// deciding when its decision suppresses a candidate.
+///
+/// Provider-format, context and known-secret detectors never receive a candidate and are never
+/// gated by the classifier. `Scanner::with_classifier` builds a scanner from this list under the
+/// default limits; call this directly to add more detectors (for example a known-secret matcher)
+/// via `Scanner::new` while keeping the classifier on entropy candidates. Errors, invalid
+/// decisions, low confidence and panics from the classifier keep the hit.
+pub fn builtin_with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Vec<Box<dyn Detector>> {
+    let mut all = crate::formats::detectors();
+    all.extend(crate::context::detectors());
+    all.extend(crate::entropy::detectors_with_classifier(classifier, policy));
     all
 }
