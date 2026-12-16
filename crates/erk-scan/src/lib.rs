@@ -77,6 +77,7 @@ mod digest;
 mod entropy;
 mod error;
 mod formats;
+pub mod hook;
 pub mod known;
 mod report;
 mod scan;

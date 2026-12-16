@@ -16,9 +16,9 @@ doctest = false
 [dependencies]
 ring.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tear-pbt.workspace = true
 
 [lints]

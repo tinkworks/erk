@@ -4,9 +4,12 @@ The parsers that read network input have coverage-guided fuzz targets (`cargo fu
 in `fuzz/`. A panic in one is a denial of service, and a fuzzer finds the inputs that hand-written
 and property tests miss.
 
-| Target          | Code                                            | Checks beyond "no panic"                         |
-|-----------------|-------------------------------------------------|--------------------------------------------------|
-| `cursor_decode` | `erk_core::paginator::decode`                    | a decoded cursor re-encodes to the same value    |
+| Target          | Code                                            | Checks beyond "no panic"                                                          |
+|-----------------|-------------------------------------------------|-----------------------------------------------------------------------------------|
+| `cursor_decode` | `erk_core::paginator::decode`                    | a decoded cursor re-encodes to the same value                                     |
+| `hook_json`     | `erk_scan::hook::process_hook_json`              | a decision is a JSON object with a decision field; errors start `erk: ` and are ASCII |
+| `scan_bytes`    | `erk_scan::Scanner::scan`                        | findings are non-empty ranges in order; placeholders reconstruct the output; redacting twice changes nothing |
+| `stream_chunks` | `erk_scan::StreamScanner` vs `Scanner::scan`     | arbitrary splits (including empty and oversized chunks) match the whole-input scan; buffered bytes stay within `STREAM_CARRY_BYTES` |
 
 `fuzz/` is its own workspace with its own `Cargo.lock`, on the nightly pinned in
 `fuzz/rust-toolchain.toml`; the main workspace and its CI never build it.
@@ -21,11 +24,14 @@ cargo fuzz run cursor_decode -- -max_total_time=60
 
 The first run installs the pinned nightly. A crash writes `fuzz/artifacts/<target>/crash-*` and
 prints the panic; replay it with `cargo fuzz run <target> fuzz/artifacts/<target>/crash-…`.
+For a longer local run, use the nightly duration and length limit, for example
+`cargo fuzz run stream_chunks -- -max_total_time=600 -max_len=4096`.
 
 The `Fuzz` workflow runs each target for 10 minutes every night on main, from the corpus the last
 run left (cached), and opens an issue per failing target with the input in base64 and the replay
-command. A PR that changes `fuzz/` or a fuzzed parser runs each target for 30 seconds. Run it by hand with another
-duration from the Actions tab (`seconds`).
+command. A PR that changes `fuzz/`, `.github/workflows/fuzz.yml`, `crates/erk-core/src/paginator.rs`
+or `crates/erk-scan/` runs each target for 30 seconds. Run it by hand with another duration from the
+Actions tab (`seconds`, default 600 = 10 minutes per target; for example `3600` for an hour).
 
 ## A crash
 
