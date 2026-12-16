@@ -1,4 +1,5 @@
-//! What a CI event runs, as `EVENT=<event> scripts/ci/changes.sh` decides it.
+//! What a CI event runs, as the CI changes step decides it from `ci-verdict.toml`
+//! (`scripts/ci/verdict.sh plan` and `kani`).
 //!
 //! A pull request (and only a pull request) runs what its changes need, and never Kani: installing
 //! it takes over a minute. Anything else runs everything. A push to main runs Kani for the crates
@@ -58,16 +59,16 @@ mod tests {
         assert_eq!(format!("rust={} kani={}", o.rust, o.kani.join(" ")), want, "{event}: {why}");
     }
 
-    /// The event table of changes.test.sh, in a throwaway repository whose only Kani crate is
-    /// `proved`.
+    /// The event table of the old changes.test.sh (and verdict.sh's kani), in a throwaway
+    /// repository whose only Kani crate is `proved`.
     #[test]
     fn what_each_event_runs() {
         let dir = Scratch::new("classify-events");
         let root: &Path = &dir;
         run(root, &["init", "-q"]);
         let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR");
-        let rules = std::fs::read_to_string(Path::new(&manifest_dir).join("../../ci/paths.txt")).expect("read the path rules");
-        write(&root.join(crate::rules::PATHS_TXT), &rules);
+        let rules = std::fs::read_to_string(Path::new(&manifest_dir).join("../../ci-verdict.toml")).expect("read the path rules");
+        write(&root.join(crate::rules::CONFIG_TOML), &rules);
         write(&root.join("crates/proved/src/lib.rs"), HARNESS);
         write(&root.join("apps/none/src/main.rs"), "fn main() {}\n");
         commit(root, "first");

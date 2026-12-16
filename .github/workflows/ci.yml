@@ -68,8 +68,9 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: runner.environment == 'self-hosted'
@@ -94,6 +95,11 @@ jobs:
           tool: ${{ steps.tools.outputs.list }}
       - if: runner.environment == 'github-hosted'
         run: scripts/ci/actionlint.sh
+      # The required `ci` check always reports: `ci-verdict workflows` checks ci.yml's triggers and
+      # that `ci` needs every job except the two deliberately left out (`--outside`): `attest` only
+      # reports, and `cache-prune` deletes superseded caches without judging the merge.
+      - name: Required check always reports
+        run: ci-verdict workflows --outside ci.yml:attest --outside ci.yml:cache-prune
       - name: Checks
         env:
           TLA: ${{ steps.changes.outputs.tla }}
@@ -152,8 +158,11 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: |
+          scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
+          scripts/ci/verdict.sh kani
         env:
           EVENT: ${{ github.event_name }}
       - if: runner.environment == 'self-hosted' && steps.changes.outputs.rust == 'true'
@@ -240,8 +249,9 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: runner.environment == 'self-hosted' && steps.changes.outputs.rust == 'true'
@@ -301,8 +311,9 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: steps.changes.outputs.rust == 'true'
@@ -376,7 +387,8 @@ jobs:
   # Pre-push attestations (docs/attest.md): verifies the gate's signed statement for the PR head
   # (refs/attest/<sha>) against the base's signer allowlist and the gate's plan for this change, and
   # says in the summary whether it was verified, absent, not eligible or rejected. Red only on a
-  # rejection. Informational for now: `ci` doesn't need it and no job is skipped on its account.
+  # rejection. Informational for now: `ci` doesn't need it (`--outside ci.yml:attest` in `static`'s
+  # `ci-verdict workflows` check) and no job is skipped on its account.
   # Forks get no attested path.
   attest:
     if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
@@ -432,8 +444,9 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: runner.environment == 'self-hosted' && steps.changes.outputs.rust == 'true'
@@ -466,7 +479,7 @@ jobs:
       # (erk_testkit::Scratch removes each on drop, panics included) or a process in its session
       # (one a test orphaned, which nextest's leak-timeout can't see once it lets go of the output).
       # The e2e release-script tests, the slowest, run on a pull request only when something they
-      # read changed (`release` in scripts/ci/changes.sh); main runs them all. A new one takes a
+      # read changed (`release` in ci-verdict.toml); main runs them all. A new one takes a
       # name this filter matches (apps/erk/tests/e2e.rs says which).
       - if: steps.changes.outputs.rust == 'true'
         run: |
@@ -527,8 +540,9 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: steps.changes.outputs.rust == 'true'
@@ -571,8 +585,9 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
+      - uses: tinkworks/ci-verdict@e20a6ec89a4b4340ef1ef989ac85fca707cb6fb8 # v0.4.3
       - id: changes
-        run: scripts/ci/changes.sh
+        run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
           EVENT: ${{ github.event_name }}
       - if: steps.changes.outputs.rust == 'true'
@@ -592,7 +607,8 @@ jobs:
 
   # After a main push saved its workspace entries (lint, cross, test): the copies they supersede go now,
   # not at the daily Audit, so one entry per job and push doesn't fill the 10 GB cache in a busy
-  # day (scripts/ci/ci-setup.sh prune --caches --delete, docs/ci.md "Caches"). Not in `ci`'s needs: a failed prune
+  # day (scripts/ci/ci-setup.sh prune --caches --delete, docs/ci.md "Caches"). Not in `ci`'s needs
+  # (`--outside ci.yml:cache-prune` in `static`'s `ci-verdict workflows` check): a failed prune
   # doesn't judge the merge; the Audit sweep and budget check still run daily.
   cache-prune:
     if: always() && github.event_name == 'push' && (needs.lint.result == 'success' || needs.cross.result == 'success' || needs.test.result == 'success')

@@ -105,43 +105,65 @@ changed_files() {
     return 0
   fi
   {
-    # As changes.sh lists them: a rename at its old path too, and names unquoted.
+    # A rename at its old path too, and names unquoted (as ci-verdict's diff reads them).
     git -c core.quotePath=false diff --name-only --no-renames "$mb" HEAD
     git -c core.quotePath=false diff --name-only --no-renames HEAD
     git -c core.quotePath=false ls-files --others --exclude-standard
   } | sort -u
 }
 
+# Whether the changed paths on stdin need CI's `rust` check: prints the `NAME=true|false` lines
+# scripts/ci/verdict.sh gives for the local checks, or exits non-zero (its reasons on stderr) when
+# ci-verdict can't tell. PREPUSH_DIR's verdict.sh is the same wrapper CI runs.
+verdict_plan() {
+  local err rc=0 out
+  err="$(mktemp)"
+  out=$(cat | "$PREPUSH_DIR/ci/verdict.sh" plan --paths - \
+    --check rust --check cargo --check deny --check types --check desktop --check web \
+    --check unsafe --check prepush 2>"$err") || rc=$?
+  if ((rc)); then
+    sed 's/^/prepush: /' "$err" >&2
+  fi
+  rm -f "$err"
+  ((rc == 0)) || return "$rc"
+  printf '%s\n' "$out"
+}
+
 # The steps to run, one per line, for MODE (normal|quick|all) and the changed paths on stdin. Which
-# path needs which check is in ci/paths.txt, which changes.sh reads (`--needs`).
+# path needs which check is in ci-verdict.toml, which scripts/ci/verdict.sh reads.
 # shellcheck disable=SC2034 # stripping a component (docs/strip.md) removes its flag's only reader
 plan_steps() {
-  local mode="$1" path needs check any=0 rust=0 desktop=0 unsafe=0 deny=0 types=0 web=0 self=0 test=0 all=0 steps step out
-  # Read the answer whole first: a process substitution would drop changes.sh's exit status. If it
-  # can't answer (ci/paths.txt missing or broken), check everything rather than nothing.
-  if ! out=$("$PREPUSH_DIR/ci/changes.sh" --needs); then
-    echo "prepush: scripts/ci/changes.sh --needs failed; checking everything" >&2
-    all=1
-  fi
-  while IFS=$'\t' read -r path needs; do
+  local mode="$1" path paths check value any=0 rust=0 desktop=0 unsafe=0 deny=0 types=0 web=0 self=0 test=0 all=0 steps step out
+  paths="$(cat)"
+  if [[ -n "${paths//$'\n'/}" ]]; then
+    any=1
     # No merge-base: changed_files says "*".
-    [[ "$path" == "*" ]] && all=1
-    [[ -n "$path" ]] && any=1
-    for check in $needs; do
-      case "$check" in
-        # Tests read files outside the crates too (README.md, AGENTS.md, scripts/): run them for
-        # every change CI runs them for.
-        rust) test=1 ;;
-        cargo) rust=1 ;;
-        deny) deny=1 ;;
-        types) types=1 ;;
-        desktop) desktop=1 ;;
-        web) web=1 ;;
-        unsafe) unsafe=1 ;;
-        prepush) self=1 ;;
-      esac
-    done
-  done <<<"$out"
+    if grep -qxF '*' <<<"$paths"; then
+      all=1
+    # Read the answer whole first: a process substitution would drop verdict.sh's exit status. If
+    # it can't answer (ci-verdict.toml missing or broken, a file without a rule), check everything
+    # rather than nothing.
+    elif ! out=$(printf '%s\n' "$paths" | verdict_plan); then
+      echo "prepush: scripts/ci/verdict.sh plan failed; checking everything" >&2
+      all=1
+    else
+      while IFS='=' read -r check value; do
+        [[ "$value" == true ]] || continue
+        case "$check" in
+          # Tests read files outside the crates too (README.md, AGENTS.md, scripts/): run them for
+          # every change CI runs them for.
+          rust) test=1 ;;
+          cargo) rust=1 ;;
+          deny) deny=1 ;;
+          types) types=1 ;;
+          desktop) desktop=1 ;;
+          web) web=1 ;;
+          unsafe) unsafe=1 ;;
+          prepush) self=1 ;;
+        esac
+      done <<<"$out"
+    fi
+  fi
   [[ "$mode" == all ]] && all=1
   steps="$ALL_STEPS"
   [[ "$mode" == quick ]] && steps="$QUICK_STEPS"

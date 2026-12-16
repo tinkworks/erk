@@ -27,6 +27,48 @@ expect_plan() {
   [[ "$got" == "$want" ]] || fail "plan $*: want [$want], got [$got]"
 }
 
+# The fake ci-verdict: answers plan --paths - --check ... for the paths in these tests; a path no
+# rule covers (no-rule.txt) exits 2, which plans everything. CI_VERDICT makes scripts/ci/verdict.sh
+# use it: no download, no network.
+fake_verdict_dir="$(mktemp -d)"
+fake_verdict="$fake_verdict_dir/ci-verdict"
+trap 'rm -rf "$fake_verdict_dir"' EXIT
+cat >"$fake_verdict" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+paths="$(cat)"
+if grep -qxF 'no-rule.txt' <<<"$paths"; then
+  echo "ci-verdict: the config is strict and 1 file has no rule: no-rule.txt" >&2
+  exit 2
+fi
+check_value() {
+  local name=$1 val=false
+  case "$name" in
+    rust)
+      if grep -qE '^(README\.md|docs/benchmarks\.md|\.github/workflows/release\.yml|CONTRIBUTING\.md)$' <<<"$paths" ||
+        grep -qE '^(crates|apps)/' <<<"$paths" || grep -qx 'deny.toml' <<<"$paths"; then val=true; fi ;;
+    cargo)
+      if grep -qE '^(crates|apps)/' <<<"$paths" ||
+        grep -qE '^(Cargo\.toml|Cargo\.lock)$' <<<"$paths"; then val=true; fi ;;
+    deny)
+      if grep -qx 'deny.toml' <<<"$paths" || grep -qE '^(Cargo\.toml|Cargo\.lock)$' <<<"$paths" ||
+        grep -qE '^(crates|apps)/.*/Cargo\.toml$' <<<"$paths"; then val=true; fi ;;
+    unsafe) grep -qE '^(repo-rules\.toml|scripts/check-unsafe\.sh)$' <<<"$paths" && val=true ;;
+    prepush) grep -qE '^(scripts/prepush\.sh|\.githooks/)' <<<"$paths" && val=true ;;
+  esac
+  echo "$name=$val"
+}
+while (($#)); do
+  if [[ "$1" == --check ]]; then
+    shift
+    check_value "$1"
+  fi
+  shift
+done
+EOF
+chmod +x "$fake_verdict"
+export CI_VERDICT="$fake_verdict"
+
 # Prose plans nothing, or the tests when a test reads the file.
 expect_plan "" normal ""
 # repo-rules reads any file, so a change to prose still plans it.
@@ -61,15 +103,16 @@ out="$(PATH="$intel:$PATH" step_missing unsafe)"
 rm -rf "$intel"
 [[ "$out" == *"no prebuilt binary"* || "$out" == *"needs python"* ]] || fail "unsafe isn't skipped on an Intel Mac: $out"
 
-# When changes.sh can't answer (ci/paths.txt missing or broken), the plan is everything, never
-# nothing.
+# When ci-verdict can't answer (a file without a rule, or a broken verdict.sh), the plan is
+# everything, never nothing.
+expect_plan "$ALL_STEPS" normal no-rule.txt 2>/dev/null
 broken=$(mktemp -d)
 mkdir "$broken/ci"
-printf '#!/bin/sh\necho "changes.sh: no ci/paths.txt" >&2\nexit 1\n' >"$broken/ci/changes.sh"
-chmod +x "$broken/ci/changes.sh"
+printf '#!/bin/sh\necho "verdict.sh: no ci-verdict.toml" >&2\nexit 1\n' >"$broken/ci/verdict.sh"
+chmod +x "$broken/ci/verdict.sh"
 got="$(PREPUSH_DIR="$broken" plan normal crates/erk-core/src/lib.rs 2>/dev/null)"
 rm -rf "$broken"
-[[ "$got" == "$(echo "$ALL_STEPS" | tr '\n' ' ' | sed 's/ $//')" ]] || fail "a failing changes.sh plans [$got], not every step"
+[[ "$got" == "$(echo "$ALL_STEPS" | tr '\n' ' ' | sed 's/ $//')" ]] || fail "a failing verdict.sh plans [$got], not every step"
 
 # The gate tests itself when it changes.
 expect_plan "script-tests repo-rules" normal scripts/prepush.sh
@@ -178,7 +221,7 @@ scratch_git_env() {
     GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@example.invalid
 }
 attest_repo="$(mktemp -d "${TMPDIR:-/tmp}/erk-test-attest.XXXXXX")"
-trap 'rm -rf "$attest_repo"' EXIT
+trap 'rm -rf "$attest_repo" "$fake_verdict_dir"' EXIT
 out="$(
   set -e
   scratch_git_env

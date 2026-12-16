@@ -36,7 +36,8 @@ Time the examples here and put the result in [benchmarks.md](benchmarks.md).
 ## Placement
 
 No check gets a per-PR job of its own. Each is a step inside a job that already runs, gated on the
-paths it checks (`scripts/ci/changes.sh` prints `tla`, `loom` and `kani` beside `rust`), and the
+paths it checks (`scripts/ci/verdict.sh` plans `tla` and `loom` beside `rust`, and `kani` prints
+the harness crates), and the
 slow configurations run in the nightly `Properties` workflow's `formal` job:
 
 | Check | Step in | Runs on a PR when | Pushes to main | Nightly (`properties.yml`) |
@@ -52,7 +53,7 @@ scripts/verify.sh tla                # TLC on each <Spec>.cfg (needs java; fetch
 scripts/verify.sh tla-all            # every config, liveness included
 scripts/verify.sh loom               # each crate's loom_tests, under --cfg loom
 scripts/verify.sh kani [crate...]    # Kani harnesses (default: every crate with one)
-git diff --name-only --no-renames origin/main... | scripts/ci/changes.sh --stdin   # which of them it touches (a PR runs no Kani)
+git diff --name-only --no-renames origin/main... | scripts/ci/verdict.sh plan --paths - --check rust --check tla --check loom   # which of them it touches
 ```
 
 There is no pre-push hook in this repository yet; run the line for what you changed.
@@ -161,7 +162,7 @@ java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -config target/StreamingCarry.toosma
 ```
 
 TLC reports `Invariant NoPlainSecretByte is violated`. `docs/verification/*` already maps to `tla`
-in `ci/paths.txt`, so the spec needs no extra path rule.
+in `ci-verdict.toml`, so the spec needs no extra path rule.
 
 ## loom: lock-free protocols
 

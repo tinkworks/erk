@@ -1,0 +1,247 @@
+# Which CI checks a change needs, for ci-verdict (https://github.com/tinkworks/ci-verdict):
+# `scripts/ci/verdict.sh` runs it as the first step of each CI job, and `scripts/prepush.sh` and
+# `crates/erk-classify` read the same rules.
+#
+# In a glob, `*` stops at `/` and `**` spans; a pattern adds its check and never takes one away.
+# Every tracked path must match a rule: `strict = true` refuses a file that no pattern covers
+# (a change to this file runs every check).
+#
+# The checks:
+#   rust     CI's Rust jobs (lint, cross, test, eval); locally, the tests. Tests read README.md,
+#            AGENTS.md, CONTRIBUTING.md, docs/benchmarks.md and every Cargo.toml (e2e's license
+#            test); the eval reads the corpus, docs/evals-baseline.json, SECURITY.md and every
+#            docs/**/*.md.
+#   release  the e2e release-script tests (publish, set-version, changelog, release, preflight):
+#            the scripts, the manifests they copy, the tests and their support, the CI wiring that
+#            skips them. They build no workspace code, so a change to the crates alone skips them.
+#   tla      TLC on the TLA+ safety configs (docs/verification.md)
+#   loom     the loom model tests (paths or contents naming `cfg(loom)`)
+#   kani     the crates' Kani harnesses: every harness crate when the tool or runner changed,
+#            one crate's when a source file under its `src/` changed
+#   cargo    locally: fmt, clippy, doc, shear and the tests
+#   deny     locally: the dependency policy (and shear)
+#   types    locally: whether the generated TypeScript types are current
+#   desktop  locally: fmt, clippy and the tests of the second workspace, and unsafe
+#   web      locally: the web checks (no web/ tree in this repository today)
+#   unsafe   locally: the unsafe-boundary check
+#   prepush  locally: the gate's own tests
+strict = true
+
+# Jobs that read workflow files themselves, so a change to one is always an input of theirs:
+# `static` lints them (actionlint, zizmor, `ci-verdict workflows`) and `test`'s e2e tests read
+# `.github/workflows/ci.yml`.
+workflow_readers = ["static", "test"]
+
+# Paths known to need no check beyond the checks that name them too (a path in both runs the
+# check; `nothing` only completes the strict coverage).
+nothing = [
+    ".bazel*", # strip:bazel
+    ".claude/**",
+    ".editorconfig",
+    ".github/**",
+    ".shellcheckrc",
+    "*.md",
+    "LICENSE*",
+    "_typos.toml",
+    "bacon.toml",
+    "bazel/**", # strip:bazel
+    "changelog.d/**",
+    "ci/Dockerfile",
+    "ci/vm/**",
+    "docs/**",
+    "fuzz/**", # strip:fuzz
+    "Makefile",
+    "scripts/**",
+]
+
+# The CI wiring and the formal checks' runner.
+[check.rust]
+paths = [
+    ".cargo/**",
+    ".config/nextest.toml",
+    ".devcontainer/**",
+    ".dockerignore",
+    ".gitattributes",
+    ".github/actions/**",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    ".gitignore",
+    ".template.toml",
+    "**/Cargo.toml",
+    "AGENTS.md",
+    "apps/**",
+    "BUILD.bazel", # strip:bazel
+    "ci/attest-signers.txt",
+    "ci/runtime-reads.txt",
+    "ci/tools.sha256",
+    "ci/tools.txt",
+    "clippy.toml",
+    "CONTRIBUTING.md",
+    "Cargo.lock",
+    "Cargo.toml",
+    "corpus/**",
+    "crates/**",
+    "deny.toml",
+    "docs/*.md",
+    "docs/benchmarks.md",
+    "docs/evals-baseline.json",
+    "docs/report.schema.json",
+    "docs/verification/*.md",
+    "MODULE.bazel", # strip:bazel
+    "README.md",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "SECURITY.md",
+    "scripts/ci/actionlint.sh",
+    "scripts/ci/ci-setup.sh",
+    "scripts/ci/flaky.sh",
+    "scripts/ci/pinned-binary.sh",
+    "scripts/ci/stale-base.py",
+    "scripts/ci/tools.sh",
+    "scripts/ci/verdict.sh",
+    "scripts/ci/vm-tools.sh",
+    "scripts/cloud-env-setup.sh",
+    "scripts/corpus.py",
+    "scripts/cross-clippy.sh",
+    "scripts/leak-check.sh",
+    "scripts/release/**",
+    "scripts/stub-cc.sh",
+    "scripts/verify.sh",
+    "tools/**",
+]
+
+# The e2e release-script tests' inputs.
+[check.release]
+paths = [
+    "**/Cargo.toml",
+    ".config/nextest.toml",
+    ".github/workflows/ci.yml",
+    ".github/workflows/release.yml",
+    "apps/erk/tests/**",
+    "Cargo.lock",
+    "Cargo.toml",
+    "ci/tools.txt",
+    "crates/erk-testkit/**",
+    "rust-toolchain.toml",
+    "scripts/ci/verdict.sh",
+    "scripts/leak-check.sh",
+    "scripts/release/**",
+]
+
+# TLC on the TLA+ safety configs.
+[check.tla]
+paths = [
+    ".github/workflows/ci.yml",
+    "ci/tools.sha256",
+    "ci/tools.txt",
+    "docs/verification/**",
+    "scripts/verify.sh",
+]
+
+# The loom model tests. A path names each file with `cfg(loom)` tests and its crate's manifest;
+# `contains` also reruns loom when any changed file's contents name one of these substrings. The
+# content check is not gated by path, so a doc or script holding `cfg(loom)` in a code block
+# reruns loom too (safe: it only runs the test); the substrings cover the `cfg(all(loom, …))` and
+# `cfg(all(test, loom))` forms the old grep matched.
+[check.loom]
+paths = [
+    ".github/workflows/ci.yml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "ci/tools.txt",
+    "scripts/verify.sh",
+]
+contains = [
+    "cfg(loom)",
+    "cfg(all(loom",
+    "cfg(any(loom",
+    "cfg(not(loom",
+    "cfg(not(all(loom",
+    "cfg(all(test, loom",
+    "[target.'cfg(loom)'.dev-dependencies]",
+]
+
+# The crates with Kani harnesses: the stable name `ci-verdict kani` prints as `kani=<crates>`.
+[check.kani]
+kani = true
+paths = [
+    ".github/workflows/ci.yml",
+    "ci/tools.txt",
+    "scripts/verify.sh",
+]
+
+# Manifests and every source file of the workspace's code.
+[check.cargo]
+paths = [
+    ".cargo/**",
+    ".claude/**/*.rs",
+    ".config/nextest.toml",
+    "*.rs",
+    "apps/**",
+    "clippy.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/**",
+    "fuzz/**/*.rs", # strip:fuzz
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+    "tools/**/*.rs",
+]
+
+# The dependency policy (`deny.toml` and the manifests that produce Cargo.lock).
+[check.deny]
+paths = [
+    "apps/**/Cargo.toml",
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/**/Cargo.toml",
+    "deny.toml",
+]
+
+# What `make types` is generated from.
+[check.types]
+paths = [
+    "Cargo.lock",
+    "Cargo.toml",
+    "crates/erk-core/**",
+]
+
+# The second workspace (desktop) checks.
+[check.desktop]
+paths = [
+    "clippy.toml",
+    "rust-toolchain.toml",
+    "rustfmt.toml",
+]
+
+# The web checks: kept for a re-added web/ tree; none in this repository today.
+[check.web]
+paths = ["web/**"]
+
+# The unsafe-boundary check.
+[check.unsafe]
+paths = [
+    "repo-rules.toml",
+    "scripts/check-unsafe.sh",
+]
+
+# The gate's own tests and hook.
+[check.prepush]
+paths = [
+    ".githooks/**",
+    "scripts/install-hooks.sh",
+    "scripts/prepush.sh",
+    "scripts/prepush.test.sh",
+]
+
+# Jobs `ci-verdict explain` may rerun, and the job-level `env:` its workflow may set (the old
+# REPLAYABLE table): `static` copies none and ignores EVENT and TLA; `test` copies
+# PBT_FAILURE_DIR and PBT_SEED and ignores EVENT and RELEASE.
+[[replay]]
+job = "ci/static"
+ignore = ["EVENT", "TLA"]
+
+[[replay]]
+job = "ci/test"
+copy = ["PBT_FAILURE_DIR", "PBT_SEED"]
+ignore = ["EVENT", "RELEASE"]
