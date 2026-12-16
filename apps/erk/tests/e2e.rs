@@ -2284,6 +2284,44 @@ fn decode_json_string(literal: &str) -> Vec<u8> {
     out
 }
 
+/// The #23 corpus negatives that are entropy false positives on purpose (#98, #28): realistic
+/// random-looking non-secrets the entropy detector flags. The corpus test asserts each is flagged
+/// and no other negative is.
+const ENTROPY_FP_SLICES: &[&str] = &[
+    "config-deploy-nonce",
+    "config-etag",
+    "config-font-embed",
+    "diff-react-data-id",
+    "log-csp-nonce",
+    "log-minified-bundle",
+    "log-prometheus-scrape",
+    "log-x-request-id",
+    "transcript-cache-key-restore",
+    "transcript-publishable-key-snippet",
+];
+
+/// Negatives are clean except the documented entropy false-positive slices, whose whole point is
+/// to let the tot classifier's false-positive cut be measured (#98, #28). Each listed id must
+/// still produce at least one high-entropy finding; any other negative must produce none.
+fn check_negative_findings(negatives: &[(String, Vec<u8>)]) {
+    let mut flagged = Vec::new();
+    for (id, body) in negatives {
+        let scan = erk_scan::Scanner::default().scan(body).unwrap_or_else(|e| panic!("{id}: {e}"));
+        let kinds: Vec<&str> = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+        if ENTROPY_FP_SLICES.contains(&id.as_str()) {
+            assert!(kinds.contains(&"high-entropy"), "{id} should stay an entropy false positive: {kinds:?}");
+            assert!(kinds.iter().all(|k| *k == "high-entropy"), "{id} should only be an entropy hit: {kinds:?}");
+            flagged.push(id.as_str());
+        } else {
+            assert!(kinds.is_empty(), "{id} is a clean negative but the scanner found {kinds:?}");
+        }
+    }
+    flagged.sort_unstable();
+    let mut expected = ENTROPY_FP_SLICES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(flagged, expected, "every documented entropy false-positive slice is flagged, and only those");
+}
+
 #[test]
 #[cfg(unix)]
 fn corpus_generates_checks_sizes_and_scans_as_expected() {
@@ -2309,6 +2347,7 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     let mut counts = std::collections::BTreeMap::<String, (usize, usize, usize)>::new();
     let mut secret_kinds = std::collections::BTreeMap::<String, usize>::new();
     let mut scans = String::new();
+    let mut negatives: Vec<(String, Vec<u8>)> = Vec::new();
     let mut secret_total = 0usize;
     let mut total_not = 0usize;
     let mut total_bytes = 0usize;
@@ -2331,8 +2370,13 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
         }
         entry.2 += body.len();
         total_bytes += body.len();
-        scans.push_str(&String::from_utf8(body).expect("corpus text is UTF-8"));
-        scans.push_str("\n\n");
+        if label == "secret" {
+            scans.push_str(&String::from_utf8(body).expect("corpus text is UTF-8"));
+            scans.push_str("\n\n");
+        } else {
+            let id = corpus_meta_str(meta, "id").expect("id").to_owned();
+            negatives.push((id, body));
+        }
     }
     for kind in ["transcript", "diff", "log", "config"] {
         let (secret, not_secret, bytes) = counts.get(kind).copied().unwrap_or_else(|| panic!("no {kind} items"));
@@ -2347,14 +2391,16 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     let texts = dir.join("texts.txt");
     std::fs::write(&texts, &scans).expect("write decoded corpus texts");
     let (code, out, err) = run_erk(&["scan", "--json", texts.to_str().expect("utf-8 path")], b"");
-    assert_eq!(code, Some(1), "scan decoded corpus: {}", String::from_utf8_lossy(&err));
+    assert_eq!(code, Some(1), "scan decoded positives: {}", String::from_utf8_lossy(&err));
     let json = String::from_utf8_lossy(&out).into_owned();
     assert!(json.contains(&format!("\"count\":{secret_total}")), "scan count: {json}");
-    assert_eq!(json.matches("\"kind\":\"").count(), secret_total, "one finding per positive, none for negatives: {json}");
+    assert_eq!(json.matches("\"kind\":\"").count(), secret_total, "one finding per positive: {json}");
     for (kind, want) in &secret_kinds {
         let got = json.matches(&format!("\"kind\":\"{kind}\"")).count();
         assert_eq!(got, *want, "{kind} findings in {json}");
     }
+
+    check_negative_findings(&negatives);
 
     let corrupted = dir.join("corrupted.jsonl");
     let mut bytes = text.clone().into_bytes();

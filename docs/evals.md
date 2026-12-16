@@ -54,9 +54,10 @@ formats, not that erk finds secrets in real text.
 
 ### #23 corpus with the tot classifier
 
-Measured 2026-12-15 on host `BigLakeTechLLC.lan` (Apple M3 Max, 128 GB, arm64, macOS 26.6.2),
+Measured 2026-12-16 on host `BigLakeTechLLC.lan` (Apple M3 Max, 128 GB, arm64, macOS 26.6.2),
 with the corpus materialized at run time by `python3 scripts/corpus.py generate FILE` (not
-committed): 64 items, 32 secret and 32 not-secret (8,569 bytes of negatives). Model
+committed): 74 items, 32 secret and 42 not-secret (10,351 bytes of negatives; ten negatives are
+entropy false-positive slices added in #98). Model
 `tot/models/secret.json` from tinkworks/tot tag v0.1.0: raw SHA-256
 `a9aa5c4d4d828bbc6f448a80f5ba06a9c313050e068e68bfccb5eb466a8f2553`, tot model id/pin
 `sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de`; policy
@@ -78,20 +79,25 @@ ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c6
 
 | Run | Policy | Entropy positives found (recall) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| before (no model) | none | 3/3 (100.0%) | 3/3 (100.0%) | 32/32 (100.0%) | 32/32 (100.0%) | 0 in 32 | 0.00 |
-| after (tot model) | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
-| after (tot model) | margin threshold -1.0 | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
-| after (tot model) | margin threshold 0.0 | 0/3 (0.0%) | n/a | 29/32 (90.6%) | 29/29 (100.0%) | 0 in 32 | 0.00 |
+| before (no model) | none | 3/3 (100.0%) | 13/13 (23.1%) | 32/32 (100.0%) | 32/32 (76.2%) | 10 in 42 | 1013.02 |
+| after (tot model) | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 1/3 (33.3%) | 10/10 (10.0%) | 30/32 (93.8%) | 30/30 (76.9%) | 9 in 42 | 911.72 |
+| after (tot model) | margin threshold -1.0 | 1/3 (33.3%) | 8/8 (12.5%) | 30/32 (93.8%) | 30/30 (81.1%) | 7 in 42 | 709.11 |
+| after (tot model) | margin threshold 0.0 | 0/3 (0.0%) | n/a | 29/32 (90.6%) | 29/29 (85.3%) | 5 in 42 | 506.51 |
 
-The corpus is synthetic and small, and its negatives trigger no `high-entropy` findings before the
-classifier, so there is no false-positive reduction to show here; the model suppresses 2 of the 3
-labeled entropy secrets at the provisional policy and at margin threshold -1.0, and all 3 at
-margin threshold 0.0. The corpus therefore cannot demonstrate a false-positive win for the
-classifier: tot is asked for #23 corpus slices that contain realistic entropy false positives (or
-this limitation is recorded as the reason the eval cannot decide a win). The CLI wiring stays
-opt-in behind the feature and explicit environment configuration, the default no-model behavior
-and baseline are unchanged, and the operating point remains open in tot#13. `make eval` continues
-to compare the seed baseline above.
+Runtime overhead of the classifier on this corpus, measured 2026-12-16 on the same host with a
+release build (`cargo build --release -p erk --features tot-classifier`): scanning the materialized
+corpus texts repeated 100 times (1,917,600 bytes) with `erk scan FILE`, median of 5 runs, took
+3.60 s without a model and 3.55 s with the pinned model and provisional policy - within
+run-to-run noise (runs spread about ±0.3 s), so no overhead is measurable at this scale.
+
+The corpus is synthetic and small. After #98 added ten entropy false-positive slices, its
+negatives produce 10 `high-entropy` findings before the classifier, and the model cuts that to 9
+at the provisional policy, 7 at margin threshold -1.0 and 5 at margin threshold 0.0, while
+suppressing 2 of the 3 labeled entropy secrets at the first two and all 3 at 0.0. The trade is
+still poor (a small false-positive cut for a large recall loss), so it does not justify enabling
+the model: the CLI wiring stays opt-in behind the feature and explicit environment configuration,
+the default no-model behavior and baseline are unchanged, and the operating point remains open in
+tot#13. `make eval` continues to compare the seed baseline above.
 
 A spec line is JSON: `kind` (the detector's kind name), `prefix`, `alphabet` (`alnum`, `hex`,
 `upper-alnum`, `url-safe`), `len` (random characters after the prefix), `count`, and `context`
