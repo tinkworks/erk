@@ -4,9 +4,12 @@
 //!   Exit 1 when something got worse, or when the numbers differ and the baseline is stale.
 //! - `run`: print the numbers.
 //! - `update`: write the baseline.
-//! - `corpus --corpus PATH`: evaluate the materialized #23 corpus JSONL instead of the seed. With
-//!   the `tot-classifier` feature built and `ERK_CLASSIFIER_MODEL`/`ERK_CLASSIFIER_PIN` set, the
-//!   tot model is attached to entropy candidates; without them it runs the no-classifier baseline.
+//! - `corpus --corpus PATH [--margin-threshold M]`: evaluate the materialized #23 corpus JSONL
+//!   instead of the seed. With the `tot-classifier` feature built and
+//!   `ERK_CLASSIFIER_MODEL`/`ERK_CLASSIFIER_PIN` set, the tot model is attached to entropy
+//!   candidates; without them it runs the no-classifier baseline. `--margin-threshold M` replaces
+//!   `DecisionPolicy::DEFAULT` with the policy equivalent to tot's operating margin threshold
+//!   (keep when `score >= logistic(M)`, no confidence floor).
 
 use std::fs;
 use std::path::PathBuf;
@@ -16,7 +19,7 @@ use std::sync::Arc;
 use erk_eval::baseline::{Baseline, Verdict, compare};
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
-use erk_eval::real_corpus::{evaluate_corpus, read_corpus, render_corpus};
+use erk_eval::real_corpus::{decision_policy_for_margin, evaluate_corpus, read_corpus, render_corpus};
 use erk_scan::{Classifier, DecisionPolicy, builtin};
 
 const SPECS: &str = "crates/erk-eval/corpus/seed.jsonl";
@@ -57,6 +60,7 @@ fn run() -> Result<bool, String> {
     let mut command = Command::Check;
     let mut root = PathBuf::from(".");
     let mut corpus = None;
+    let mut margin_threshold = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -66,21 +70,39 @@ fn run() -> Result<bool, String> {
             "update" => command = Command::Update,
             "--root" => root = args.next().ok_or("--root needs a directory")?.into(),
             "--corpus" => corpus = Some(PathBuf::from(args.next().ok_or("--corpus needs a file")?)),
-            _ => return Err(format!("usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE (got `{arg}`)")),
+            "--margin-threshold" => {
+                let raw = args.next().ok_or("--margin-threshold needs a number")?;
+                let value: f64 = raw.parse().map_err(|_| format!("--margin-threshold needs a finite number, got `{raw}`"))?;
+                if !value.is_finite() {
+                    return Err(format!("--margin-threshold needs a finite number, got `{raw}`"));
+                }
+                margin_threshold = Some(value);
+            }
+            _ => {
+                return Err(format!(
+                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] (got `{arg}`)"
+                ));
+            }
         }
     }
     if let Command::Corpus = command {
         let path = corpus.ok_or("corpus needs --corpus FILE")?;
         let corpus = read_corpus(&path)?;
         let classifier = configured_classifier()?;
-        let policy = DecisionPolicy::DEFAULT;
+        let policy = match margin_threshold {
+            Some(threshold) => decision_policy_for_margin(threshold)?,
+            None => DecisionPolicy::DEFAULT,
+        };
         let results = evaluate_corpus(classifier.as_ref(), &corpus, policy).map_err(|err| err.to_string())?;
-        print!("{}", render_corpus(&results, classifier.as_ref(), policy));
+        print!("{}", render_corpus(&results, classifier.as_ref(), policy, margin_threshold));
         println!("erk is a best effort, not a guarantee: these numbers describe a small synthetic corpus.");
         return Ok(true);
     }
     if corpus.is_some() {
         return Err("--corpus is only valid with corpus".to_owned());
+    }
+    if margin_threshold.is_some() {
+        return Err("--margin-threshold is only valid with corpus".to_owned());
     }
     let results = measure(&root)?;
     print!("{}", render(&results));
