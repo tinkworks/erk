@@ -7,10 +7,10 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines, `--diff`
 for unified diffs and `--log` for line-oriented logs) and `hook` commands (including matching
 enrolled known secrets), and the `known` store commands below work, and the library streams input
-with a bounded carry buffer. Release tooling exists (`make release VERSION=X.Y.Z`), but no release
-has been cut yet. Crates.io publishing of the public library crates is approved in principle; the
-first publish is an owner step at the next release (see
-[docs/versioning.md](docs/versioning.md)). The public library contract is in
+with a bounded carry buffer. Releases are cut with `make release VERSION=X.Y.Z`. The public
+library crates (`erk-scan` and `erk-store`) are opted in to crates.io publishing; the first
+publish is an owner step at release time (see [docs/versioning.md](docs/versioning.md)). The
+public library contract is in
 [docs/api.md](docs/api.md); versioning, release and pinning rules are in
 [docs/versioning.md](docs/versioning.md). A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
