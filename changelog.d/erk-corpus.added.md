@@ -1,1 +1,0 @@
-- Add erk's synthetic end-to-end eval corpus: [`corpus/spec.jsonl`](corpus/spec.jsonl) and its datasheet ([`corpus/README.md`](corpus/README.md)) define fake secrets and look-alikes in realistic transcripts, diffs, logs and configs, and `scripts/corpus.py` generates, checks and sizes it without committing secret-shaped values. erk is a best effort, not a guarantee.
