@@ -70,6 +70,25 @@ gh() { return 1; }
 ) || fail "a moved file kept the PR eligible"
 
 # No refs/attest/<sha>: not attested, nothing to verify, exit 0.
+# A release ref is ineligible even when the diff is large: ineligible() returns on the ref
+# before reading any paths, and a pipe from git would make it fail with SIGPIPE (141) under
+# pipefail (#89).
+scratch_git_env
+git checkout -q --detach "$HEAD_SHA"
+long="$(printf 'x%.0s' $(seq 1 200))"
+mkdir -p "many/$long"
+# Over a pipe buffer, so the old pipeline fails with SIGPIPE even without a scheduling race.
+for i in $(seq 1 500); do echo "$i" >"many/$long/f$i.rs"; done
+git add -A
+git commit -q -m many || fail "scratch commit for release ref"
+release_base="$HEAD_SHA"
+release_head="$(git rev-parse HEAD)"
+HEAD_REF=release/v0.1.0 BASE_SHA="$release_base" HEAD_SHA="$release_head"
+out="$(fetch 2>&1)" || fail "fetch on a release ref with a large diff failed: $out"
+[[ "$out" == *"Not eligible: a release PR runs full CI"* && "$out" == *verify=false* ]] || fail "release ref large diff: $out"
+git checkout -q --detach "$release_head"
+HEAD_REF=feature/x BASE_SHA="$(git rev-parse HEAD~1)" HEAD_SHA="$(git rev-parse HEAD)"
+
 gh() { return 1; }
 out="$(fetch 2>/dev/null)" || fail "fetch without an attestation failed"
 grep -qx 'verify=false' <<<"$out" || fail "fetch without an attestation: $out"

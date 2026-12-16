@@ -1,1 +1,0 @@
-- `erk scan` and `erk redact` take `--diff` and `--log`: redacted unified diffs still apply and hits report file and line, while logs keep line endings and scan very long lines without truncation.
