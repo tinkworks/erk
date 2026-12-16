@@ -216,7 +216,7 @@ fn test_name(rest: &str) -> Option<String> {
             break;
         }
     }
-    let name = argv.iter().position(|a| a == "--exact").and_then(|i| argv.get(i + 1))?;
+    let name = exact_name(&argv)?;
     let binary = if let Some(at) = argv.iter().position(|a| a == "__double-spawn") {
         let after = argv.get(at..)?;
         let dash = after.iter().position(|a| a == "--")?;
@@ -235,6 +235,23 @@ fn test_name(rest: &str) -> Option<String> {
     let file = binary.rsplit('/').next().unwrap_or(&binary);
     let stem = file.rsplit_once('-').map_or(file, |(s, _)| s);
     Some(format!("{stem}::{name}"))
+}
+
+/// The test name after `--exact`: its own argument, or the start of one that strace prints as a
+/// single quoted argument (`"--exact <name> --nocapture"`, as nextest's double spawn passes it).
+fn exact_name(argv: &[String]) -> Option<String> {
+    for (i, arg) in argv.iter().enumerate() {
+        if arg == "--exact" {
+            return argv.get(i + 1).filter(|name| !name.is_empty()).cloned();
+        }
+        if let Some(rest) = arg.strip_prefix("--exact ").or_else(|| arg.strip_prefix("--exact=")) {
+            let name = rest.split_whitespace().next().unwrap_or("");
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
 }
 
 /// Why a traced read is a finding.
@@ -375,11 +392,16 @@ mod tests {
         assert_eq!(test_name("execve(\"/usr/bin/cargo\", [\"cargo\", \"--exact\", \"x\"], 0x0) = 0"), None);
         assert_eq!(test_name("execve(\"/t/deps/e2e\", [\"e2e\", \"--exact\", \"x\"], 0x0) = 0").as_deref(), Some("e2e::x"));
         // nextest 0.9.152's double spawn: the test binary is an argument after `--`, not the
-        // exec'd file (`/proc/self/exe` is nextest itself).
+        // exec'd file (`/proc/self/exe` is nextest itself), and the remaining test arguments are
+        // one quoted argument, `--exact <name> --nocapture`.
         let double = "execve(\"/proc/self/exe\", [\"/proc/self/exe\", \"__double-spawn\", \"--\", \
                       \"/w/repo/target/ci/build/erk-scan/50f8/out/erk_scan-50f8\", \
-                      \"--exact\", \"context::tests::a_test\", \"--nocapture\"], 0x0) = 0";
+                      \"--exact context::tests::a_test --nocapture\"], 0x0) = 0";
         assert_eq!(test_name(double).as_deref(), Some("erk_scan::context::tests::a_test"));
+        let separate = "execve(\"/proc/self/exe\", [\"/proc/self/exe\", \"__double-spawn\", \"--\", \
+                        \"/w/repo/target/ci/build/erk-scan/50f8/out/erk_scan-50f8\", \
+                        \"--exact\", \"context::tests::a_test\"], 0x0) = 0";
+        assert_eq!(test_name(separate).as_deref(), Some("erk_scan::context::tests::a_test"));
         // The same form with no test binary after `--` starts nothing.
         let empty = "execve(\"/proc/self/exe\", [\"/proc/self/exe\", \"__double-spawn\", \"--\", \"--exact\", \"x\"], 0x0) = 0";
         assert_eq!(test_name(empty), None);
