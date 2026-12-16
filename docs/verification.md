@@ -120,13 +120,34 @@ placeholder), with TLC's deadlock check flagging any stuck state. Bounds: `N` is
 bytes is enough because an incomplete secret (end past `fed`) of length at most `MaxSecret` starts
 at least `fed - MaxSecret + 1`, after every flushable position.
 
-Real detectors have their own maximum match spans: context `MAX_QUOTED` 64 KiB, formats
-`KEY_BODY_LIMIT` 64 KiB, known secrets `MAX_SECRET_LEN` 4096 bytes
-([known-secrets.md](known-secrets.md)), plus whatever overlap a detector needs. The Rust
-implementation is `crates/erk-scan/src/stream.rs` (`Scanner::stream`, `StreamScanner`,
-`STREAM_CARRY_BYTES` = 512 KiB): it keeps a 64 KiB lookbehind lead and a trailing span plus
-lookahead margin, scans the window with the whole-input fixed point and emits only at a finding
-boundary. This model proves the carry protocol independently of those detector details.
+Real detectors have their own maximum single-pass match spans: context `MAX_QUOTED` 64 KiB,
+formats `KEY_BODY_LIMIT` 64 KiB, known secrets `MAX_SECRET_LEN` 4096 bytes
+([known-secrets.md](known-secrets.md)), plus whatever overlap a detector needs; that gives
+`MAX_DETECTOR_SPAN` = 65,792 bytes. Fixed-point redaction can merge overlapping hits and map a
+later-pass hit back over earlier placeholders, widening a finding past one detector's span; a
+merged finding may join two maximum detector spans across a known-secret bridge, so
+`MAX_MATCH_SPAN` = `2 * MAX_DETECTOR_SPAN + MAX_SECRET_LEN` = 135,680 bytes. `Scanner::scan` caps
+merged findings at `MAX_MATCH_SPAN`: a wider merge or fixed-point widening fails closed with
+`ScanError::MergedFindingTooLarge` and no output, not a partially widened report, and the stream
+maps that to `ScanError::StreamCarryExceeded`. The Rust implementation is
+`crates/erk-scan/src/stream.rs` (`Scanner::stream`, `StreamScanner`, `STREAM_CARRY_BYTES` = 512
+KiB): it keeps a 64 KiB lookbehind lead and a trailing span plus lookahead margin, scans the
+window with the whole-input fixed point and emits only at a finding boundary. Compile-time
+assertions in `stream.rs` keep `MAX_DETECTOR_SPAN <= MAX_MATCH_SPAN <= WINDOW_TRAIL_BYTES <=
+STREAM_CARRY_BYTES` and leave room to emit after the lead and trail. The span-proof tests in
+`crates/erk-scan/src/stream/span.rs` cover every built-in detector kind with maximum-length
+fixtures: every provider format at its longest body, a JWT with 4096-byte parts, a private key
+block with a 64 KiB body and 40-byte label, both GitLab PAT shapes, every context kind at the
+`MAX_QUOTED` boundary (and over-cap values are no hit), entropy tokens at 512 bytes and base64 PEM
+near 64 KiB, and the known matcher at 16 and 4096 bytes. They also construct nested fixed-point
+overlaps (two max secrets merge to 130,021 bytes; a known-secret bridge joins two 65,535-byte
+context values to 131,080 bytes; three or up to `MAX_PASSES` overlapping siblings would exceed the
+bound and fail closed): every finding in a successful scan is no wider than `MAX_MATCH_SPAN` and
+`STREAM_CARRY_BYTES`, and nested streams split across chunks either equal the whole-input output
+or fail closed with `StreamCarryExceeded` and no emitted bytes. A custom detector must keep its
+hits and context within `MAX_MATCH_SPAN` and the carry or a full window fails closed with
+`StreamCarryExceeded`. This model proves the carry protocol independently of those detector
+details.
 
 Teeth check: with `Carry = 1` (below `MaxSecret - 1`), TLC finds the bug immediately: a secret at
 positions 0..2 and a first chunk of 2 lets `Emit` flush position 0 as plain while the secret is

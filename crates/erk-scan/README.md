@@ -457,20 +457,27 @@ out.extend_from_slice(&stream.finish()?);
   input bytes, so placeholder shrinking does not shorten the context.
 - `Limits::max_input_bytes` applies to the total bytes fed: the feed that would exceed it returns
   `ScanError::InputTooLarge` and adds nothing. `Limits::max_hits` counts across the stream and
-  returns `ScanError::TooManyHits` when exceeded; `InvalidHit` and `Unsettled` pass through. A
-  custom `Detector` must report hits and read context within the carry window's bounds; if a full
-  buffer cannot emit safely because a hit spans more than the un-emitted tail allows, the stream
-  fails closed with `ScanError::StreamCarryExceeded` instead of dropping input or returning a
-  partial result. Unlike `Scanner::scan`, a stream cannot retract bytes an earlier `feed` already
+  returns `ScanError::TooManyHits` when exceeded; `InvalidHit` and `Unsettled` pass through, and a
+  merged finding over the match-span cap (`ScanError::MergedFindingTooLarge`) becomes
+  `StreamCarryExceeded`. A custom `Detector` must report hits and read context within the
+  match-span and carry window's bounds; if a full buffer cannot emit safely because a hit spans
+  more than the un-emitted tail allows, the stream fails closed with
+  `ScanError::StreamCarryExceeded` instead of dropping input or returning a partial result. Unlike
+  `Scanner::scan`, a stream cannot retract bytes an earlier `feed` already
   returned when a later `feed` or `finish` fails: stop on the first error and discard the output
   collected so far. Small inputs are scanned on each feed so an error surfaces on the feed that
   carries it.
 - Every detector's match span is bounded so the carry is fixed: context values, line values,
   templates, URLs, headers and block scalars are capped at 64 KiB (a longer value is no hit, like
   an entropy token over 512 bytes), private key blocks at 64 KiB of body, base64 PEM tokens at
-  64 KiB, JWTs at 4096 bytes per part and known secrets at 4096 bytes. The longest built-in hit is
-  just over 64 KiB; the carry also keeps 64 KiB of lookbehind and lookahead margin. The chunk-carry
-  design is modeled in `docs/verification/StreamingCarry.tla`.
+  64 KiB, JWTs at 4096 bytes per part and known secrets at 4096 bytes. The longest single-pass
+  built-in hit is just over 64 KiB (`MAX_DETECTOR_SPAN`, 65,792 bytes); fixed-point redaction can
+  merge overlapping hits across a known-secret bridge, so a scan caps any merged finding at
+  `MAX_MATCH_SPAN` = 135,680 bytes and fails closed with `ScanError::MergedFindingTooLarge` past
+  it. The carry keeps 64 KiB of lookbehind and a trail margin covering one max merged finding plus
+  lookahead; the span-proof tests in `src/stream/span.rs` cover every built-in detector's maximum
+  fixture and nested-overlap streams. The chunk-carry design is modeled in
+  `docs/verification/StreamingCarry.tla`.
 - The split tests in `src/stream/splits.rs` cover every built-in detector kind: each provider
   format kind (including JWT, private key blocks and classic/routable GitLab PATs), every context
   kind and high-entropy get a realistic runtime-built sample checked at every two-chunk split point,

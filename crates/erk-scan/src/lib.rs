@@ -60,11 +60,16 @@
 //!   bug in that detector. The error names the detector's kind and the range, not the input.
 //! - [`ScanError::Unsettled`]: the last of [`MAX_PASSES`] passes over the scan's own output still
 //!   found a new secret, so redacting the output again could change it.
+//! - [`ScanError::MergedFindingTooLarge`]: fixed-point redaction merged or widened a finding past
+//!   the bounded match span (two largest single-pass detector spans plus a known-secret bridge),
+//!   so the scan failed closed with no output instead of reporting a finding the streaming trail
+//!   margin cannot cover.
 //! - [`ScanError::StreamCarryExceeded`]: a streaming scan's full carry window could not emit
-//!   safely because a detector reported a hit or read context wider than the window allows. The
-//!   built-in detectors and the known-secret matcher are bounded (context/entropy values and
-//!   tokens over their 64 KiB caps are no hit); a custom [`Detector`] must report bounded spans
-//!   within [`STREAM_CARRY_BYTES`]. Earlier stream output cannot be retracted: stop on the error.
+//!   safely because a detector reported a hit or read context wider than the window allows,
+//!   including a merged finding past the match-span cap. The built-in detectors and the
+//!   known-secret matcher are bounded (context/entropy values and tokens over their 64 KiB caps
+//!   are no hit); a custom [`Detector`] must report bounded spans within [`STREAM_CARRY_BYTES`].
+//!   Earlier stream output cannot be retracted: stop on the error.
 //!
 //! Scanning does no I/O, starts no threads and needs no async runtime.
 
