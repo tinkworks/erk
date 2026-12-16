@@ -28,6 +28,9 @@ allow = [
     "BSD-2-Clause",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",
+    # erk's own published library crates (erk-scan, erk-store) and the workspace crates all use
+    # FSL-1.1-ALv2; the public ones are now checked like any dependency.
+    "FSL-1.1-ALv2",
     "ISC",
     "MIT",
     "Unicode-3.0",
@@ -35,8 +38,8 @@ allow = [
 ]
 exceptions = []
 
-# erk's own crates are FSL-1.1-ALv2, which isn't in `allow`: they set `publish = false`, so they are
-# private and skipped here. Every dependency is still checked against `allow`.
+# Unpublished workspace crates (publish = false) are skipped here; every dependency and the
+# published library crates are still checked against `allow`.
 [licenses.private]
 ignore = true
 
