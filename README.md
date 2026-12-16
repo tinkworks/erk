@@ -6,8 +6,13 @@ Finds and removes secrets from text before it leaves your machine: transcripts, 
 
 The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON Lines, `--diff`
 for unified diffs and `--log` for line-oriented logs) and `hook` commands (including matching
-enrolled known secrets), and the `known` store commands below work. Streaming and a release are not
-there yet. A failure to scan
+enrolled known secrets), and the `known` store commands below work, and the library streams input
+with a bounded carry buffer. Release tooling exists (`make release VERSION=X.Y.Z`), but no release
+has been cut yet. Crates.io publishing of the public library crates is approved in principle; the
+first publish is an owner step at the next release (see
+[docs/versioning.md](docs/versioning.md)). The public library contract is in
+[docs/api.md](docs/api.md); versioning, release and pinning rules are in
+[docs/versioning.md](docs/versioning.md). A failure to scan
 (an unreadable input, an input over the scanner's limit, or a known-secret store whose key is
 missing or that is malformed) is reported on stderr with nothing written, so unscanned text never
 passes through these commands by mistake.
@@ -18,8 +23,8 @@ erk will never be a guarantee. It is a best effort to find secrets, and a miss i
 
 erk is a library and a command-line tool. It reads text, finds secrets in it, and writes the text
 back with each secret replaced by a stable placeholder. It also writes a report of where each hit
-was, and never the secret itself. It is planned to work on a stream too, so a long transcript does
-not have to fit in memory.
+was, and never the secret itself. It also works on a stream, so a long transcript does not have
+to fit in memory.
 
 It finds secrets by:
 
@@ -251,8 +256,9 @@ The milestones and issues are in the [issue tracker](https://github.com/tinkwork
 
 ## Development
 
-See [AGENTS.md](AGENTS.md) for the rules and commands, and [docs/](docs/) for the build, CI,
-fuzzing and verification notes. The repository started from
+See [AGENTS.md](AGENTS.md) for the rules and commands, [docs/api.md](docs/api.md) for the public
+library contract, [docs/versioning.md](docs/versioning.md) for versioning, release and pinning,
+and [docs/](docs/) for the build, CI, fuzzing and verification notes. The repository started from
 [tinkworks/rust-build](https://github.com/tinkworks/rust-build).
 
 ## License
