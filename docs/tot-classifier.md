@@ -218,23 +218,37 @@ env -u ERK_CLASSIFIER_MODEL -u ERK_CLASSIFIER_PIN \
 ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
 ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
+# tot's recommended operating margin thresholds instead of DecisionPolicy::DEFAULT
+ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
+ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de \
+  cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE \
+  --margin-threshold -1.0
 ```
+
+`--margin-threshold M` replaces `DecisionPolicy::DEFAULT` with the policy equivalent to tot's
+operating margin threshold: keep a candidate when `score >= logistic(M)`, i.e.
+`keep_at_or_above = logistic(M)` and `min_suppress_confidence = 0.0` (no confidence floor).
 
 The reported `erk-eval corpus` rows for the detector and overall (`high-entropy` has 3 labeled
 positives):
 
-| Run | Entropy recall (detected/positives) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
-| --- | --- | --- | --- | --- | --- | --- |
-| before (no model) | 3/3 (100.0%) | 3/3 (100.0%) | 32/32 (100.0%) | 32/32 (100.0%) | 0 in 32 | 0.00 |
-| after (tot model, provisional policy) | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| Run | Policy | Entropy recall (detected/positives) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| before (no model) | none | 3/3 (100.0%) | 3/3 (100.0%) | 32/32 (100.0%) | 32/32 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | margin threshold -1.0 | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | margin threshold 0.0 | 0/3 (0.0%) | n/a | 29/32 (90.6%) | 29/29 (100.0%) | 0 in 32 | 0.00 |
 
 The corpus is small and synthetic, and its negatives produced no `high-entropy` findings before the
-classifier, so the classifier did not reduce false positives here; at the provisional policy it
-suppressed 2 of the 3 labeled entropy secrets (overall recall fell from 100.0% to 93.8%). Provider
-and context hits were unchanged (the other 16 detector rows stayed at 100%). This is why real
-wiring stays opt-in behind explicit environment configuration and a feature build while the
-default remains no model, and why the threshold/operating point is left to tot#13. `make eval` on
-the seed baseline is unchanged.
+classifier, so the classifier did not reduce false positives here; it suppressed 2 of the 3
+labeled entropy secrets (overall recall fell from 100.0% to 93.8%) at the provisional policy and at
+margin threshold -1.0, and all 3 at margin threshold 0.0. Provider and context hits were unchanged
+(the other 16 detector rows stayed at 100%). The corpus therefore cannot demonstrate a
+false-positive win for the classifier: tot is asked for #23 corpus slices that contain realistic
+entropy false positives (or the limitation is recorded). This is why real wiring stays opt-in
+behind explicit environment configuration and a feature build while the default remains no model,
+and why the threshold/operating point is left to tot#13. `make eval` on the seed baseline is
+unchanged.
 
 ## Local-only and safety
 

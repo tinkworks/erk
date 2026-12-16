@@ -118,15 +118,40 @@ pub fn evaluate_corpus(classifier: Option<&Arc<dyn Classifier>>, corpus: &Corpus
     evaluate(&|| builtin_detectors(classifier, policy), &corpus.positives, &corpus.negatives)
 }
 
+/// The decision policy equivalent to tot's operating margin threshold: keep a candidate when its
+/// margin is at or above `threshold`, i.e. when `score >= logistic(threshold)`, suppressing every
+/// lower score regardless of confidence (confidence floor `0.0`). This lets the eval reproduce
+/// tot's recommended operating points directly. Rejects a non-finite threshold.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "tot's margin threshold maps to a score in 0..=1 narrowed to erk's f32 policy threshold"
+)]
+pub fn decision_policy_for_margin(threshold: f64) -> Result<DecisionPolicy, String> {
+    if !threshold.is_finite() {
+        return Err(format!("margin threshold {threshold} is not finite"));
+    }
+    let score = (1.0 / (1.0 + (-threshold).exp())) as f32;
+    let policy = DecisionPolicy::new(score, 0.0);
+    policy.validate().map_err(|err| err.to_string())?;
+    Ok(policy)
+}
+
 /// The `erk-eval corpus` table: classifier/model header, per-detector rows (including `overall`),
 /// overall false positives per MB of negative documents, and a separate high-entropy detector
-/// false-positive line on those negatives.
-pub fn render_corpus(results: &Results, classifier: Option<&Arc<dyn Classifier>>, policy: DecisionPolicy) -> String {
+/// false-positive line on those negatives. `margin_threshold` is printed in the header when the
+/// policy was derived from tot's operating margin threshold.
+pub fn render_corpus(
+    results: &Results,
+    classifier: Option<&Arc<dyn Classifier>>,
+    policy: DecisionPolicy,
+    margin_threshold: Option<f64>,
+) -> String {
     let mut out = String::new();
     match classifier {
         Some(classifier) => {
+            let margin = margin_threshold.map_or_else(String::new, |value| format!(" margin_threshold={value}"));
             out.push_str(&format!(
-                "classifier: model_id={} model_version={} keep_at_or_above={} min_suppress_confidence={}\n",
+                "classifier: model_id={} model_version={} keep_at_or_above={} min_suppress_confidence={}{margin}\n",
                 classifier.model_id(),
                 classifier.model_version(),
                 policy.keep_at_or_above,
@@ -228,7 +253,7 @@ mod tests {
 
         let before = evaluate_corpus(None, &corpus, policy).expect("before");
         assert_eq!(before.detectors["high-entropy"].detected, 1);
-        let before_text = render_corpus(&before, None, policy);
+        let before_text = render_corpus(&before, None, policy, None);
         assert!(before_text.contains("classifier: none"));
 
         let calls = Arc::new(AtomicUsize::new(0));
@@ -236,9 +261,25 @@ mod tests {
         let after = evaluate_corpus(Some(&classifier), &corpus, policy).expect("after");
         assert_eq!(after.detectors["high-entropy"].detected, 0);
         assert!(calls.load(Ordering::SeqCst) >= 1);
-        let after_text = render_corpus(&after, Some(&classifier), policy);
+        let after_text = render_corpus(&after, Some(&classifier), policy, None);
         assert!(after_text.contains("model_id=fake-model"));
         assert!(after_text.contains("high-entropy detector false positives on negatives"));
         assert_eq!(classify_decision(Ok(Decision { score: 0.0, confidence: 1.0, explanation: vec![] }), &policy), Verdict::Suppress);
+    }
+
+    #[test]
+    fn margin_threshold_maps_to_a_logistic_score_cutoff_without_a_confidence_floor() {
+        let zero = decision_policy_for_margin(0.0).expect("zero margin");
+        assert!((zero.keep_at_or_above - 0.5).abs() < f32::EPSILON);
+        assert_eq!(zero.min_suppress_confidence, 0.0);
+
+        let minus_one = decision_policy_for_margin(-1.0).expect("minus one margin");
+        assert!((minus_one.keep_at_or_above - 0.268_941_43).abs() < 1e-6, "{}", minus_one.keep_at_or_above);
+        assert_eq!(minus_one.min_suppress_confidence, 0.0);
+        assert_eq!(minus_one.validate(), Ok(()));
+
+        assert!(decision_policy_for_margin(f64::NAN).is_err());
+        assert!(decision_policy_for_margin(f64::INFINITY).is_err());
+        assert!(decision_policy_for_margin(f64::NEG_INFINITY).is_err());
     }
 }

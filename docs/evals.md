@@ -61,7 +61,10 @@ committed): 64 items, 32 secret and 32 not-secret (8,569 bytes of negatives). Mo
 `a9aa5c4d4d828bbc6f448a80f5ba06a9c313050e068e68bfccb5eb466a8f2553`, tot model id/pin
 `sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de`; policy
 `DecisionPolicy::DEFAULT` (`keep_at_or_above = 0.10`, `min_suppress_confidence = 0.75`),
-provisional pending tot#13.
+provisional pending tot#13. `--margin-threshold M` replaces that policy with the equivalent of
+tot's operating margin threshold: keep when `score >= logistic(M)` (`keep_at_or_above =
+logistic(M)`, `min_suppress_confidence = 0.0`). The values below include tot's recommended margin
+thresholds -1.0 (`keep_at_or_above = 0.26894143`) and 0.0 (`keep_at_or_above = 0.5`).
 
 ```sh
 python3 scripts/corpus.py generate FILE
@@ -69,20 +72,26 @@ env -u ERK_CLASSIFIER_MODEL -u ERK_CLASSIFIER_PIN \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
 ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
 ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de \
-  cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
+  cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE \
+  --margin-threshold -1.0
 ```
 
-| Run | Entropy positives found (recall) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
-| --- | --- | --- | --- | --- | --- | --- |
-| before (no model) | 3/3 (100.0%) | 3/3 (100.0%) | 32/32 (100.0%) | 32/32 (100.0%) | 0 in 32 | 0.00 |
-| after (tot model, provisional policy) | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| Run | Policy | Entropy positives found (recall) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| before (no model) | none | 3/3 (100.0%) | 3/3 (100.0%) | 32/32 (100.0%) | 32/32 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | margin threshold -1.0 | 1/3 (33.3%) | 1/1 (100.0%) | 30/32 (93.8%) | 30/30 (100.0%) | 0 in 32 | 0.00 |
+| after (tot model) | margin threshold 0.0 | 0/3 (0.0%) | n/a | 29/32 (90.6%) | 29/29 (100.0%) | 0 in 32 | 0.00 |
 
 The corpus is synthetic and small, and its negatives trigger no `high-entropy` findings before the
-classifier, so there is no false-positive reduction to show here; at the provisional policy the
-model suppresses 2 of the 3 labeled entropy secrets. The CLI wiring therefore stays opt-in behind
-the feature and explicit environment configuration, the default no-model behavior and baseline
-are unchanged, and the operating point remains open in tot#13. `make eval` continues to compare
-the seed baseline above.
+classifier, so there is no false-positive reduction to show here; the model suppresses 2 of the 3
+labeled entropy secrets at the provisional policy and at margin threshold -1.0, and all 3 at
+margin threshold 0.0. The corpus therefore cannot demonstrate a false-positive win for the
+classifier: tot is asked for #23 corpus slices that contain realistic entropy false positives (or
+this limitation is recorded as the reason the eval cannot decide a win). The CLI wiring stays
+opt-in behind the feature and explicit environment configuration, the default no-model behavior
+and baseline are unchanged, and the operating point remains open in tot#13. `make eval` continues
+to compare the seed baseline above.
 
 A spec line is JSON: `kind` (the detector's kind name), `prefix`, `alphabet` (`alnum`, `hex`,
 `upper-alnum`, `url-safe`), `len` (random characters after the prefix), `count`, and `context`
