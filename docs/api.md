@@ -88,8 +88,12 @@ Re-exported from the crate root:
   - `TooManyHits { limit }`: detectors reported more hits than allowed.
   - `InvalidHit { kind, range, input_len }`: a detector returned an empty or out-of-bounds range.
   - `Unsettled { passes }`: the last pass over the redacted output still found a new secret.
-  - `StreamCarryExceeded { limit }`: a streaming buffer could not emit safely because a hit or
-    context exceeded the carry window.
+  - `MergedFindingTooLarge { span, limit }`: fixed-point redaction merged or widened a finding past
+    the bounded match span (two maximum single-pass detector spans plus a known-secret bridge), so
+    the scan fails closed with no output instead of reporting a finding wider than the streaming
+    trail margin covers.
+  - `StreamCarryExceeded { limit }`: a streaming buffer could not emit safely because a hit,
+    merged finding or context exceeded the carry window.
   No variant holds input bytes. `ScanError` implements `Display` and `std::error::Error`.
 - **`MAX_PASSES`**: `8`, the most detector passes a scan runs.
 
@@ -118,8 +122,9 @@ keeping at most `STREAM_CARRY_BYTES` (512 KiB) input bytes:
 Concatenating every `feed` output and `finish` output equals `Scanner::scan(whole).redacted` for
 every chunk split, including secrets split across chunks. `max_input_bytes` applies to the total
 bytes fed; the feed that would exceed it returns `InputTooLarge` and adds nothing. `max_hits`
-counts across the stream. A custom detector must report hits and read context within the carry
-window; otherwise a full buffer fails closed with `StreamCarryExceeded`. Unlike `Scanner::scan`,
+counts across the stream. A custom detector must report hits and read context within the match
+span and carry window; otherwise a full buffer or an over-cap merged finding fails closed with
+`StreamCarryExceeded`. Unlike `Scanner::scan`,
 a stream cannot retract bytes an earlier `feed` already returned when a later `feed` or `finish`
 fails: stop on the first error and discard the output collected so far. Small inputs are scanned
 on each feed so an error surfaces on the feed that carries it.
