@@ -76,9 +76,10 @@ With `--json`, `scan` and `redact` print a summary on stdout instead of the plai
 `redact`, instead of the redacted bytes (stderr stays empty):
 
 ```json
-{"source":"changes.diff","findings":[{"path":"src/app.rs","line":12,"column":7,"kind":"github-pat","placeholder":"[ERK:github-pat:<digest>]"}],"count":1}
+{"version":1,"source":"changes.diff","findings":[{"path":"src/app.rs","line":12,"column":7,"kind":"github-pat","placeholder":"[ERK:github-pat:<digest>]"}],"count":1}
 ```
 
+- `version` is `1`, the report JSON version documented by [report.schema.json](report.schema.json).
 - `source` is the input path, or `null` for stdin.
 - Each finding has `path` (`null` for `--log`, the reported file path for `--diff`), 1-based `line`,
   1-based `column`, `kind`, and `placeholder`.

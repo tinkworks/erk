@@ -1,6 +1,7 @@
 //! The report: what was found and where, never the secret.
 
 use std::fmt;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::digest::{DIGEST_LEN, Digest};
@@ -187,6 +188,11 @@ impl Finding {
     }
 }
 
+/// The version of the JSON report written by [`Report::to_json`] and by the CLI's `--json`
+/// summaries. A breaking change to the JSON shape bumps it; new optional finding fields may be
+/// added within version 1.
+pub const REPORT_JSON_VERSION: u32 = 1;
+
 /// Every finding of one scan, in input order, none overlapping.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Report {
@@ -205,6 +211,65 @@ impl Report {
     /// True when nothing was found.
     pub fn is_empty(&self) -> bool {
         self.findings.is_empty()
+    }
+
+    /// The whole report as versioned JSON, one line with no trailing newline.
+    ///
+    /// The keys are always written in the same order:
+    /// `{"version":1,"source":...,"findings":[...],"count":N}`. `source` is the string given (the
+    /// input path, or any caller-chosen label) or `null` when `None`. Each finding lists `kind`,
+    /// `placeholder`, `label` (only when [`Finding::label`] is `Some`), and `start` and `end` byte
+    /// offsets in the input. A string is escaped like any JSON string; no byte of a secret is in
+    /// the report, so none can appear here. The CLI's `scan` and `redact` `--json` output is this
+    /// string plus a newline.
+    pub fn to_json(&self, source: Option<&str>) -> String {
+        let mut out = String::from("{\"version\":");
+        let _ = write!(out, "{REPORT_JSON_VERSION}");
+        out.push_str(",\"source\":");
+        match source {
+            Some(source) => {
+                out.push('"');
+                escape_json(&mut out, source);
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"findings\":[");
+        for (i, finding) in self.findings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str("{\"kind\":\"");
+            escape_json(&mut out, finding.kind().name());
+            out.push_str("\",\"placeholder\":\"");
+            escape_json(&mut out, finding.placeholder().as_str());
+            if let Some(label) = finding.label() {
+                out.push_str("\",\"label\":\"");
+                escape_json(&mut out, label);
+            }
+            let range = finding.range();
+            let _ = write!(out, "\",\"start\":{},\"end\":{}}}", range.start, range.end);
+        }
+        let _ = write!(out, "],\"count\":{}}}", self.findings.len());
+        out
+    }
+}
+
+/// Escapes `text` for a JSON string body. Control characters below a space become `\u00xx`, and
+/// the quote, backslash, newline, carriage return and tab get their short escapes.
+fn escape_json(out: &mut String, text: &str) {
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
     }
 }
 
@@ -253,5 +318,95 @@ mod tests {
     #[test]
     fn without_digests_drops_only_the_digest() {
         assert_eq!(without_digests(b"a [ERK:x:0123abcd] b [ERK:y] [ERK:z:0123] c"), "a [ERK:x] b [ERK:y] [ERK:z:0123] c");
+    }
+
+    struct GithubPat;
+    impl KindName for GithubPat {
+        const NAME: &'static str = "github-pat";
+    }
+
+    struct Known;
+    impl KindName for Known {
+        const NAME: &'static str = "known";
+    }
+
+    #[test]
+    fn report_json_is_versioned_and_has_deterministic_key_order() {
+        assert_eq!(REPORT_JSON_VERSION, 1);
+        assert_eq!(Report::default().to_json(None), r#"{"version":1,"source":null,"findings":[],"count":0}"#);
+        assert_eq!(Report::default().to_json(Some("file.txt")), r#"{"version":1,"source":"file.txt","findings":[],"count":0}"#);
+
+        let key = crate::digest::DigestKey::random();
+        let first_digest = crate::digest::digest(&key, b"first");
+        let second_digest = crate::digest::digest(&key, b"second");
+        let github = Kind::of::<GithubPat>();
+        let known = Kind::of::<Known>();
+        let report = Report::new(vec![
+            Finding::new(github, 0..40, first_digest, None),
+            Finding::new(known, 41..50, second_digest, Some("my label".to_owned())),
+        ]);
+        let first = format!("[ERK:github-pat:{first_digest}]");
+        let second = format!("[ERK:known:{second_digest}]");
+        let expected = format!(
+            "{{\"version\":1,\"source\":\"file.txt\",\"findings\":[{{\"kind\":\"github-pat\",\"placeholder\":\"{first}\",\"start\":0,\"end\":40}},{{\"kind\":\"known\",\"placeholder\":\"{second}\",\"label\":\"my label\",\"start\":41,\"end\":50}}],\"count\":2}}"
+        );
+        let json = report.to_json(Some("file.txt"));
+        assert_eq!(json, expected);
+        assert_eq!(json, report.to_json(Some("file.txt")), "the serializer is deterministic");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("report JSON parses");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["source"], "file.txt");
+        assert_eq!(parsed["count"], 2);
+        assert_eq!(parsed["findings"][0]["kind"], "github-pat");
+        assert_eq!(parsed["findings"][0]["placeholder"], first);
+        assert!(parsed["findings"][0].get("label").is_none(), "a format finding has no label");
+        assert_eq!(parsed["findings"][0]["start"], 0);
+        assert_eq!(parsed["findings"][0]["end"], 40);
+        assert_eq!(parsed["findings"][1]["kind"], "known");
+        assert_eq!(parsed["findings"][1]["placeholder"], second);
+        assert_eq!(parsed["findings"][1]["label"], "my label");
+        assert_eq!(parsed["findings"][1]["start"], 41);
+        assert_eq!(parsed["findings"][1]["end"], 50);
+    }
+
+    #[test]
+    fn report_json_escapes_source_and_label_and_stays_valid_json() {
+        let source = "a\"b\\c\n\t\r\u{0001}é/路径.txt";
+        let label = "line\n\"quote\"\\slash\t\u{0007}é";
+        let key = crate::digest::DigestKey::random();
+        let digest = crate::digest::digest(&key, b"secret");
+        let report = Report::new(vec![Finding::new(Kind::of::<Known>(), 3..9, digest, Some(label.to_owned()))]);
+        let json = report.to_json(Some(source));
+        assert!(!json.contains('\n') && !json.contains('\t') && !json.contains('\r'), "raw control character in JSON: {json:?}");
+        assert!(json.contains("\\\"b\\\\c\\n\\t\\r\\u0001"), "escaped source in: {json}");
+        assert!(json.contains("\\\"quote\\\"\\\\slash\\t\\u0007é"), "escaped label in: {json}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("escaped JSON parses");
+        assert_eq!(parsed["source"], source);
+        assert_eq!(parsed["findings"][0]["label"], label);
+        assert_eq!(parsed["findings"][0]["kind"], "known");
+        assert_eq!(parsed["findings"][0]["placeholder"], format!("[ERK:known:{digest}]"));
+        assert_eq!(parsed["findings"][0]["start"], 3);
+        assert_eq!(parsed["findings"][0]["end"], 9);
+        assert_eq!(parsed["count"], 1);
+    }
+
+    #[test]
+    fn report_json_from_a_real_scan_carries_no_secret_bytes() {
+        let secret = format!("ghp_{}", "aB3".repeat(12));
+        let input = format!("token {secret}\n");
+        let scan = crate::Scanner::default().scan(input.as_bytes()).expect("scan input");
+        let json = scan.report.to_json(None);
+        assert!(!json.contains(&secret), "secret leaked into report JSON: {json}");
+        assert!(!json.contains("aB3aB3"), "part of the secret leaked: {json}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("report JSON parses");
+        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["source"], serde_json::Value::Null);
+        assert_eq!(parsed["count"], 1);
+        assert_eq!(parsed["findings"][0]["kind"], "github-pat");
+        assert!(parsed["findings"][0]["placeholder"].as_str().is_some_and(|p| p.starts_with("[ERK:github-pat:") && p.ends_with(']')));
+        assert_eq!(parsed["findings"][0]["start"], 6);
+        let end = 6usize.checked_add(secret.len()).expect("end fits");
+        assert_eq!(parsed["findings"][0]["end"], end);
+        assert!(parsed["findings"][0].get("label").is_none());
     }
 }

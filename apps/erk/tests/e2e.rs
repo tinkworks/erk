@@ -1251,7 +1251,7 @@ fn json_output_on_both_commands_has_the_documented_shape() {
         let (code, out, _) = run_erk(&[command, "--json"], input.as_bytes());
         assert_eq!(code, Some(1), "{command} --json");
         let text = String::from_utf8_lossy(&out);
-        assert!(text.starts_with("{\"source\":null,"), "{command} json: {text}");
+        assert!(text.starts_with("{\"version\":1,\"source\":null,"), "{command} json: {text}");
         assert!(text.contains("\"kind\":\"github-pat\""), "{command} json: {text}");
         assert!(text.contains("\"placeholder\":\"[ERK:github-pat:"), "{command} json: {text}");
         assert!(text.contains(&format!("\"start\":{start},\"end\":{end}")), "{command} json: {text}");
@@ -1271,6 +1271,232 @@ fn json_output_escapes_the_source_path() {
     let text = String::from_utf8_lossy(&out);
     assert!(text.contains("a\\\"b\\\\c.txt"), "escaped source in: {text}");
     assert!(text.contains("\"count\":0"), "{text}");
+}
+
+fn matches_json_type(expected: &str, instance: &serde_json::Value) -> bool {
+    match expected {
+        "object" => instance.is_object(),
+        "array" => instance.is_array(),
+        "string" => instance.is_string(),
+        "integer" => instance.is_i64() || instance.is_u64(),
+        "number" => instance.is_number(),
+        "boolean" => instance.is_boolean(),
+        "null" => instance.is_null(),
+        _ => false,
+    }
+}
+
+/// The subset of JSON Schema that docs/report.schema.json uses: `$ref`, `oneOf`, `type`, `enum`,
+/// `minimum`, `required`, `properties`, `additionalProperties: false` and `items`. A dependency-free
+/// check that every CLI `--json` output validates against the documented schema.
+fn validate_report_schema(
+    schema: &serde_json::Value,
+    instance: &serde_json::Value,
+    root: &serde_json::Value,
+    path: &str,
+) -> Result<(), String> {
+    if let Some(reference) = schema.get("$ref").and_then(serde_json::Value::as_str) {
+        let name = reference.strip_prefix("#/$defs/").ok_or_else(|| format!("{path}: unsupported $ref {reference}"))?;
+        let target = root.get("$defs").and_then(|defs| defs.get(name)).ok_or_else(|| format!("{path}: missing $def {name}"))?;
+        return validate_report_schema(target, instance, root, path);
+    }
+    if let Some(branches) = schema.get("oneOf").and_then(serde_json::Value::as_array) {
+        let matching = branches.iter().filter(|branch| validate_report_schema(branch, instance, root, path).is_ok()).count();
+        if matching != 1 {
+            return Err(format!("{path}: {instance} matches {matching} oneOf branches, expected 1"));
+        }
+        return Ok(());
+    }
+    if let Some(allowed) = schema.get("enum").and_then(serde_json::Value::as_array)
+        && !allowed.contains(instance)
+    {
+        return Err(format!("{path}: {instance} is not one of {allowed:?}"));
+    }
+    if let Some(expected_type) = schema.get("type") {
+        let types: Vec<&str> = match expected_type {
+            serde_json::Value::String(name) => vec![name.as_str()],
+            serde_json::Value::Array(names) => names.iter().filter_map(serde_json::Value::as_str).collect(),
+            other => return Err(format!("{path}: unsupported type keyword {other}")),
+        };
+        if !types.iter().any(|name| matches_json_type(name, instance)) {
+            return Err(format!("{path}: {instance} is not of type {types:?}"));
+        }
+    }
+    if let Some(minimum) = schema.get("minimum").and_then(serde_json::Value::as_f64) {
+        let Some(number) = instance.as_f64() else {
+            return Err(format!("{path}: {instance} cannot be compared with minimum {minimum}"));
+        };
+        if number < minimum {
+            return Err(format!("{path}: {number} is below minimum {minimum}"));
+        }
+    }
+    if let Some(object) = instance.as_object() {
+        if let Some(required) = schema.get("required").and_then(serde_json::Value::as_array) {
+            for key in required.iter().filter_map(serde_json::Value::as_str) {
+                if !object.contains_key(key) {
+                    return Err(format!("{path}: missing required property {key:?}"));
+                }
+            }
+        }
+        let properties = schema.get("properties").and_then(serde_json::Value::as_object);
+        let fail_extra = schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false));
+        for (key, value) in object {
+            if let Some(property_schema) = properties.and_then(|props| props.get(key)) {
+                validate_report_schema(property_schema, value, root, &format!("{path}.{key}"))?;
+            } else if fail_extra {
+                return Err(format!("{path}: unexpected property {key:?}"));
+            }
+        }
+    }
+    if let Some(items) = instance.as_array()
+        && let Some(item_schema) = schema.get("items")
+    {
+        for (index, item) in items.iter().enumerate() {
+            validate_report_schema(item_schema, item, root, &format!("{path}[{index}]"))?;
+        }
+    }
+    Ok(())
+}
+
+fn report_schema() -> serde_json::Value {
+    serde_json::from_str(&repo_file("docs/report.schema.json")).expect("docs/report.schema.json is valid JSON")
+}
+
+/// Asserts that `output` is one compact JSON summary starting with `"version":1` and validates it
+/// against docs/report.schema.json, returning the parsed value.
+fn assert_report_schema(output: &[u8], what: &str) -> serde_json::Value {
+    let text = String::from_utf8_lossy(output);
+    assert!(output.starts_with(b"{\"version\":1,"), "{what}: summary must start with version 1: {text}");
+    let value: serde_json::Value = serde_json::from_slice(output).unwrap_or_else(|err| panic!("{what}: invalid JSON: {err}: {text}"));
+    let schema = report_schema();
+    if let Err(err) = validate_report_schema(&schema, &value, &schema, "$") {
+        panic!("{what} does not validate against docs/report.schema.json: {err}: {text}");
+    }
+    value
+}
+
+#[test]
+fn report_schema_validation_rejects_wrong_versions_and_unknown_fields() {
+    let schema = report_schema();
+    let mut report = serde_json::json!({"version": 1, "source": null, "findings": [], "count": 0});
+    assert_eq!(validate_report_schema(&schema, &report, &schema, "$"), Ok(()));
+    report["version"] = serde_json::json!(2);
+    assert!(validate_report_schema(&schema, &report, &schema, "$").is_err(), "version 2 must not validate");
+    report["version"] = serde_json::json!(1);
+    report["extra"] = serde_json::json!(true);
+    assert!(validate_report_schema(&schema, &report, &schema, "$").is_err(), "an extra top-level field must not validate");
+    let malformed = serde_json::json!({
+        "version": 1,
+        "source": null,
+        "findings": [{"kind": "known", "placeholder": "[ERK:known:0123abcd]"}],
+        "count": 1,
+    });
+    assert!(validate_report_schema(&schema, &malformed, &schema, "$").is_err(), "a finding with no position shape must not validate");
+    let bad_line = serde_json::json!({
+        "version": 1,
+        "source": null,
+        "findings": [{"line": 0, "field": "x", "kind": "known", "placeholder": "[ERK:known:0123abcd]"}],
+        "count": 1,
+    });
+    assert!(validate_report_schema(&schema, &bad_line, &schema, "$").is_err(), "a zero transcript line must not validate");
+}
+
+#[test]
+fn whole_input_json_summaries_and_the_library_report_validate_against_the_schema() {
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--json"], b"clean text\n");
+        assert_eq!(code, Some(0), "{command} clean json: {}", String::from_utf8_lossy(&err));
+        let summary = assert_report_schema(&out, &format!("{command} clean whole json"));
+        assert_eq!(summary["source"], serde_json::Value::Null);
+        assert_eq!(summary["findings"], serde_json::json!([]));
+
+        let secret = github_token();
+        let input = format!("k={secret}\n");
+        let (code, out, err) = run_erk(&[command, "--json"], input.as_bytes());
+        assert_eq!(code, Some(1), "{command} found json: {}", String::from_utf8_lossy(&err));
+        assert_no_secret_in_output(&out, &err, &secret, "schema whole json");
+        let summary = assert_report_schema(&out, &format!("{command} found whole json"));
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["findings"][0]["kind"], "github-pat");
+    }
+
+    // A file source, a built-in finding and a known label all fit the whole-input variant.
+    let dir = known_scratch("report-schema");
+    let state = dir.to_str().expect("utf-8 path");
+    let known_secret = known_phrase("rs");
+    let label = r#"schema "label"\name"#;
+    let env = [("ERK_E2E_KNOWN_SCHEMA", known_secret.as_str())];
+    let (code, _, err) =
+        run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_KNOWN_SCHEMA", "--label", label], b"", &env);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    let input = format!("token {known_secret} end\n");
+    let (code, out, err) = run_erk_env(&["scan", "--state-dir", state, "--json"], input.as_bytes(), &[]);
+    assert_eq!(code, Some(1), "known json: {}", String::from_utf8_lossy(&err));
+    assert_no_secret_in_output(&out, &err, &known_secret, "schema known json");
+    let summary = assert_report_schema(&out, "known whole json");
+    assert_eq!(summary["findings"][0]["kind"], "known");
+    assert_eq!(summary["findings"][0]["label"], label);
+
+    let path = dir.join("input.txt");
+    let secret = github_token();
+    let input = format!("token {secret}\n");
+    std::fs::write(&path, &input).expect("write input");
+    let path_str = path.to_str().expect("utf-8 path");
+    let scan = erk_scan::Scanner::default().scan(input.as_bytes()).expect("library scan");
+    let library = scan.report.to_json(Some(path_str));
+    assert_report_schema(library.as_bytes(), "library report json");
+    assert!(!library.contains(&secret), "library report JSON leaked the secret: {library}");
+    let (code, out, err) = run_erk(&["scan", "--json", path_str], b"");
+    assert_eq!(code, Some(1), "cli json: {}", String::from_utf8_lossy(&err));
+    assert_eq!(
+        without_placeholder_digests(&out),
+        without_placeholder_digests(format!("{library}\n").as_bytes()),
+        "CLI and library JSON agree apart from the per-process digest"
+    );
+}
+
+#[test]
+fn transcript_and_structured_json_summaries_validate_against_the_schema() {
+    let sample = transcript_sample();
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json"], sample.input.as_bytes());
+        assert_eq!(code, Some(1), "{command} transcript json: {}", String::from_utf8_lossy(&err));
+        let summary = assert_report_schema(&out, &format!("{command} transcript json"));
+        assert_eq!(summary["count"], 4);
+        let (code, out, err) = run_erk(&[command, "--transcript", "--json"], b"{\"ok\":true}\n");
+        assert_eq!(code, Some(0), "{command} clean transcript json: {}", String::from_utf8_lossy(&err));
+        let summary = assert_report_schema(&out, &format!("{command} clean transcript json"));
+        assert_eq!(summary["count"], 0);
+    }
+
+    let token = structured_token("sC7");
+    let log = format!("one\nvalue {token}\n");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--log", "--json"], log.as_bytes());
+        assert_eq!(code, Some(1), "{command} log json: {}", String::from_utf8_lossy(&err));
+        let summary = assert_report_schema(&out, &format!("{command} log json"));
+        assert_eq!(summary["count"], 1);
+        assert_eq!(summary["findings"][0]["path"], serde_json::Value::Null);
+        let (code, out, err) = run_erk(&[command, "--log", "--json"], b"clean\n");
+        assert_eq!(code, Some(0), "{command} clean log json: {}", String::from_utf8_lossy(&err));
+        assert_report_schema(&out, &format!("{command} clean log json"));
+    }
+
+    let (diff, secrets) = sample_multi_file_diff();
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--diff", "--json"], diff.as_bytes());
+        assert_eq!(code, Some(1), "{command} diff json: {}", String::from_utf8_lossy(&err));
+        for secret in &secrets {
+            assert_no_secret_in_output(&out, &err, secret, "schema diff json");
+        }
+        let summary = assert_report_schema(&out, &format!("{command} diff json"));
+        assert_eq!(summary["count"], 6);
+        assert!(summary["findings"][0]["path"].is_string());
+        let clean = "--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n old\n";
+        let (code, out, err) = run_erk(&[command, "--diff", "--json"], clean.as_bytes());
+        assert_eq!(code, Some(0), "{command} clean diff json: {}", String::from_utf8_lossy(&err));
+        assert_report_schema(&out, &format!("{command} clean diff json"));
+    }
 }
 
 #[test]
@@ -2871,6 +3097,7 @@ fn transcript_stdin_dash_and_omitted_file_match_and_json_summary_has_documented_
         assert!(err.is_empty(), "{command} json stderr: {}", String::from_utf8_lossy(&err));
         assert_no_transcript_secret(&out, &err, &sample.secrets, "transcript json");
         let summary: serde_json::Value = serde_json::from_slice(&out).expect("summary is valid JSON");
+        assert_eq!(summary["version"], 1);
         assert_eq!(summary["source"], serde_json::Value::Null);
         assert_eq!(summary["count"], 4);
         let findings = summary["findings"].as_array().expect("findings array");
@@ -2915,6 +3142,7 @@ fn transcript_stdin_dash_and_omitted_file_match_and_json_summary_has_documented_
         assert_eq!(code, Some(0), "{command} clean json: {}", String::from_utf8_lossy(&err));
         assert!(err.is_empty(), "{command} clean json stderr: {}", String::from_utf8_lossy(&err));
         let summary: serde_json::Value = serde_json::from_slice(&out).expect("clean summary is valid JSON");
+        assert_eq!(summary["version"], 1);
         assert_eq!(summary["source"], serde_json::Value::Null);
         assert_eq!(summary["count"], 0);
         assert_eq!(summary["findings"], serde_json::json!([]));
@@ -3211,6 +3439,7 @@ fn log_clean_input_and_json_summary_shape_and_source_escaping() {
         assert!(err.is_empty(), "{command} json stderr: {}", String::from_utf8_lossy(&err));
         assert_no_secret_in_output(&out, &err, &secret, "log json");
         let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+        assert_eq!(summary["version"], 1);
         assert_eq!(summary["source"], serde_json::Value::Null);
         assert_eq!(summary["count"], 1);
         let findings = summary["findings"].as_array().expect("findings array");
@@ -3369,6 +3598,7 @@ fn diff_json_summary_has_path_line_column_and_source() {
             assert_no_secret_in_output(&out, &err, secret, "diff json stdin");
         }
         let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+        assert_eq!(summary["version"], 1);
         assert_eq!(summary["source"], expected_source);
         assert_eq!(summary["count"], 6);
         let findings = summary["findings"].as_array().expect("findings array");
@@ -3566,6 +3796,7 @@ fn diff_errors_fail_closed_and_name_only_path_and_line() {
         let (code, out, err) = run_erk(&[command, "--diff", "--json"], b"");
         assert_eq!(code, Some(0), "{command} empty json: {}", String::from_utf8_lossy(&err));
         let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid empty summary");
+        assert_eq!(summary["version"], 1);
         assert_eq!(summary["count"], 0);
         assert_eq!(summary["findings"], serde_json::json!([]));
         assert_eq!(summary["source"], serde_json::Value::Null);
@@ -3629,6 +3860,7 @@ fn log_and_diff_match_known_secrets_with_state_dir_and_fail_closed_on_store_erro
             assert!(err.is_empty(), "{command} {mode} json stderr: {}", String::from_utf8_lossy(&err));
             assert_no_secret_in_output(&out, &err, &secret, "structured known json");
             let summary: serde_json::Value = serde_json::from_slice(&out).expect("valid JSON summary");
+            assert_eq!(summary["version"], 1);
             assert_eq!(summary["count"], 1);
             let finding = &summary["findings"][0];
             assert_eq!(finding["line"], 1);

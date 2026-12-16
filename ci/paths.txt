@@ -108,8 +108,10 @@ changelog.d/*                   -
 .claude/*                       -
 docs/benchmarks.md              rust
 docs/evals-baseline.json        rust
+docs/report.schema.json         rust
 # erk-eval reads every docs/**/*.md as ordinary text (its false-positive rate), so a docs change reruns
-# the eval, which runs in the Rust job: these need `rust`. The rest of docs/ builds nothing.
+# the eval, which runs in the Rust job: these need `rust`. e2e reads docs/report.schema.json. The rest
+# of docs/ builds nothing.
 docs/verification/*.md          tla rust
 docs/verification/*             tla
 docs/*.md                       rust

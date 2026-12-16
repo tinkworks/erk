@@ -59,6 +59,7 @@ rust_test(
     },
     deps = all_crate_deps(normal = True, normal_dev = True) + [
         "//crates/erk-core",
+        "//crates/erk-scan",
         "//crates/erk-testkit",
     ],
 )

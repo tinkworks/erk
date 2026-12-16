@@ -1,0 +1,112 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/tinkworks/erk/blob/main/docs/report.schema.json",
+  "title": "erk report JSON, version 1",
+  "description": "The JSON summary written by erk-scan's Report::to_json and by erk scan/redact --json. Version 1. Every report has version, source, findings and count; each finding has one position shape: start and end byte offsets for a whole-input report, line and field for a transcript report, or path, line and column for a diff or log report. No secret bytes appear in any report.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "source", "findings", "count"],
+  "properties": {
+    "version": { "$ref": "#/$defs/version" },
+    "source": { "$ref": "#/$defs/source" },
+    "findings": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/$defs/wholeFinding" },
+          { "$ref": "#/$defs/transcriptFinding" },
+          { "$ref": "#/$defs/structuredFinding" }
+        ]
+      }
+    },
+    "count": { "$ref": "#/$defs/count" }
+  },
+  "$defs": {
+    "version": {
+      "type": "integer",
+      "enum": [1]
+    },
+    "source": {
+      "type": ["string", "null"]
+    },
+    "count": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "kind": {
+      "type": "string",
+      "description": "Detector kind name, such as github-pat or known."
+    },
+    "placeholder": {
+      "type": "string",
+      "description": "The stable replacement text for this secret."
+    },
+    "label": {
+      "type": "string",
+      "description": "User-chosen label of a known-secret hit; present only for known findings."
+    },
+    "wholeFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "placeholder", "start", "end"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/kind" },
+        "placeholder": { "$ref": "#/$defs/placeholder" },
+        "label": { "$ref": "#/$defs/label" },
+        "start": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Byte offset of the finding's first byte in the input."
+        },
+        "end": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Byte offset one past the finding's last byte in the input; greater than start."
+        }
+      }
+    },
+    "transcriptFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["line", "field", "kind", "placeholder"],
+      "properties": {
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line number in the transcript."
+        },
+        "field": {
+          "type": "string",
+          "description": "Field path of the hit, such as message.content[0].text."
+        },
+        "kind": { "$ref": "#/$defs/kind" },
+        "placeholder": { "$ref": "#/$defs/placeholder" },
+        "label": { "$ref": "#/$defs/label" }
+      }
+    },
+    "structuredFinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "line", "column", "kind", "placeholder"],
+      "properties": {
+        "path": {
+          "type": ["string", "null"],
+          "description": "Reported file path for a diff hit, or null for a log hit."
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based line number in the reported file or input."
+        },
+        "column": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "1-based byte column within the scanned line content."
+        },
+        "kind": { "$ref": "#/$defs/kind" },
+        "placeholder": { "$ref": "#/$defs/placeholder" },
+        "label": { "$ref": "#/$defs/label" }
+      }
+    }
+  }
+}
