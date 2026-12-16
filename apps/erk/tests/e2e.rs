@@ -314,6 +314,14 @@ fn scratch(name: &str) -> erk_testkit::Scratch {
     erk_testkit::Scratch::new(&format!("e2e-{name}"))
 }
 
+/// A source file name with quote and backslash characters where the platform allows them, so the
+/// JSON summary's source escaping is exercised on Unix; Windows forbids both in a file name, and
+/// its absolute path already carries backslashes.
+fn json_source_path(dir: &std::path::Path, ext: &str) -> std::path::PathBuf {
+    let name = if cfg!(windows) { format!("a b.{ext}") } else { format!("a\"b\\c.{ext}") };
+    dir.join(name)
+}
+
 #[cfg(unix)]
 fn write(path: &std::path::Path, text: &str) {
     std::fs::create_dir_all(path.parent().expect("path has a parent")).expect("create parent dir");
@@ -3116,7 +3124,7 @@ fn transcript_stdin_dash_and_omitted_file_match_and_json_summary_has_documented_
     // A file source is echoed escaped in the JSON summary, and a field path with quotes and
     // backslashes stays valid JSON.
     let dir = scratch("transcript-json");
-    let path = dir.join("a\"b\\c.jsonl");
+    let path = json_source_path(&dir, "jsonl");
     let secret = transcript_token("jK8");
     std::fs::write(&path, sample.input.as_bytes()).expect("write transcript");
     let path_str = path.to_str().expect("utf-8 path");
@@ -3455,7 +3463,7 @@ fn log_clean_input_and_json_summary_shape_and_source_escaping() {
     }
 
     let dir = scratch("log-json");
-    let path = dir.join("a\"b\\c.log");
+    let path = json_source_path(&dir, "log");
     std::fs::write(&path, format!("clean\nvalue {secret}\n")).expect("write log");
     let path_str = path.to_str().expect("utf-8 path");
     let (code, out, err) = run_erk(&["scan", "--log", "--json", path_str], b"");
@@ -3585,7 +3593,7 @@ fn diff_scan_reports_path_line_and_column_for_add_delete_and_context_lines() {
 fn diff_json_summary_has_path_line_column_and_source() {
     let (diff, secrets) = sample_multi_file_diff();
     let dir = scratch("diff-json");
-    let path = dir.join("a\"b\\c.diff");
+    let path = json_source_path(&dir, "diff");
     std::fs::write(&path, &diff).expect("write diff");
     let path_str = path.to_str().expect("utf-8 path");
     for (args, expected_source) in
