@@ -10,16 +10,17 @@ and how waaagh and mek should pin erk. The stable interface itself is in [api.md
   workspace crate inherits it, and the internal path dependencies carry exact `=0.1.0` pins
   (`erk-core`, `erk-scan`, `erk-store`, `erk-testkit`, `erk-tot`). One version covers the whole
   workspace.
-- **Releases:** cut with `make release VERSION=X.Y.Z`, which opens the release PR; merging it
-  publishes the GitHub release and creates the immutable `vX.Y.Z` tag once the release is
-  published. Released changes are in `CHANGELOG.md`.
+- **v0.1.0 is released** (2026-12-16, tag `v0.1.0` at commit `7177ecc`). Releases are cut with
+  `make release VERSION=X.Y.Z`, which opens the release PR; merging it publishes the GitHub
+  release and creates the immutable `vX.Y.Z` tag once the release is published. Released changes
+  are in `CHANGELOG.md`.
 - **Changelog fragments pending:** the fragments in `changelog.d/` are folded into the next
   release's section in `CHANGELOG.md` by `make release`.
-- **crates.io publishing is approved in principle for public library crates only:** the owner
-  decided (2026-12-15, issue #33) to publish `erk-scan` and `erk-store` to crates.io, keeping the
-  CLI on its GitHub/Homebrew/container channels. Both library crates are opted in (they do not
-  inherit `publish = false`); the first publish is an owner console step at release time, and the
-  other crates stay unpublished. See "crates.io publishing" below.
+- **crates.io publishing is live for public library crates only:** the owner decided (2026-12-15,
+  issue #33) to publish `erk-scan` and `erk-store` to crates.io, keeping the CLI on its
+  GitHub/Homebrew/container channels. Both library crates are opted in (they do not inherit
+  `publish = false`), and `erk-scan` 0.1.0 and `erk-store` 0.1.0 are on crates.io; the other
+  crates stay unpublished. See "crates.io publishing" below.
 - **Toolchain:** `rust-version = "1.100"` in `Cargo.toml` and `clippy.toml`, with
   `rust-toolchain.toml` pinned to `1.100.1`; edition 2024; license `FSL-1.1-ALv2`. The MSRV
   follows the pinned toolchain (see [development.md](development.md#msrv)); a published library
@@ -180,20 +181,17 @@ Consumers should depend on `erk-scan` (and on `erk-store` only if they manage th
 store themselves), not on the other workspace crates. Because the API is 0.x, pin exact versions
 so an upstream release cannot change behavior or break the build unexpectedly.
 
-- **Once crates are published to crates.io** (approved in principle; not yet published): use an
-  exact version requirement in the consumer's manifest, for example in its workspace dependencies:
-  `erk-scan = "=0.1.0"` (and `erk-store = "=0.1.0"` if used), and commit `Cargo.lock`. An exact
-  pin means upgrades are deliberate; update the pin and lockfile in one pull request per release.
-  Do not use a floating `*`, `^0.1`, `>=` or branch dependency.
-- **Until the first publish** (the current state): pin by git tag or commit revision, or by
-  path during local co-development. There are no release tags yet, so today the exact form is a
-  commit pin, for example
-  `erk-scan = { git = "https://github.com/tinkworks/erk", rev = "<full-commit-sha>" }`, or a
-  `path = "../erk/crates/erk-scan"` while working side by side. Once a release is cut and tagged
-  `vX.Y.Z`, a tag pin such as
-  `erk-scan = { git = "https://github.com/tinkworks/erk", tag = "vX.Y.Z" }` names the release
-  directly; commit `Cargo.lock` either way (Cargo records the exact git revision in the lockfile).
-  Never depend on a floating branch (`branch = "main"`); never change a tag.
+- **Published crates (the current state):** use an exact version requirement in the consumer's
+  manifest, for example in its workspace dependencies: `erk-scan = "=0.1.0"` (and
+  `erk-store = "=0.1.0"` if used), and commit `Cargo.lock`. An exact pin means upgrades are
+  deliberate; update the pin and lockfile in one pull request per release. Do not use a floating
+  `*`, `^0.1`, `>=` or branch dependency.
+- **Git tag, commit revision, or path:** `v0.1.0` is tagged at `7177ecc`. A tag pin such as
+  `erk-scan = { git = "https://github.com/tinkworks/erk", tag = "v0.1.0" }` or a commit pin
+  `{ git = "https://github.com/tinkworks/erk", rev = "<full-commit-sha>" }` names the release
+  without crates.io; `path = "../erk/crates/erk-scan"` works while co-developing side by side.
+  Commit `Cargo.lock` either way (Cargo records the exact git revision in the lockfile). Never
+  depend on a floating branch (`branch = "main"`); never change a tag.
 - **Upgrades:** one consumer pull request per erk release bump, updating the pin (version, tag or
   rev) and `Cargo.lock`, with the consumer's full CI green. Read the release's changelog section
   for breaking changes and contract version bumps before merging.
@@ -207,17 +205,15 @@ so an upstream release cannot change behavior or break the build unexpectedly.
   2024, resolver 3); the repository pins `1.100.1` in `rust-toolchain.toml`. Keep the consumer's
   lockfile and toolchain compatible with that MSRV.
 
-## crates.io publishing: approved in principle
+## crates.io publishing: public library crates only
 
-**Status: approved in principle for public library crates only (owner decision, 2026-12-15,
-issue #33).** Publish `erk-scan`, and `erk-store` if it stays a public library; keep the CLI on
-its existing GitHub/Homebrew/container release channels and keep the template, CI and testkit
-crates (`erk-core`, `erk-attest`, `erk-classify`, `erk-eval`, `erk-testkit`) and the optional
-`erk-tot` adapter (which needs the git-pinned `tot-model`) unpublished with `publish = false`.
-Publishing uses crates.io trusted publishing after a one-time manual first
-publish, then `trustpub_only` is set once the trusted publisher is live. The first publish is an
-owner console step at erk's next release, flagged by the owner; until then no crate is published
-and consumers pin by git tag or commit revision.
+**Status: live for `erk-scan` and `erk-store` (owner decision 2026-12-15, issue #33; first
+published 2026-12-16 as `0.1.0`).** Keep the CLI on its existing GitHub/Homebrew/container
+release channels and keep the template, CI and testkit crates (`erk-core`, `erk-attest`,
+`erk-classify`, `erk-eval`, `erk-testkit`) and the optional `erk-tot` adapter (which needs the
+git-pinned `tot-model`) unpublished with `publish = false`. Publishing uses crates.io trusted
+publishing; trusted publishers are configured for repository `tinkworks/erk`, workflow
+`release.yml` and environment `crates-io`, with `trustpub_only` set.
 
 What exists now:
 
@@ -231,24 +227,23 @@ What exists now:
   `scripts/release/preflight.sh` warns on a dry run and fails a release if a publishable crate
   has never been published, because crates.io trusted publishing can create a new version of an
   existing crate but not a new crate.
-- First publish is manual: `scripts/release/first-publish.sh` publishes never-published crates
+- First publish was manual: `scripts/release/first-publish.sh` publishes never-published crates
   once with a personal crates.io token that has the `publish-new` scope, prints the trusted
   publisher page and values for each crate (repository owner/name, workflow `release.yml`,
-  environment `crates-io`), and tells you to revoke the token and merge the release PR. After
-  that, the release workflow publishes through trusted publishing from the `crates-io`
-  environment, with `trustpub_only` set once the trusted publisher is live.
-  `scripts/release/setup-github.sh` creates the `release` and `crates-io` environments.
+  environment `crates-io`), and tells you to revoke the token and merge the release PR. Both
+  crates' first `0.1.0` publish is done; future releases publish through trusted publishing from
+  the `crates-io` environment. `scripts/release/setup-github.sh` creates the `release` and
+  `crates-io` environments.
 - The license is `FSL-1.1-ALv2` (`[workspace.package] license` and `LICENSE-FSL.md`). The
   workspace's `tear-pbt` git dev-dependency is dropped on publish (dev-dependencies without a
   version are not required by published crates); no crate depends on `aws-lc-rs` (TLS/crypto uses
   `ring`).
 - The CLI is distributed separately from crates.io: the release workflow builds signed archives
   for the shipped targets with `cargo binstall` metadata in `apps/erk/Cargo.toml`, publishes a
-  container image, and updates the Homebrew tap formula.
+  container image, and updates the Homebrew tap formula (the tap job is skipped while repository
+  variable `HOMEBREW_TAP=false`).
 
 The decision (2026-12-15, issue #33) is option 1: publish public library crates only
 (`erk-scan` and `erk-store`), keep the CLI on GitHub archives/`cargo binstall`/Homebrew and the
-container image, and keep template/CI/testkit crates unpublished. Trusted publishing is used once
-live; set `trustpub_only` after the one-time manual first publish. The first publish is an owner
-console step at release time; until it happens consumers pin by git tag or commit revision, and
-after it by exact crates.io version.
+container image, and keep template/CI/testkit crates unpublished. Consumers pin exact crates.io
+versions (`=0.1.0`) or git tag/commit when not using crates.io.
