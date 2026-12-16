@@ -260,6 +260,26 @@ def make_filler(rng, name):
         return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
     if base == "base64_png":
         return "iVBORw0KGgoAAAANSUhEUg" + rng.pick(ALPHABETS["base64"], 48)
+    if base == "nonce":
+        return rng.pick(ALPHABETS["base64"], 24)
+    if base == "etag":
+        return rng.pick(ALPHABETS["base64"], 32)
+    if base == "request_id":
+        return rng.pick(ALPHABETS["url-safe"], 32)
+    if base == "cache_key":
+        return rng.pick(ALPHABETS["url-safe"], 43)
+    if base == "font_data":
+        return rng.pick(ALPHABETS["base64"], 60)
+    if base == "prom_instance":
+        return rng.pick(ALPHABETS["alnum"], 20)
+    if base == "react_id":
+        return rng.pick(ALPHABETS["url-safe"], 28)
+    if base == "deploy_nonce":
+        return rng.pick(ALPHABETS["alnum"], 32)
+    if base == "minified_value":
+        return rng.pick(ALPHABETS["alnum"], 28)
+    if base == "publishable_body":
+        return rng.pick(ALPHABETS["alnum"], 40)
     if base in ("ident_snake", "ident_kebab", "ident_camel"):
         words = [WORDS[rng.below(len(WORDS))] for _ in range(5)]
         if base == "ident_snake":

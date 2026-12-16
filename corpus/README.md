@@ -78,11 +78,20 @@ From `python3 scripts/corpus.py size`:
 
 | Kind | Items | Secret | Not-secret | Bytes |
 | --- | ---: | ---: | ---: | ---: |
-| transcript | 16 | 8 | 8 | 6174 |
-| diff | 16 | 8 | 8 | 4659 |
-| log | 16 | 8 | 8 | 3962 |
-| config | 16 | 8 | 8 | 2453 |
-| **total** | **64** | **32** | **32** | **17248** |
+| transcript | 18 | 8 | 10 | 6816 |
+| diff | 17 | 8 | 9 | 4894 |
+| log | 20 | 8 | 12 | 4532 |
+| config | 19 | 8 | 11 | 2788 |
+| **total** | **74** | **32** | **42** | **19030** |
+
+Ten not-secret items are entropy false-positive slices (`config-deploy-nonce`, `config-etag`,
+`config-font-embed`, `diff-react-data-id`, `log-csp-nonce`, `log-minified-bundle`,
+`log-prometheus-scrape`, `log-x-request-id`, `transcript-cache-key-restore`,
+`transcript-publishable-key-snippet`): realistic random-looking values that are not secrets (a CSP
+nonce, an ETag, opaque request and cache ids, embedded font bytes, a publishable key, a minified
+bundle identifier, a metrics instance label, a deployment nonce) and that the entropy detector
+flags. They exist so the tot classifier's false-positive cut can be measured (#98, #28); an e2e
+test keeps exactly these flagged and every other negative clean.
 
 ## Specs
 
@@ -155,6 +164,16 @@ to:
 | `config-url-password` | config | secret | `url-password` | config TOML preview URL with a password | line 62 |
 | `config-yaml-placeholders-and-refs` | config | not-secret | `—` | config YAML placeholders and references | line 63 |
 | `config-yaml-secret-api-key` | config | secret | `yaml-secret` | config YAML nested api_key line | line 64 |
+| `transcript-cache-key-restore` | transcript | not-secret | `—` | transcript cache restore with an opaque key | line 65 |
+| `transcript-publishable-key-snippet` | transcript | not-secret | `—` | transcript writing a Stripe publishable key | line 66 |
+| `diff-react-data-id` | diff | not-secret | `—` | diff adding an HTML data attribute | line 67 |
+| `log-csp-nonce` | log | not-secret | `—` | log lines with a CSP nonce | line 68 |
+| `log-x-request-id` | log | not-secret | `—` | log lines with an opaque request id | line 69 |
+| `log-prometheus-scrape` | log | not-secret | `—` | log line with a Prometheus instance label | line 70 |
+| `log-minified-bundle` | log | not-secret | `—` | log lines with a minified bundle identifier | line 71 |
+| `config-etag` | config | not-secret | `—` | config TOML CDN etag | line 72 |
+| `config-font-embed` | config | not-secret | `—` | config TOML embedded font data | line 73 |
+| `config-deploy-nonce` | config | not-secret | `—` | config .env deployment nonce | line 74 |
 
 ### Templates and placeholders
 
@@ -165,7 +184,9 @@ random characters of its alphabet, with body length `len`; `high-entropy` recipe
 Negative templates and some positive surroundings draw look-alike placeholders from fixed
 alphabets and word lists: `{sha256}`, `{sha1}`, `{short_sha}`, `{uuid}`, `{base64_png}`,
 `{ident_snake}`, `{ident_kebab}` and `{ident_camel}` (with numbered variants such as
-`{sha256_2}` for distinct values). They make digests, SHAs, UUIDs, PNG data URIs, long
+`{sha256_2}` for distinct values), plus the entropy false-positive fillers `{nonce}`, `{etag}`,
+`{request_id}`, `{cache_key}`, `{font_data}`, `{prom_instance}`, `{react_id}`, `{deploy_nonce}`,
+`{minified_value}` and `{publishable_body}`. They make digests, SHAs, UUIDs, PNG data URIs, long
 identifiers and benign settings that are not secrets.
 
 Secret recipes name the service's fixed provider prefix where one exists, or a generic value for a
@@ -180,7 +201,8 @@ context detector (`secret-assignment`, `env-secret`, `json-secret`, `yaml-secret
 - One secret per positive keeps labels exact; overlapping, split or multi-secret documents are out
   of scope.
 - Negatives are look-alikes that are not secrets: digests, SHAs, UUIDs, placeholders, benign
-  settings, localhost URLs and paths, long wordy identifiers, and base64 data assets.
+  settings, localhost URLs and paths, long wordy identifiers, base64 data assets, and the ten
+  entropy false-positive slices above (kept flagged on purpose, not a claim that they are clean).
 - The manifest is data, not code: changing it changes the corpus, and `check` is only as strong as
   the reviewed generator and manifest in the repository.
 - erk is a best effort, not a guarantee.
