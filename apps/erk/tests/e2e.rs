@@ -2287,6 +2287,7 @@ fn decode_json_string(literal: &str) -> Vec<u8> {
 /// The #23 corpus negatives that are entropy false positives on purpose (#98, #28): realistic
 /// random-looking non-secrets the entropy detector flags. The corpus test asserts each is flagged
 /// and no other negative is.
+#[cfg(unix)]
 const ENTROPY_FP_SLICES: &[&str] = &[
     "config-deploy-nonce",
     "config-etag",
@@ -2303,6 +2304,7 @@ const ENTROPY_FP_SLICES: &[&str] = &[
 /// Negatives are clean except the documented entropy false-positive slices, whose whole point is
 /// to let the tot classifier's false-positive cut be measured (#98, #28). Each listed id must
 /// still produce at least one high-entropy finding; any other negative must produce none.
+#[cfg(unix)]
 fn check_negative_findings(negatives: &[(String, Vec<u8>)]) {
     let mut flagged = Vec::new();
     for (id, body) in negatives {
