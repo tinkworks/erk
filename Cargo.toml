@@ -17,7 +17,7 @@ repository = "https://github.com/tinkworks/erk"
 keywords = ["secrets", "redaction", "cli"]
 categories = ["command-line-utilities"]
 # Opt-in crates.io publishing: a crate that drops `publish.workspace = true` is published by the
-# release workflow (scripts/release/publish.sh; README "Releases → crates.io").
+# release workflow (release-plan's `publish`, README "Releases → crates.io").
 publish = false
 
 # Every crate inherits deps from here, so each dependency is built with one feature set no matter

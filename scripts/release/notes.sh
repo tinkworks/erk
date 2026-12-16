@@ -6,9 +6,13 @@
 # almost nothing but Dependabot PRs).
 set -euo pipefail
 tag="$1" version="${1#v}" rev="${2:-$1}" repo="${GITHUB_REPOSITORY:-tinkworks/erk}"
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+plan="$(bash "$here/plan-binary.sh")"
 prev="$(git describe --tags --abbrev=0 --match 'v*' "${rev}^" 2>/dev/null || true)"
 url="https://github.com/${repo}/releases/download/${tag}"
-section="$(bash "$(dirname "${BASH_SOURCE[0]}")/changelog.sh" section "$version")"
+# A repository without a CHANGELOG.md has no section to print; release-plan's section exits 2 there.
+section=""
+if [[ -f CHANGELOG.md ]]; then section="$("$plan" changelog section "$version")"; fi
 [[ -n "$section" ]] && printf '%s\n\n' "$section"
 echo "## Changes${prev:+ since $prev}"
 echo

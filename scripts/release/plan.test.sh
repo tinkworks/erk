@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 mkdir -p "$tmp/repo/scripts/release" "$tmp/repo/scripts/ci"
-cp "$here/plan.sh" "$tmp/repo/scripts/release/"
+cp "$here/plan.sh" "$here/plan-binary.sh" "$tmp/repo/scripts/release/"
 printf '#!/bin/sh\n[ "$*" = tinkworks/release-plan ] && echo "%s/release-plan"\n' "$tmp" >"$tmp/repo/scripts/ci/pinned-binary.sh"
 # Records its arguments, one call per line. FAKE_CHECK and FAKE_RC are its exit codes.
 cat >"$tmp/release-plan" <<'FAKE'

@@ -186,6 +186,6 @@ mod tests {
             "rust=true tla=true loom=false kani= release=false"
         );
         assert_eq!(show(&["Cargo.toml"]), "rust=true tla=false loom=true kani= release=true");
-        assert_eq!(show(&["scripts/release/publish.sh"]), "rust=true tla=false loom=false kani= release=true");
+        assert_eq!(show(&["scripts/release/notes.sh"]), "rust=true tla=false loom=false kani= release=true");
     }
 }

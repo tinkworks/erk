@@ -44,10 +44,10 @@ erk follows [Semantic Versioning](https://semver.org/), with Cargo's 0.x rule be
   New items, new detector kinds, new additive methods, new `#[non_exhaustive]` error variants
   and new optional report fields are additive within the current compatible version.
 - **Once a crate is published,** CI's `semver` job runs `cargo semver-checks` through
-  `scripts/release/publish.sh api`: on a pull request it checks a released crate at its published
+  `release-plan publish api`: on a pull request it checks a released crate at its published
   version as a minor release, so any breaking change fails until the version is bumped (or the PR
   is labeled `breaking-change`, which skips the check so a release PR can carry the bump).
-  `scripts/release/publish.sh semver` runs the same check on a release against a pending crate's
+  `release-plan publish semver` runs the same check on a release against a pending crate's
   last release.
 - All workspace crates share one version and move together; consumers should not mix crate
   versions from different workspace revisions.
@@ -60,7 +60,7 @@ Releases are made from a verified green `main`:
   `release/vX.Y.Z` from `origin/main`, calls `scripts/release/set-version.sh` to set the workspace
   version and the exact `=X.Y.Z` internal pins, refreshes lockfiles without upgrading
   dependencies (`cargo update --workspace --offline`), folds `changelog.d/` fragments and
-  `CHANGELOG.md`'s Unreleased entries into the release section (`scripts/release/changelog.sh
+  `CHANGELOG.md`'s Unreleased entries into the release section (`release-plan changelog
   cut`), commits, pushes and opens the release pull request. The release workflow runs the full
   build, package and smoke test as a dry run on that PR. Merging the release PR publishes the
   release with tag `vX.Y.Z`: GitHub release archives for the shipped targets, container image,
@@ -93,8 +93,8 @@ issue as the slug. The rules are in [changelog.d/README.md](../changelog.d/READM
 - Tests, docs, CI and scripts need no fragment. A PR that changes shipped code (`crates/`,
   `apps/`) with nothing to tell users takes the `no-changelog` label or a `No changelog: <reason>`
   line in its body.
-- CI checks fragment names and bodies with `scripts/release/changelog.sh check` and
-  `scripts/ci/fragment.sh`.
+- CI checks fragment names and bodies with `release-plan changelog check` and
+  `release-plan changelog need`.
 - This documentation PR changes no shipped code and needs no fragment.
 
 ## Independent contract versions
@@ -219,10 +219,10 @@ What exists now:
 
 - `[workspace.package] publish = false` in the root `Cargo.toml`, inherited by every crate that
   keeps `publish.workspace = true`. `erk-scan` and `erk-store` drop that inheritance, so
-  `scripts/release/publish.sh list` prints both and the release workflow packages them on every
+  `release-plan publish list` prints both and the release workflow packages them on every
   run and publishes pending versions. Every other crate (`erk-core`, `erk-attest`,
   `erk-classify`, `erk-eval`, `erk-testkit`, `erk-tot`, the `erk` CLI) stays unpublished.
-- `scripts/release/publish.sh` lists, packages (`cargo package --locked`), checks semver against
+- `release-plan publish` lists, packages (`cargo package --locked`), checks semver against
   released versions and publishes pending crates (`cargo publish --locked`) in dependency order;
   `scripts/release/preflight.sh` warns on a dry run and fails a release if a publishable crate
   has never been published, because crates.io trusted publishing can create a new version of an
