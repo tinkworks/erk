@@ -447,7 +447,7 @@ mod tests {
         check("kani=", &[]);
         check("release=false", &["apps/erk/src/main.rs", "crates/erk-core/src/lib.rs"]);
         check("release=false", &["docs/ci.md", "README.md"]);
-        check("release=true", &["scripts/release/publish.sh"]);
+        check("release=true", &["scripts/release/notes.sh"]);
         check("release=true", &["apps/erk/src/main.rs", "scripts/release/set-version.sh"]);
         check("release=true", &[".github/workflows/release.yml"]);
         check("release=false", &["changelog.d/x.fixed.md"]);

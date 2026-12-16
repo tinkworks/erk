@@ -83,6 +83,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install release-plan
+        run: echo "RELEASE_PLAN=$(scripts/ci/pinned-binary.sh tinkworks/release-plan)" >> "$GITHUB_ENV"
       - name: Resolve and validate version
         id: v
         env:
@@ -395,16 +397,18 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      - name: Install release-plan
+        run: echo "RELEASE_PLAN=$(scripts/ci/pinned-binary.sh tinkworks/release-plan)" >> "$GITHUB_ENV"
       - name: Publishable crates
         id: list
         run: |
           set -euo pipefail
-          crates=$(bash scripts/release/publish.sh list)
+          crates=$("$RELEASE_PLAN" publish list)
           echo "${crates:-none}"
           if [[ -n "$crates" ]]; then publishable=true; else publishable=false; fi
           echo "publishable=$publishable" >> "$GITHUB_OUTPUT"
       - name: Package
-        run: bash scripts/release/publish.sh package
+        run: '"$RELEASE_PLAN" publish package'
 
   # Draft → upload → attest → verify → publish. Re-runs are idempotent: an existing draft gets
   # `upload --clobber`, an already-published release is left alone (GitHub releases are immutable).
@@ -441,6 +445,8 @@ jobs:
         with:
           name: release-dist
           path: dist
+      - name: Install release-plan
+        run: echo "RELEASE_PLAN=$(scripts/ci/pinned-binary.sh tinkworks/release-plan)" >> "$GITHUB_ENV"
       - name: Build provenance for every released file
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -593,6 +599,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
+      - name: Install release-plan
+        run: echo "RELEASE_PLAN=$(scripts/ci/pinned-binary.sh tinkworks/release-plan)" >> "$GITHUB_ENV"
       - id: tools
         shell: bash
         # Pinned in ci/tools.txt (one version for CI and `make tools`).
@@ -602,11 +610,11 @@ jobs:
           tool: ${{ steps.tools.outputs.list }}
       # Against each crate's last release; a crate's first release has no baseline and is skipped.
       - name: No accidental breaking change
-        run: bash scripts/release/publish.sh semver
+        run: '"$RELEASE_PLAN" publish semver'
       - name: Publish
         run: |
           set -euo pipefail
-          pending=$(bash scripts/release/publish.sh pending)
+          pending=$("$RELEASE_PLAN" publish pending)
           if [[ -z "$pending" ]]; then echo "nothing to publish: every crate is on the index"; exit 0; fi
           echo "$pending"
           ua="erk-release (github.com/${GITHUB_REPOSITORY})"
@@ -625,4 +633,4 @@ jobs:
               echo "::warning::could not revoke the crates.io token; it expires on its own within 30 minutes"
           }
           trap revoke EXIT
-          CARGO_REGISTRY_TOKEN="$token" bash scripts/release/publish.sh publish
+          CARGO_REGISTRY_TOKEN="$token" "$RELEASE_PLAN" publish publish

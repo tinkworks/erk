@@ -38,7 +38,7 @@ EDITS = {
     "app": ("apps/erk/src/cmd/env.rs", "let mut s = String::new();"),
     "core": ("crates/erk-core/src/stats.rs", "let s = s.trim();"),
 }
-SKIP = "not (binary(e2e) & test(/license_is_one_choice_|publish_|release_|set_version_/))"
+SKIP = "not (binary(e2e) & test(/license_is_one_choice_|first_publish_|release_|set_version_/))"
 CARGO = {
     "lint": ["clippy", "--locked", "--all-targets", "--profile", "ci", "--", "-D", "warnings"],
     "test": ["nextest", "run", "--locked", "--cargo-profile", "ci", "--profile", "ci", "-E", SKIP],
