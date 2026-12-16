@@ -13,15 +13,17 @@ and how waaagh and mek should pin erk. The stable interface itself is in [api.md
   (`Makefile` target `release`, `scripts/release/`); the first release will be cut with it.
 - **Changelog fragments pending:** 24 fragments are in `changelog.d/` under `## [Unreleased]` in
   `CHANGELOG.md`; the next release folds them in.
-- **crates.io publishing is pending an owner decision:** every crate currently inherits
-  `publish = false` from `[workspace.package]`, no crate is on crates.io, and no publishing
-  action has been taken. See "crates.io publishing" below.
+- **crates.io publishing is approved in principle for public library crates only:** the owner
+  decided (2026-12-15, issue #33) to publish `erk-scan` (and `erk-store` if it stays a public
+  library) to crates.io, keeping the CLI on its GitHub/Homebrew/container channels. No crate is
+  on crates.io yet: every crate still inherits `publish = false`, and the first publish is an
+  owner console step at erk's next release. See "crates.io publishing" below.
 - **Toolchain:** `rust-version = "1.100"` in `Cargo.toml` and `clippy.toml`, with
   `rust-toolchain.toml` pinned to `1.100.1`; edition 2024; license `FSL-1.1-ALv2`. The MSRV
   follows the pinned toolchain (see [development.md](development.md#msrv)); a published library
   crate may declare an older `rust-version` only with a CI job that tests it.
 
-This documentation change does not bump the version, edit a manifest, cut a release, push a tag
+This documentation update does not bump the version, edit a manifest, cut a release, push a tag
 or publish anything.
 
 ## Crate versioning policy
@@ -176,12 +178,12 @@ Consumers should depend on `erk-scan` (and on `erk-store` only if they manage th
 store themselves), not on the other workspace crates. Because the API is 0.x, pin exact versions
 so an upstream release cannot change behavior or break the build unexpectedly.
 
-- **Once crates are published to crates.io** (requires the owner decision below): use an exact
-  version requirement in the consumer's manifest, for example in its workspace dependencies:
+- **Once crates are published to crates.io** (approved in principle; not yet published): use an
+  exact version requirement in the consumer's manifest, for example in its workspace dependencies:
   `erk-scan = "=0.1.0"` (and `erk-store = "=0.1.0"` if used), and commit `Cargo.lock`. An exact
   pin means upgrades are deliberate; update the pin and lockfile in one pull request per release.
   Do not use a floating `*`, `^0.1`, `>=` or branch dependency.
-- **Until publishing is approved** (the current state): pin by git tag or commit revision, or by
+- **Until the first publish** (the current state): pin by git tag or commit revision, or by
   path during local co-development. There are no release tags yet, so today the exact form is a
   commit pin, for example
   `erk-scan = { git = "https://github.com/tinkworks/erk", rev = "<full-commit-sha>" }`, or a
@@ -203,11 +205,16 @@ so an upstream release cannot change behavior or break the build unexpectedly.
   2024, resolver 3); the repository pins `1.100.1` in `rust-toolchain.toml`. Keep the consumer's
   lockfile and toolchain compatible with that MSRV.
 
-## crates.io publishing: pending owner decision
+## crates.io publishing: approved in principle
 
-**Status: pending owner decision.** Issue #33's final done-when item is that the owner has
-decided whether erk publishes to crates.io. That decision has not been made; this repository does
-not publish any crate today.
+**Status: approved in principle for public library crates only (owner decision, 2026-12-15,
+issue #33).** Publish `erk-scan`, and `erk-store` if it stays a public library; keep the CLI on
+its existing GitHub/Homebrew/container release channels and keep the template, CI and testkit
+crates (`erk-core`, `erk-attest`, `erk-classify`, `erk-eval`, `erk-testkit`) unpublished with
+`publish = false`. Publishing uses crates.io trusted publishing after a one-time manual first
+publish, then `trustpub_only` is set once the trusted publisher is live. The first publish is an
+owner console step at erk's next release, flagged by the owner; until then no crate is published
+and consumers pin by git tag or commit revision.
 
 What exists now:
 
@@ -235,25 +242,12 @@ What exists now:
   for the shipped targets with `cargo binstall` metadata in `apps/erk/Cargo.toml`, publishes a
   container image, and updates the Homebrew tap formula.
 
-Options for the owner:
-
-1. **Publish public library crates only (recommended):** `erk-scan`, and `erk-store` if
-   waaagh/mek need to manage the known-secret store through the library. Keep the CLI's existing
-   release channels (GitHub archives, `cargo binstall`, Homebrew, container image) and keep the
-   template, CI and test crates (`erk-core`, `erk-attest`, `erk-classify`, `erk-eval`,
-   `erk-testkit`) unpublished with `publish = false`.
-2. **Publish all public workspace crates:** including the CLI `erk` crate; more crates to version,
-   document and semver-check, and it would put template utilities on crates.io without a
-   consumer contract.
-3. **Do not publish to crates.io:** consumers pin by git tag or commit (as above) indefinitely.
-
-**Question for the owner:** should `erk-scan` and `erk-store` be published to crates.io at the
-next release (and should any other crate, such as the `erk` CLI, be published too), using
-crates.io trusted publishing from the release workflow after a one-time manual first publish, or
-should erk stay unpublished and be consumed by git tag or commit? Recommendation: publish only
-the public library crates (`erk-scan`, plus `erk-store` if it is a consumer need) once the owner
-approves, keep template/CI/testkit crates unpublished, and use trusted publishing from the
-release workflow starting at the next release after a manual first publish for the new crates.
+The decision (2026-12-15, issue #33) is option 1: publish public library crates only
+(`erk-scan`, and `erk-store` if needed), keep the CLI on GitHub archives/`cargo binstall`/Homebrew
+and the container image, and keep template/CI/testkit crates unpublished. Trusted publishing is
+used once live; set `trustpub_only` after the one-time manual first publish. The first publish is
+an owner console step at erk's next release, then consumers pin by exact crates.io version (or by
+git tag/rev until then).
 
 No registry action (no `publish` flag change, no `cargo publish`, no token setup) is part of this
-pull request. Issue #33 cannot close until the owner decides.
+pull request; the owner performs the first publish at release time.

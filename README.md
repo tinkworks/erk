@@ -8,7 +8,8 @@ The scanner, the `scan`, `redact` (including `--transcript` for Claude Code JSON
 for unified diffs and `--log` for line-oriented logs) and `hook` commands (including matching
 enrolled known secrets), and the `known` store commands below work, and the library streams input
 with a bounded carry buffer. Release tooling exists (`make release VERSION=X.Y.Z`), but no release
-has been cut yet, and whether crates are published to crates.io is pending an owner decision (see
+has been cut yet. Crates.io publishing of the public library crates is approved in principle; the
+first publish is an owner step at the next release (see
 [docs/versioning.md](docs/versioning.md)). The public library contract is in
 [docs/api.md](docs/api.md); versioning, release and pinning rules are in
 [docs/versioning.md](docs/versioning.md). A failure to scan
