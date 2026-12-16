@@ -2,7 +2,9 @@
 
 Finds secrets in bytes and redacts them: one call takes text and returns it with each secret
 replaced by a placeholder such as `[ERK:github-pat:3f9a0c21]`, plus a report of each secret's kind and
-position that never holds the secret itself. See the crate docs (`src/lib.rs`) for the API.
+position that never holds the secret itself. See the crate docs (`src/lib.rs`) for the API, and
+[docs/api.md](../../docs/api.md) for the public contract and versioning and pinning rules in
+[docs/versioning.md](../../docs/versioning.md).
 
 erk is a best effort, not a guarantee: a secret in a format no detector knows passes through
 unchanged, and a pattern can match text that is not a secret. Read what it reports before relying on it.
