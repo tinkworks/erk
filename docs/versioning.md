@@ -10,22 +10,20 @@ and how waaagh and mek should pin erk. The stable interface itself is in [api.md
   workspace crate inherits it, and the internal path dependencies carry exact `=0.1.0` pins
   (`erk-core`, `erk-scan`, `erk-store`, `erk-testkit`, `erk-tot`). One version covers the whole
   workspace.
-- **No release has been cut yet:** there are no `v*` tags. The release tooling exists
-  (`Makefile` target `release`, `scripts/release/`); the first release will be cut with it.
-- **Changelog fragments pending:** the fragments in `changelog.d/` are folded into `## [Unreleased]`
-  in `CHANGELOG.md` by the next release.
+- **Releases:** cut with `make release VERSION=X.Y.Z`, which opens the release PR; merging it
+  publishes the GitHub release and creates the immutable `vX.Y.Z` tag once the release is
+  published. Released changes are in `CHANGELOG.md`.
+- **Changelog fragments pending:** the fragments in `changelog.d/` are folded into the next
+  release's section in `CHANGELOG.md` by `make release`.
 - **crates.io publishing is approved in principle for public library crates only:** the owner
-  decided (2026-12-15, issue #33) to publish `erk-scan` (and `erk-store` if it stays a public
-  library) to crates.io, keeping the CLI on its GitHub/Homebrew/container channels. No crate is
-  on crates.io yet: every crate still inherits `publish = false`, and the first publish is an
-  owner console step at erk's next release. See "crates.io publishing" below.
+  decided (2026-12-15, issue #33) to publish `erk-scan` and `erk-store` to crates.io, keeping the
+  CLI on its GitHub/Homebrew/container channels. Both library crates are opted in (they do not
+  inherit `publish = false`); the first publish is an owner console step at release time, and the
+  other crates stay unpublished. See "crates.io publishing" below.
 - **Toolchain:** `rust-version = "1.100"` in `Cargo.toml` and `clippy.toml`, with
   `rust-toolchain.toml` pinned to `1.100.1`; edition 2024; license `FSL-1.1-ALv2`. The MSRV
   follows the pinned toolchain (see [development.md](development.md#msrv)); a published library
   crate may declare an older `rust-version` only with a CI job that tests it.
-
-This documentation update does not bump the version, edit a manifest, cut a release, push a tag
-or publish anything.
 
 ## Crate versioning policy
 
@@ -223,22 +221,23 @@ and consumers pin by git tag or commit revision.
 
 What exists now:
 
-- `[workspace.package] publish = false` in the root `Cargo.toml`, inherited by every crate (each
-  member sets `publish.workspace = true`). `scripts/release/publish.sh list` therefore prints
-  nothing, the release workflow's `crates-io` job is a no-op, and no crate has been published.
-- The release tooling is opt-in and ready: a crate that stops inheriting `publish = false` (drops
-  `publish.workspace = true`) becomes publishable, and `scripts/release/publish.sh` then lists,
-  packages (`cargo package --locked`), checks semver against released versions and publishes
-  pending crates (`cargo publish --locked`) in dependency order; `scripts/release/preflight.sh`
-  fails a release if a publishable crate has never been published, because crates.io trusted
-  publishing can create a new version of an existing crate but not a new crate.
+- `[workspace.package] publish = false` in the root `Cargo.toml`, inherited by every crate that
+  keeps `publish.workspace = true`. `erk-scan` and `erk-store` drop that inheritance, so
+  `scripts/release/publish.sh list` prints both and the release workflow packages them on every
+  run and publishes pending versions. Every other crate (`erk-core`, `erk-attest`,
+  `erk-classify`, `erk-eval`, `erk-testkit`, `erk-tot`, the `erk` CLI) stays unpublished.
+- `scripts/release/publish.sh` lists, packages (`cargo package --locked`), checks semver against
+  released versions and publishes pending crates (`cargo publish --locked`) in dependency order;
+  `scripts/release/preflight.sh` warns on a dry run and fails a release if a publishable crate
+  has never been published, because crates.io trusted publishing can create a new version of an
+  existing crate but not a new crate.
 - First publish is manual: `scripts/release/first-publish.sh` publishes never-published crates
   once with a personal crates.io token that has the `publish-new` scope, prints the trusted
   publisher page and values for each crate (repository owner/name, workflow `release.yml`,
   environment `crates-io`), and tells you to revoke the token and merge the release PR. After
   that, the release workflow publishes through trusted publishing from the `crates-io`
-  environment. `scripts/release/setup-github.sh` creates the `release` and `crates-io`
-  environments.
+  environment, with `trustpub_only` set once the trusted publisher is live.
+  `scripts/release/setup-github.sh` creates the `release` and `crates-io` environments.
 - The license is `FSL-1.1-ALv2` (`[workspace.package] license` and `LICENSE-FSL.md`). The
   workspace's `tear-pbt` git dev-dependency is dropped on publish (dev-dependencies without a
   version are not required by published crates); no crate depends on `aws-lc-rs` (TLS/crypto uses
@@ -248,11 +247,8 @@ What exists now:
   container image, and updates the Homebrew tap formula.
 
 The decision (2026-12-15, issue #33) is option 1: publish public library crates only
-(`erk-scan`, and `erk-store` if needed), keep the CLI on GitHub archives/`cargo binstall`/Homebrew
-and the container image, and keep template/CI/testkit crates unpublished. Trusted publishing is
-used once live; set `trustpub_only` after the one-time manual first publish. The first publish is
-an owner console step at erk's next release, then consumers pin by exact crates.io version (or by
-git tag/rev until then).
-
-No registry action (no `publish` flag change, no `cargo publish`, no token setup) is part of this
-pull request; the owner performs the first publish at release time.
+(`erk-scan` and `erk-store`), keep the CLI on GitHub archives/`cargo binstall`/Homebrew and the
+container image, and keep template/CI/testkit crates unpublished. Trusted publishing is used once
+live; set `trustpub_only` after the one-time manual first publish. The first publish is an owner
+console step at release time; until it happens consumers pin by git tag or commit revision, and
+after it by exact crates.io version.

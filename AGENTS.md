@@ -3,8 +3,10 @@
 Finds and removes secrets from text before it leaves your machine: transcripts, diffs, logs.
 
 A library and a CLI. waaagh (the agent orchestrator) and mek's clients and server link it. It must
-work on a stream. Status: milestone 1 (scanner, redaction, eval, CLI) is done; known-secret matching,
-streaming, verification and integrations are in progress (milestones 2-6 in the issue tracker).
+work on a stream. Status: the scanner, redaction, CLI, known-secret matching, streaming, hook,
+transcript/diff/log modes, eval corpus, property/fuzz/TLA+ verification and benchmarks are
+implemented; waaagh/mek integrations (#30-#34) and the tot classifier evaluation (#28, opt-in
+wiring merged, disabled by default) remain open in the issue tracker.
 
 ## Purpose
 
@@ -29,10 +31,10 @@ These get property tests, fuzz targets and, where possible, a TLA+ or Lean proof
 
 ## Next
 
-- Known-secret matching (milestone 2; design in `docs/known-secrets.md`).
-- Streaming scanner and transcript, diff and hook inputs (milestone 3).
-- Verification: property tests, fuzz targets and TLA+ (milestone 4; Lean not adopted per #21).
-- Measure erk's own benchmark rows (`docs/benchmarks.md`; the template's rows are deleted).
+- Integrate erk into waaagh and mek (#30-#32, report schema #34; comments with the API/report
+  schema are posted, sibling changes are coordinated by the tinkworks session).
+- Resolve the tot classifier evaluation/threshold (#28 with tot#13; classifier stays opt-in and
+  disabled by default until the #23 corpus shows a justified operating point).
 
 ## Working rules
 
