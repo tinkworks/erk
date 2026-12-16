@@ -92,6 +92,6 @@ pub use known::{
     EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
     RecordError, TAG_LEN, WINDOW_LEN, enroll,
 };
-pub use report::{Finding, Kind, KindName, Placeholder, Report};
+pub use report::{Finding, Kind, KindName, Placeholder, REPORT_JSON_VERSION, Report};
 pub use scan::{MAX_PASSES, Scan, Scanner};
 pub use stream::{STREAM_CARRY_BYTES, StreamScanner};

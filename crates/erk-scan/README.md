@@ -44,6 +44,29 @@ hashes (issue #8) will replace it with its own documented scheme.
 
 The examples below leave the digest out: `[ERK:github-pat]` stands for `[ERK:github-pat:<digest>]`.
 
+## Report JSON
+
+`Report::to_json(source: Option<&str>) -> String` renders the whole scan report as one line of
+versioned JSON with no trailing newline, and `REPORT_JSON_VERSION` is the current version (`1`):
+
+```text
+{"version":1,"source":"file.txt","findings":[{"kind":"github-pat","placeholder":"[ERK:github-pat:<digest>]","start":6,"end":46}],"count":1}
+```
+
+- Keys are written in a fixed order: top-level `version`, `source`, `findings`, `count`; each
+  finding has `kind`, `placeholder`, `label` (only when `Finding::label()` is `Some`, which is a
+  known-secret hit), `start` and `end`.
+- `source` is the string passed by the caller, or `null` for `None`; `start` and `end` are byte
+  offsets in the input and `end` is greater than `start`.
+- Strings are JSON-escaped, and a label is user-chosen data. A report never holds a byte of a
+  secret, so none can appear in the JSON.
+- [docs/report.schema.json](../../docs/report.schema.json) is the schema (JSON Schema 2020-12).
+  `erk scan --json` and `erk redact --json` print this string plus a newline; their `--transcript`,
+  `--diff` and `--log` summaries also carry `"version": 1` with their own position fields
+  (`line`/`field`, or `path`/`line`/`column`), all covered by the same schema.
+- Version 1 is additive: new optional fields may be added within it, and a breaking change bumps
+  `REPORT_JSON_VERSION` and `version`.
+
 ## Provider key formats
 
 `Scanner::default()` runs a detector for each format below. A key is found when:

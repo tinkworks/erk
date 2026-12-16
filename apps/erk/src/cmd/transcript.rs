@@ -21,7 +21,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use erk_scan::{Kind, Scanner};
+use erk_scan::{Kind, REPORT_JSON_VERSION, Scanner};
 use serde_json::{Map, Value};
 
 use super::io::{escape_json, read_input, scanner};
@@ -213,11 +213,11 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
     out
 }
 
-/// The `--json` summary: `{"source":...,"findings":[{"line":...,"field":...,"kind":...,
+/// The `--json` summary: `{"version":1,"source":...,"findings":[{"line":...,"field":...,"kind":...,
 /// "placeholder":...}],"count":N}`, with `"label":"..."` after `placeholder` for a known hit only.
 /// Every string is escaped; no secret can appear. `source` is `null` for stdin.
 pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
-    let mut out = String::from("{\"source\":");
+    let mut out = format!("{{\"version\":{REPORT_JSON_VERSION},\"source\":");
     match source {
         Some(source) => {
             out.push('"');
