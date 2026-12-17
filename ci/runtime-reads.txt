@@ -4,6 +4,7 @@
 apps/                # e2e walks every crate's src/ for includes from outside the crate
 crates/              # e2e walks every crate's src/ for includes from outside the crate
 tools/               # erk-classify's audit scans every Rust source; e2e's license test reads every Cargo.toml
+corpus/              # e2e generates the #23 corpus from its manifest
 fuzz/Cargo.toml      # e2e's license test reads every Cargo.toml # strip:fuzz
 ci/runtime-reads.txt # erk-classify reads these declarations
 ci-verdict.toml     # erk-classify's rules and tests read the CI rules (ci-verdict itself also reads it)
