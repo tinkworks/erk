@@ -27,3 +27,4 @@ scripts/cross-clippy.sh
 scripts/stub-cc.sh
 scripts/verify.sh
 !fuzz/fuzz_targets/  # the same; a fuzz target is neither, and the fuzz workflow builds them # strip:fuzz
+!scripts/            # tests run scripts from here: the directory read counts every entry, but only the executed scripts are inputs, and those need `rust` above
