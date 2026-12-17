@@ -7,9 +7,11 @@ and are never committed. Only synthetic values from fixed alphabets and template
 generator reads no environment, network, or file other than its own manifest.
 
     scripts/corpus.py generate [PATH]   print JSONL to stdout, or write it to PATH
-    scripts/corpus.py check [PATH]      validate the generated corpus, committed files clean, and
-                                        optionally that PATH equals the regenerated JSONL
+    scripts/corpus.py check [PATH]      validate the generated corpus and optionally that PATH
+                                        equals the regenerated JSONL
     scripts/corpus.py size [PATH]       print item and text-byte counts by kind and in total
+    scripts/corpus.py tokens           scan every committed file for literal provider-token
+                                        shaped values (the static CI check)
 """
 
 import json
@@ -572,11 +574,18 @@ def command_check(args):
     expected_bytes = serialize_items(generated)
     if args:
         validate_materialized(args[0], expected_bytes, generated)
-    check_committed_clean()
     items = [item for item, _ in generated]
     secret_count = sum(1 for item in items if item["label"] == "secret")
     not_count = len(items) - secret_count
     print(f"corpus: ok ({len(items)} items: {secret_count} secret, {not_count} not-secret; {len(KINDS)} kinds)")
+    return 0
+
+
+def command_tokens(args):
+    if args:
+        raise CorpusError("usage: corpus.py tokens")
+    check_committed_clean()
+    print(f"corpus: tokens ok ({len(committed_file_paths())} committed files scanned)")
     return 0
 
 
@@ -600,7 +609,7 @@ def command_size(args):
 
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
-        print("usage: corpus.py generate [PATH] | check [PATH] | size [PATH]")
+        print("usage: corpus.py generate [PATH] | check [PATH] | size [PATH] | tokens")
         return 0 if len(argv) >= 2 else 2
     command = argv[1]
     args = argv[2:]
@@ -611,6 +620,8 @@ def main(argv):
             return command_check(args)
         if command == "size":
             return command_size(args)
+        if command == "tokens":
+            return command_tokens(args)
         raise CorpusError(f"unknown command {command!r}")
     except CorpusError as error:
         print(f"corpus: {error}", file=sys.stderr)

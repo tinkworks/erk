@@ -391,13 +391,22 @@ mod tests {
         Rules::load(&root()).unwrap_or_else(|e| panic!("{e}"))
     }
 
-    /// One golden row: the expected `key=value` line, then the changed paths. The formal rows read
-    /// the checkout: erk-core's quota.rs has loom tests.
-    fn check(want: &str, paths: &[&str]) {
-        let got = classify(&root(), paths.iter().copied()).unwrap_or_else(|e| panic!("{e}")).render();
-        let key = want.split_once('=').expect("key=value").0;
-        let line = got.lines().find(|l| l.starts_with(&format!("{key}="))).expect("a line per key");
-        assert_eq!(line, want, "{paths:?}");
+    /// A checkout for the golden rows: the real `ci-verdict.toml`, and the files whose contents
+    /// decide formal checks (loom), so the rows read no file of the real repository. Paths a row
+    /// names that are not copied are made empty first: a missing file would count as maybe holding
+    /// a `contains` needle.
+    fn golden_root() -> erk_testkit::Scratch {
+        let dir = erk_testkit::Scratch::new("classify-rows");
+        for path in ["ci-verdict.toml", "crates/erk-core/src/quota.rs", "crates/erk-core/Cargo.toml", "Cargo.toml"] {
+            let text = std::fs::read(root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let at = dir.path().join(path);
+            std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
+            std::fs::write(at, text).expect("write");
+        }
+        // Cargo.lock is a path rule (loom by path), so its contents need not be real.
+        let lock = dir.path().join("Cargo.lock");
+        std::fs::write(lock, "").expect("write Cargo.lock");
+        dir
     }
 
     /// The rows of the old changes.test.sh, with `scripts/ci/changes.sh` replaced by its
@@ -405,6 +414,21 @@ mod tests {
     /// (which runs everything on an empty list); the classifier keeps nothing-needed for it.
     #[test]
     fn the_rows_of_changes_test_sh() {
+        let dir = golden_root();
+        let root = dir.path();
+        let check = |want: &str, paths: &[&str]| {
+            for path in paths {
+                let at = root.join(path);
+                if !at.exists() {
+                    std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
+                    std::fs::write(at, "").expect("write");
+                }
+            }
+            let got = classify(root, paths.iter().copied()).unwrap_or_else(|e| panic!("{e}")).render();
+            let key = want.split_once('=').expect("key=value").0;
+            let line = got.lines().find(|l| l.starts_with(&format!("{key}="))).expect("a line per key");
+            assert_eq!(line, want, "{paths:?}");
+        };
         check("rust=false", &["docs/diagram.svg"]);
         check("rust=true", &["docs/evals.md", "docs/verification/JobLease.md"]); // the eval reads every docs markdown file
         check("rust=false", &["CHANGELOG.md", "LICENSE-MIT"]);
@@ -581,9 +605,9 @@ ignore = ["EVENT"]
             }
         }
         for path in tracked {
-            if !root.join(&path).exists() {
-                continue; // deleted in an uncommitted change; the commit drops it
-            }
+            // No existence check: `tracked` is what the index lists, and a stat of every file would
+            // make this test read the whole checkout (the Reads trace). A file deleted in an
+            // uncommitted change is still tracked at HEAD, where it had its rule.
             if path == CONFIG_TOML {
                 assert_eq!(rules.needs(&path), CHECKS, "the config runs every check");
                 continue;

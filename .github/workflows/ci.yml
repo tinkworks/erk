@@ -121,6 +121,9 @@ jobs:
           # Unused dependencies, from the manifests and sources. A false positive goes in
           # [package.metadata.cargo-shear] ignored = [...], with a reason.
           checks+=(shear 'cargo shear')
+          # No committed file holds a literal provider-token-shaped value (the #23 corpus check;
+          # cheap Python, so it runs here on every change instead of inside a traced Rust test).
+          checks+=(corpus-tokens 'python3 scripts/corpus.py tokens')
           # TLC on the TLA+ safety configs when a spec changed (docs/verification.md). The runner
           # image has Java; the pinned tla2tools.jar is downloaded and checksummed. The liveness and
           # other slow configs run nightly (properties.yml).
