@@ -73,10 +73,14 @@ jobs:
       # A test that fails under the trace's slowdown is a warning here: the report still covers
       # every test that ran, and `test` in ci.yml is where a failure counts.
       - name: trace
+        # The classifier's own tests audit the whole checkout by design (they read every tracked
+        # file), so tracing them would report the tracer auditing itself: the trace covers every
+        # other test.
         run: |
           syscalls=$(target/ci/erk-classify trace --syscalls)
           if ! strace -f -qq -y -e signal=none -s 400 -e "trace=$syscalls" -o "$RUNNER_TEMP/strace.txt" \
-            cargo nextest run --locked --cargo-profile ci --profile ci --cargo-quiet --no-fail-fast; then
+            cargo nextest run --locked --cargo-profile ci --profile ci --cargo-quiet --no-fail-fast \
+              -E 'not package(erk-classify)'; then
             echo "::warning::some tests failed under strace; the report covers the ones that ran"
           fi
         env:
@@ -96,13 +100,9 @@ jobs:
             wc -lc "$RUNNER_TEMP/strace.txt" || true
             echo "execve lines: $(grep -c ' execve(' "$RUNNER_TEMP/strace.txt" || true)"
             echo "deps lines: $(grep -c '/deps/' "$RUNNER_TEMP/strace.txt" || true)"
-            grep ' execve(' "$RUNNER_TEMP/strace.txt" | head -n 3 || true
-            echo "deps execve lines: $(grep ' execve(' "$RUNNER_TEMP/strace.txt" | grep -c '/deps/' || true)"
-            grep ' execve(' "$RUNNER_TEMP/strace.txt" | grep -m3 '/deps/' || true
+            grep -m3 ' execve(' "$RUNNER_TEMP/strace.txt" || true
             echo "--exact lines: $(grep -c -- '--exact' "$RUNNER_TEMP/strace.txt" || true)"
             grep -m2 -- '--exact' "$RUNNER_TEMP/strace.txt" || true
-            echo "deps path lines: $(grep -c 'target/ci/deps' "$RUNNER_TEMP/strace.txt" || true)"
-            grep -m2 'target/ci/deps' "$RUNNER_TEMP/strace.txt" || true
             echo "execveat lines: $(grep -c 'execveat(' "$RUNNER_TEMP/strace.txt" || true)"
             tail -n 3 "$RUNNER_TEMP/strace.txt" || true
           fi

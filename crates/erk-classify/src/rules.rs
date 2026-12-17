@@ -397,12 +397,15 @@ mod tests {
     /// a `contains` needle.
     fn golden_root() -> erk_testkit::Scratch {
         let dir = erk_testkit::Scratch::new("classify-rows");
-        for path in ["ci-verdict.toml", "crates/erk-core/src/quota.rs", "crates/erk-core/Cargo.toml", "Cargo.toml", "Cargo.lock"] {
+        for path in ["ci-verdict.toml", "crates/erk-core/src/quota.rs", "crates/erk-core/Cargo.toml", "Cargo.toml"] {
             let text = std::fs::read(root().join(path)).unwrap_or_else(|e| panic!("{path}: {e}"));
             let at = dir.path().join(path);
             std::fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir");
             std::fs::write(at, text).expect("write");
         }
+        // Cargo.lock is a path rule (loom by path), so its contents need not be real.
+        let lock = dir.path().join("Cargo.lock");
+        std::fs::write(lock, "").expect("write Cargo.lock");
         dir
     }
 
