@@ -602,9 +602,9 @@ ignore = ["EVENT"]
             }
         }
         for path in tracked {
-            if !root.join(&path).exists() {
-                continue; // deleted in an uncommitted change; the commit drops it
-            }
+            // No existence check: `tracked` is what the index lists, and a stat of every file would
+            // make this test read the whole checkout (the Reads trace). A file deleted in an
+            // uncommitted change is still tracked at HEAD, where it had its rule.
             if path == CONFIG_TOML {
                 assert_eq!(rules.needs(&path), CHECKS, "the config runs every check");
                 continue;
