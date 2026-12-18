@@ -10,7 +10,7 @@
 const { rust } = await plan({
   nothing: [
     "*.md",
-    ".bazel*",
+    ".bazel*", // strip:bazel
     ".claude/**",
     ".editorconfig",
     ".github/**",
@@ -19,12 +19,12 @@ const { rust } = await plan({
     "Makefile",
     "_typos.toml",
     "bacon.toml",
-    "bazel/**",
+    "bazel/**", // strip:bazel
     "changelog.d/**",
     "ci/Dockerfile",
     "ci/vm/**",
     "docs/**",
-    "fuzz/**",
+    "fuzz/**", // strip:fuzz
     "mek/**",
     "scripts/**",
   ],
@@ -43,11 +43,11 @@ const { rust } = await plan({
         ".gitignore",
         ".template.toml",
         "AGENTS.md",
-        "BUILD.bazel",
+        "BUILD.bazel", // strip:bazel
         "CONTRIBUTING.md",
         "Cargo.lock",
         "Cargo.toml",
-        "MODULE.bazel",
+        "MODULE.bazel", // strip:bazel
         "README.md",
         "SECURITY.md",
         "apps/**",
