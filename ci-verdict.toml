@@ -51,6 +51,7 @@ nothing = [
     "docs/**",
     "fuzz/**", # strip:fuzz
     "Makefile",
+    "mek/**",
     "scripts/**",
 ]
 
