@@ -8,7 +8,13 @@
 //!
 //! The writer keeps to the same limits, so the reader takes everything it writes: a string over its
 //! limit is cut on a character boundary and ends with [`CUT_MARK`], and findings that would take the
-//! text past [`MAX_REPORT_BYTES`] or [`MAX_FINDINGS`] are left out. Either sets `"truncated":true`.
+//! text past [`MAX_REPORT_BYTES`] or [`MAX_FINDINGS`] are left out, as is a finding the reader would
+//! refuse (a span with `start >= end`, a line or column 0, a kind or placeholder of the wrong form).
+//! Any of these sets `"truncated":true`, so what `to_json` writes, `parse` reads.
+//!
+//! The names in a report (`source`, a diff's `path`, a transcript's `field`) come from the input and
+//! can hold a secret: the writer scans each with a scanner and redacts it before it cuts it, so a
+//! token across the cut is already a placeholder.
 
 use std::fmt;
 use std::fmt::Write as _;
@@ -16,6 +22,7 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 
+use crate::Scanner;
 use crate::report::{REPORT_JSON_VERSION, Report, escape_json, placeholder_len};
 
 /// The longest report text [`ReportDoc::parse`] reads, and the most [`ReportDoc::to_json`] writes
@@ -33,6 +40,8 @@ pub const CUT_MARK: &str = "[erk:cut]";
 const MAX_KIND_BYTES: usize = 64;
 /// Room kept for the end of the text: `],"count":100000,"truncated":true}` and a newline.
 const TAIL_RESERVE: usize = 64;
+/// What stands for a name the scanner could not scan (too large): never the name itself.
+const UNSCANNED: &str = "[erk:unscanned]";
 
 /// A report read from JSON, or ready to be written as JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,23 +294,38 @@ impl ReportDoc {
         Ok(Self { source: raw.source, findings, truncated: raw.truncated })
     }
 
-    /// The report as one line of JSON, keys in a fixed order, no trailing newline, at most
-    /// [`MAX_REPORT_BYTES`] with room for one. A string over its limit is cut and ends with
-    /// [`CUT_MARK`]; findings past [`MAX_FINDINGS`] or past the size are left out; either writes
-    /// `"truncated":true` after `count`, which is the number of findings written. For a report
-    /// within the limits the text is the same as `Report::to_json`.
+    /// The report as one line of JSON, with the names scanned by a default [`Scanner`] (the
+    /// built-in detectors); see [`ReportDoc::to_json_with`].
     pub fn to_json(&self) -> String {
+        self.to_json_with(&Scanner::default())
+    }
+
+    /// The report as one line of JSON, keys in a fixed order, no trailing newline, at most
+    /// [`MAX_REPORT_BYTES`] with room for one. `scanner` redacts each name (`source`, `path`,
+    /// `field`) first, so pass the one that scanned the input to also catch its known secrets; a
+    /// name it cannot scan is written as `[erk:unscanned]`. Then a string over its limit is cut and
+    /// ends with [`CUT_MARK`]. Findings past [`MAX_FINDINGS`] or past the size, and findings the
+    /// reader would refuse, are left out. Any of these writes `"truncated":true` after `count`,
+    /// which is the number of findings written. For a report within the limits and with no secret
+    /// in a name the text is the same as `Report::to_json`, and `parse` reads back what is written.
+    pub fn to_json_with(&self, scanner: &Scanner) -> String {
         let mut truncated = self.truncated;
+        let mut names = Names { scanner, seen: std::collections::HashMap::new(), unscanned: false };
         let mut out = format!("{{\"version\":{REPORT_JSON_VERSION},\"source\":");
-        push_opt(&mut out, self.source.as_deref(), MAX_TEXT_BYTES, &mut truncated);
+        push_opt(&mut out, self.source.as_deref(), MAX_TEXT_BYTES, &mut names, &mut truncated);
         out.push_str(",\"findings\":[");
         let mut written = 0_usize;
         let mut one = String::new();
         for f in self.findings.iter().take(MAX_FINDINGS) {
+            if !f.is_valid() {
+                truncated = true;
+                continue;
+            }
             one.clear();
-            f.write_json(&mut one, &mut truncated);
+            f.write_json(&mut one, &mut names, &mut truncated);
             let comma = usize::from(written > 0);
             if out.len().saturating_add(comma).saturating_add(one.len()).saturating_add(TAIL_RESERVE) > MAX_REPORT_BYTES {
+                truncated = true;
                 break;
             }
             if written > 0 {
@@ -311,7 +335,7 @@ impl ReportDoc {
             written = written.saturating_add(1);
         }
         let _ = write!(out, "],\"count\":{written}");
-        if truncated || written < self.findings.len() {
+        if truncated || names.unscanned || written < self.findings.len() {
             out.push_str(",\"truncated\":true");
         }
         out.push('}');
@@ -319,19 +343,52 @@ impl ReportDoc {
     }
 }
 
+/// The names of one report, each scanned once.
+struct Names<'a> {
+    scanner: &'a Scanner,
+    seen: std::collections::HashMap<String, String>,
+    unscanned: bool,
+}
+
+impl Names<'_> {
+    fn redacted(&mut self, name: &str) -> String {
+        if let Some(done) = self.seen.get(name) {
+            return done.clone();
+        }
+        let scanned = self.scanner.scan(name.as_bytes()).ok().and_then(|scan| String::from_utf8(scan.redacted).ok());
+        let done = scanned.unwrap_or_else(|| {
+            self.unscanned = true;
+            UNSCANNED.to_owned()
+        });
+        self.seen.insert(name.to_owned(), done.clone());
+        done
+    }
+}
+
 impl DocFinding {
-    fn write_json(&self, out: &mut String, truncated: &mut bool) {
+    /// What the reader accepts of a finding: a kind and placeholder of the right form and a
+    /// position of one shape with `start < end` and a line and column from 1.
+    fn is_valid(&self) -> bool {
+        let position_ok = match &self.position {
+            Position::Span { start, end } => start < end,
+            Position::Field { line, .. } => *line >= 1,
+            Position::Cell { line, column, .. } => *line >= 1 && *column >= 1,
+        };
+        position_ok && kind_and_placeholder_ok(&self.kind, &self.placeholder)
+    }
+
+    fn write_json(&self, out: &mut String, names: &mut Names<'_>, truncated: &mut bool) {
         out.push('{');
         match &self.position {
             Position::Span { .. } => {}
             Position::Field { line, field } => {
                 let _ = write!(out, "\"line\":{line},\"field\":");
-                push_str(out, field, MAX_TEXT_BYTES, truncated);
+                push_name(out, field, MAX_TEXT_BYTES, names, truncated);
                 out.push(',');
             }
             Position::Cell { path, line, column } => {
                 out.push_str("\"path\":");
-                push_opt(out, path.as_deref(), MAX_TEXT_BYTES, truncated);
+                push_opt(out, path.as_deref(), MAX_TEXT_BYTES, names, truncated);
                 let _ = write!(out, ",\"line\":{line},\"column\":{column},");
             }
         }
@@ -352,17 +409,8 @@ impl DocFinding {
 
 impl RawFinding {
     fn check(self) -> Option<DocFinding> {
-        let kind_ok = (1..=MAX_KIND_BYTES).contains(&self.kind.len())
-            && self.kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-        let placeholder_ok = placeholder_len(self.placeholder.as_bytes()) == Some(self.placeholder.len())
-            && self
-                .placeholder
-                .strip_prefix("[ERK:")
-                .and_then(|p| p.strip_prefix(self.kind.as_str()))
-                .is_some_and(|p| p.starts_with([':', ']']));
         let short = |s: Option<&str>, max: usize| s.is_none_or(|s| s.len() <= max);
-        if !(kind_ok
-            && placeholder_ok
+        if !(kind_and_placeholder_ok(&self.kind, &self.placeholder)
             && short(self.label.as_deref(), MAX_LABEL_BYTES)
             && short(self.path.as_ref().and_then(|p| if let Path::Text(t) = p { Some(t.as_str()) } else { None }), MAX_TEXT_BYTES)
             && short(self.field.as_deref(), MAX_TEXT_BYTES))
@@ -381,6 +429,14 @@ impl RawFinding {
         };
         Some(DocFinding { kind: self.kind, placeholder: self.placeholder, label: self.label, position })
     }
+}
+
+fn kind_and_placeholder_ok(kind: &str, placeholder: &str) -> bool {
+    let kind_ok =
+        (1..=MAX_KIND_BYTES).contains(&kind.len()) && kind.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    kind_ok
+        && placeholder_len(placeholder.as_bytes()) == Some(placeholder.len())
+        && placeholder.strip_prefix("[ERK:").and_then(|p| p.strip_prefix(kind)).is_some_and(|p| p.starts_with([':', ']']))
 }
 
 /// `text` cut to `max` bytes on a character boundary, ending with [`CUT_MARK`] when it was cut.
@@ -402,9 +458,15 @@ fn push_str(out: &mut String, text: &str, max: usize, truncated: &mut bool) {
     out.push('"');
 }
 
-fn push_opt(out: &mut String, text: Option<&str>, max: usize, truncated: &mut bool) {
-    match text {
-        Some(text) => push_str(out, text, max, truncated),
+/// A name from the input: redacted, then cut.
+fn push_name(out: &mut String, name: &str, max: usize, names: &mut Names<'_>, truncated: &mut bool) {
+    let redacted = names.redacted(name);
+    push_str(out, &redacted, max, truncated);
+}
+
+fn push_opt(out: &mut String, name: Option<&str>, max: usize, names: &mut Names<'_>, truncated: &mut bool) {
+    match name {
+        Some(name) => push_name(out, name, max, names, truncated),
         None => out.push_str("null"),
     }
 }
@@ -501,6 +563,8 @@ mod tests {
         }
         let doc = ReportDoc::parse(br#"{"version":1,"source":null,"findings":[],"count":0,"truncated":true}"#).expect("reads");
         assert!(doc.truncated);
+        let doc = ReportDoc::parse(br#"{"version":1,"source":null,"findings":[],"count":0,"truncated":false}"#).expect("reads");
+        assert!(!doc.truncated);
     }
 
     #[test]
@@ -547,6 +611,65 @@ mod tests {
         let json = ReportDoc { source: None, findings: many, truncated: false }.to_json();
         let back = ReportDoc::parse(json.as_bytes()).expect("a report of the most findings is read");
         assert!(back.truncated && back.findings.len() == MAX_FINDINGS);
+    }
+
+    #[test]
+    fn names_are_redacted_before_they_are_cut() {
+        let token = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let finding = |position| DocFinding {
+            kind: "github-pat".to_owned(),
+            placeholder: "[ERK:github-pat:f00dbabe]".to_owned(),
+            label: None,
+            position,
+        };
+        // The token starts just before the cut: unscanned, the cut would leave a prefix of it.
+        let across = format!("{}{token}", "x/".repeat(MAX_TEXT_BYTES / 2 - 8));
+        let doc = ReportDoc {
+            source: Some(format!("dir/{token}/in.txt")),
+            findings: vec![
+                finding(Position::Cell { path: Some(format!("a/{token}")), line: 1, column: 1 }),
+                finding(Position::Cell { path: Some(across.clone()), line: 1, column: 1 }),
+                finding(Position::Field { line: 1, field: format!("{token}.key") }),
+            ],
+            truncated: false,
+        };
+        let json = doc.to_json();
+        for window in token.as_bytes().windows(4) {
+            assert!(!json.as_bytes().windows(4).any(|w| w == window), "{}", String::from_utf8_lossy(window));
+        }
+        assert!(json.contains("[ERK:github-pat:"), "{json}");
+        let back = ReportDoc::parse(json.as_bytes()).expect("reads");
+        assert_eq!(back.findings.len(), 3);
+        // Redacting a name is idempotent: a read report writes the same text.
+        assert_eq!(back.to_json(), json);
+        assert!(across.len() > MAX_TEXT_BYTES - 40, "the token is near the cut");
+    }
+
+    #[test]
+    fn a_finding_the_reader_would_refuse_is_left_out_and_marked() {
+        let good = DocFinding {
+            kind: "k".to_owned(),
+            placeholder: "[ERK:k:0123abcd]".to_owned(),
+            label: None,
+            position: Position::Span { start: 0, end: 1 },
+        };
+        let bad = [
+            Position::Span { start: 1, end: 1 },
+            Position::Field { line: 0, field: String::new() },
+            Position::Cell { path: None, line: 1, column: 0 },
+        ];
+        for position in bad {
+            let doc = ReportDoc { source: None, findings: vec![DocFinding { position, ..good.clone() }, good.clone()], truncated: false };
+            let back = ReportDoc::parse(doc.to_json().as_bytes()).expect("reads");
+            assert_eq!(back.findings, vec![good.clone()]);
+            assert!(back.truncated);
+        }
+        for (kind, placeholder) in [("K", "[ERK:K:0123abcd]"), ("k", "not a placeholder"), (&"k".repeat(65), "[ERK:k:0123abcd]")] {
+            let finding = DocFinding { kind: kind.to_owned(), placeholder: placeholder.to_owned(), ..good.clone() };
+            let back = ReportDoc::parse(ReportDoc { source: None, findings: vec![finding], truncated: false }.to_json().as_bytes())
+                .expect("reads");
+            assert!(back.findings.is_empty() && back.truncated);
+        }
     }
 
     #[test]
@@ -610,6 +733,19 @@ mod tests {
 
         type Item = (u32, String, String, bool, u64, u64);
         type Raw = (u32, String, String, bool);
+        type Bad = (u32, String, String, u64, u64);
+
+        fn names(doc: &ReportDoc) -> Vec<&str> {
+            let mut out: Vec<&str> = doc.source.as_deref().into_iter().collect();
+            for f in &doc.findings {
+                match &f.position {
+                    Position::Field { field, .. } => out.push(field),
+                    Position::Cell { path: Some(path), .. } => out.push(path),
+                    _ => {}
+                }
+            }
+            out
+        }
 
         fn clip(text: String, max: usize) -> String {
             let mut end = text.len().min(max);
@@ -651,8 +787,14 @@ mod tests {
                         .collect();
                     let doc = ReportDoc { source: has_source.then(|| clip(source, MAX_TEXT_BYTES)), findings, truncated: false };
                     let json = doc.to_json();
-                    prop_assert_eq!(ReportDoc::parse(json.as_bytes()), Ok(doc.clone()));
-                    prop_assert_eq!(ReportDoc::parse(json.as_bytes()).map(|d| d.to_json()), Ok(json));
+                    let back = ReportDoc::parse(json.as_bytes());
+                    prop_assert!(back.is_ok(), "{back:?}");
+                    let back = back.unwrap_or(doc.clone());
+                    // Random text is no secret; if a detector took a stretch for one, the name says so.
+                    if !names(&back).iter().any(|n| n.contains("[ERK:")) {
+                        prop_assert_eq!(&back, &doc);
+                    }
+                    prop_assert_eq!(back.to_json(), json);
                 },
             )
             .check();
@@ -683,8 +825,52 @@ mod tests {
                 let back = ReportDoc::parse(json.as_bytes());
                 prop_assert!(back.is_ok(), "{back:?}");
                 let back = back.unwrap_or(doc.clone());
-                prop_assert_eq!(back.truncated, back != doc);
+                if !back.truncated && !names(&back).iter().any(|n| n.contains("[ERK:")) {
+                    prop_assert_eq!(&back, &doc);
+                }
                 prop_assert_eq!(back.to_json(), json);
+            })
+            .check();
+        }
+
+        /// Whatever `to_json` writes, `parse` reads, however wrong the document: a finding the reader
+        /// would refuse is left out and the report says so.
+        #[test]
+        fn whatever_is_written_is_read_back_equal() {
+            let one = gens::tuple((
+                gens::u32_range(0..=2),
+                gens::string().max_len(80),
+                gens::string().max_len(40),
+                gens::u64_range(0..=3),
+                gens::u64_range(0..=3),
+            ));
+            property((gens::vec(one, 0..=8), gens::bool()), |_cx, (items, good_form): (Vec<Bad>, bool)| {
+                let findings: Vec<DocFinding> = items
+                    .into_iter()
+                    .map(|(shape, text, kind, a, b)| {
+                        let (kind, placeholder) =
+                            if good_form { ("k".to_owned(), "[ERK:k:0123abcd]".to_owned()) } else { (kind, text.clone()) };
+                        DocFinding {
+                            kind,
+                            placeholder,
+                            label: None,
+                            position: match shape {
+                                0 => Position::Span { start: a, end: b },
+                                1 => Position::Field { line: a, field: text },
+                                _ => Position::Cell { path: None, line: a, column: b },
+                            },
+                        }
+                    })
+                    .collect();
+                let doc = ReportDoc { source: None, findings, truncated: false };
+                let json = doc.to_json();
+                let back = ReportDoc::parse(json.as_bytes());
+                prop_assert!(back.is_ok(), "{back:?} for {json}");
+                let back = back.unwrap_or(doc.clone());
+                prop_assert_eq!(back.to_json(), json.clone());
+                let kept = doc.findings.iter().filter(|f| f.is_valid()).count();
+                prop_assert_eq!(back.findings.len(), kept);
+                prop_assert_eq!(back.truncated, kept < doc.findings.len() || json.contains("[erk:cut]"));
             })
             .check();
         }
@@ -721,7 +907,21 @@ mod tests {
                     input.push(b' ');
                     input.extend_from_slice(&suffix);
                     let scan = crate::Scanner::default().scan(&input).expect("scans");
-                    let doc = ReportDoc::from_report(&scan.report, Some("input.txt"));
+                    let mut doc = ReportDoc::from_report(&scan.report, Some("input.txt"));
+                    // The same secret in the names: a file name, a diff path, a transcript key, and a
+                    // path whose token crosses the 4096-byte cut.
+                    let token = String::from_utf8_lossy(&secret).into_owned();
+                    doc.source = Some(format!("dir/{token}.txt"));
+                    let finding = |position| DocFinding {
+                        kind: "github-pat".to_owned(),
+                        placeholder: "[ERK:github-pat:0123abcd]".to_owned(),
+                        label: None,
+                        position,
+                    };
+                    let long_path = format!("{}/{token}", "x".repeat(MAX_TEXT_BYTES - 10));
+                    doc.findings.push(finding(Position::Cell { path: Some(format!("a/{token}/f.rs")), line: 1, column: 1 }));
+                    doc.findings.push(finding(Position::Cell { path: Some(long_path), line: 1, column: 1 }));
+                    doc.findings.push(finding(Position::Field { line: 1, field: format!("{token}.k") }));
                     let json = doc.to_json();
                     cx.collect("planted secret found");
                     prop_assert!(!scan.report.is_empty());
@@ -732,7 +932,7 @@ mod tests {
                             String::from_utf8_lossy(window)
                         );
                     }
-                    prop_assert_eq!(ReportDoc::parse(json.as_bytes()), Ok(doc));
+                    prop_assert!(ReportDoc::parse(json.as_bytes()).is_ok());
                 },
             )
             .cover("planted secret found", 99.0)

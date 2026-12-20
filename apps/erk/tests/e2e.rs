@@ -1318,6 +1318,31 @@ fn a_report_of_an_over_long_field_or_path_is_cut_marked_and_read_back() {
     assert!(doc.truncated);
 }
 
+/// A secret in a name (a diff path, a transcript key, a file name) is redacted in the report too.
+#[test]
+fn a_secret_in_a_name_is_not_in_the_report() {
+    let token = structured_token("sC9");
+    let diff = format!("--- a/{token}\n+++ b/{token}\n@@ -0,0 +1 @@\n+value {token}\n");
+    let (code, out, err) = run_erk(&["scan", "--diff", "--json"], diff.as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert!(!text.contains(&token) && !text.contains(&token[..8]), "diff path leaked: {text}");
+    assert!(text.contains("[ERK:"), "{text}");
+    erk_scan::ReportDoc::parse(&out).expect("reads");
+
+    let transcript = format!("{{\"{token}\":\"{token}\"}}\n");
+    let (code, out, err) = run_erk(&["scan", "--transcript", "--json"], transcript.as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    assert!(!String::from_utf8_lossy(&out).contains(&token[..8]), "transcript key leaked: {}", String::from_utf8_lossy(&out));
+
+    let dir = erk_testkit::Scratch::new("e2e-name-leak");
+    let path = dir.join(format!("{token}.txt"));
+    std::fs::write(&path, format!("value {token}\n")).expect("write");
+    let (code, out, err) = run_erk(&["scan", "--json", path.to_str().expect("utf-8")], b"");
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    assert!(!String::from_utf8_lossy(&out).contains(&token[..8]), "source leaked: {}", String::from_utf8_lossy(&out));
+}
+
 #[test]
 fn transcript_and_structured_json_summaries_validate_against_the_schema() {
     let sample = transcript_sample();

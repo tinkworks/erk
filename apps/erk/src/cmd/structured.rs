@@ -508,7 +508,7 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
 /// "kind":...,"placeholder":...}],"count":N}`, with `"label":"..."` after `placeholder` for a known
 /// hit only. Log findings have `path: null`; diff findings have the reported file path. Every
 /// string is escaped; no secret can appear. `source` is `null` for stdin.
-pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
+pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner) -> String {
     let findings = hits
         .iter()
         .map(|hit| DocFinding {
@@ -518,7 +518,7 @@ pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
             position: Position::Cell { path: hit.path.clone(), line: hit.line as u64, column: hit.column as u64 },
         })
         .collect();
-    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json()
+    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json_with(scanner)
 }
 
 #[cfg(test)]
