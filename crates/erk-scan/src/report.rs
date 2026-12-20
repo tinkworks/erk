@@ -121,6 +121,25 @@ pub(crate) fn placeholder_len(bytes: &[u8]) -> Option<usize> {
     Some(b"[ERK:".len().saturating_add(kind).saturating_add(suffix))
 }
 
+/// The placeholders in `text`, sorted and disjoint (a placeholder holds no `[`, so none overlaps
+/// another).
+pub(crate) fn placeholder_spans(text: &[u8]) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while let Some(open) = text.get(at..).and_then(|rest| rest.iter().position(|&b| b == b'[')) {
+        let start = at.saturating_add(open);
+        match text.get(start..).and_then(placeholder_len) {
+            Some(len) => {
+                let end = start.saturating_add(len);
+                spans.push(start..end);
+                at = end;
+            }
+            None => at = start.saturating_add(1),
+        }
+    }
+    spans
+}
+
 fn is_kind_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
 }
@@ -249,6 +268,14 @@ pub(crate) fn escape_json(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_spans_are_the_placeholders_in_order() {
+        let text = b"a [ERK:x:0123abcd] [ERK b [ERK:y] [[ERK:z:ffffffff]] [ERK:w:0123abc]";
+        let found: Vec<&[u8]> = placeholder_spans(text).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, [b"[ERK:x:0123abcd]".as_slice(), b"[ERK:y]", b"[ERK:z:ffffffff]"]);
+        assert_eq!(placeholder_spans(b"").len(), 0);
+    }
 
     #[test]
     fn a_placeholder_is_read_with_or_without_its_digest() {

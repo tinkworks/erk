@@ -6,7 +6,7 @@ use crate::classifier::{Classifier, DecisionPolicy};
 use crate::detect::{Detector, Hits, builtin, builtin_with_classifier};
 use crate::digest::{DigestKey, digest};
 use crate::error::{Limits, ScanError};
-use crate::report::{Finding, Kind, Report};
+use crate::report::{Finding, Kind, Report, placeholder_spans};
 use crate::stream::MAX_MATCH_SPAN;
 
 /// The most passes of the detectors over one input: the first reads the input, and each later one the
@@ -113,7 +113,7 @@ impl Scanner {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
-        let mut hits = self.detect(input, Vec::new(), 0)?;
+        let mut hits = self.detect(input, 0)?;
         let mut passes: usize = 1;
         loop {
             let merged = merge(hits.clone());
@@ -129,10 +129,7 @@ impl Scanner {
                 return Err(ScanError::Unsettled { passes });
             }
             passes = passes.saturating_add(1);
-            // A hit inside one placeholder changes nothing and takes no slot, as a hit inside one
-            // earlier hit does in the first pass.
-            let placeholders = spans.iter().map(|span| span.output.clone()).collect();
-            let found = self.detect(&redacted, placeholders, hits.len())?;
+            let found = self.detect(&redacted, hits.len())?;
             if found.is_empty() {
                 return Ok(Scan { redacted, report: Report::new(findings) });
             }
@@ -140,15 +137,19 @@ impl Scanner {
         }
     }
 
-    /// One pass of every detector over `text`, in order. A hit inside one of `covered` (ranges of
-    /// `text`, non-empty, none inside another, sorted) takes no slot of the limit, and `earlier`
-    /// hits already took one each. The hits are ranges of `text`, widened to whole characters.
-    fn detect(&self, text: &[u8], mut covered: Vec<Range<usize>>, earlier: usize) -> Result<Vec<Hit>, ScanError> {
+    /// One pass of every detector over `text`, in order; `earlier` hits already took a slot of the
+    /// limit each. The placeholders in `text` are opaque (see [`Hits`]): an unlabeled hit inside one
+    /// is dropped, so the same rule holds for text we just wrote and text we are given. The hits
+    /// are ranges of `text`, widened to whole characters and to whole placeholders.
+    fn detect(&self, text: &[u8], earlier: usize) -> Result<Vec<Hit>, ScanError> {
+        let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text).into();
+        let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
         for detector in &self.detectors {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
             let taken = earlier.saturating_add(hits.len());
-            let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered));
+            let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered))
+                .with_opaque(opaque.clone());
             detector.detect(text, &mut sink);
             if sink.overflowed() {
                 return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
@@ -163,7 +164,7 @@ impl Scanner {
                 if range.start >= range.end || range.end > text.len() {
                     return Err(ScanError::InvalidHit { kind, range, input_len: text.len() });
                 }
-                let range = widen_to_chars(text, range);
+                let range = widen_to_placeholders(&opaque, widen_to_chars(text, range));
                 covered.push(range.clone());
                 hits.push(Hit { kind, range, label });
             }
@@ -204,6 +205,24 @@ fn widen_to_chars(input: &[u8], range: std::ops::Range<usize>) -> std::ops::Rang
             Some(next) if continuation(end) => end = next,
             _ => break,
         }
+    }
+    start..end
+}
+
+/// Widens a range so neither end falls inside a placeholder: a placeholder a hit cuts into is
+/// covered whole, as its secret is. `spans` are sorted and disjoint.
+fn widen_to_placeholders(spans: &[Range<usize>], range: Range<usize>) -> Range<usize> {
+    let mut start = range.start;
+    let mut end = range.end;
+    if let Some(span) = spans.get(spans.partition_point(|s| s.end <= range.start))
+        && span.start < range.start
+    {
+        start = span.start;
+    }
+    if let Some(span) = spans.partition_point(|s| s.start < range.end).checked_sub(1).and_then(|i| spans.get(i))
+        && span.end > range.end
+    {
+        end = span.end;
     }
     start..end
 }
@@ -774,6 +793,58 @@ mod tests {
         assert_eq!(to_input(&[], 3..5), 3..5);
     }
 
+    /// Rebuilt from the `scan_bytes` fuzz crash of issue 107, shrunk. A YAML anchor is skipped for at
+    /// most 128 bytes; the lone continuation byte after one of that length is the value, and the
+    /// redaction (a placeholder in place of it) made the anchor end inside the placeholder, so a fresh
+    /// scan of the output read the placeholder's tail as a new value. The first pass left no secret
+    /// behind; the marker and its neighbors only looked like one.
+    #[test]
+    fn issue_107_a_placeholder_cut_by_a_bounded_token_is_not_a_new_secret() {
+        let mut input = b"secret: &".to_vec();
+        input.extend(std::iter::repeat_n(b'a', 127));
+        input.push(0x8b);
+        let scanner = Scanner::default();
+        let once = scanner.scan(&input).expect("scans");
+        let twice = scanner.scan(&once.redacted).expect("scans");
+        assert!(twice.report.is_empty(), "{:?}", String::from_utf8_lossy(&twice.redacted));
+        assert_eq!(twice.redacted, once.redacted);
+    }
+
+    #[test]
+    fn a_hit_on_part_of_a_placeholder_in_the_input_covers_the_whole_placeholder() {
+        let scanner = Scanner::new(vec![Box::new(Needle(b"RK:test-secret:0123abcd]x", OTHER))]);
+        let scan = scanner.scan(b"a [ERK:test-secret:0123abcd]x b").expect("scans");
+        assert_eq!(plain(&scan), "a [ERK:other] b");
+        let scanner = Scanner::new(vec![Box::new(Needle(b"x [ERK:test-sec", OTHER))]);
+        let scan = scanner.scan(b"a x [ERK:test-secret:0123abcd] b").expect("scans");
+        assert_eq!(plain(&scan), "a [ERK:other] b");
+    }
+
+    /// A known-secret hit on a placeholder that is in the input, with a label.
+    struct Known;
+    impl Detector for Known {
+        fn kind(&self) -> Kind {
+            OTHER
+        }
+
+        fn detect(&self, input: &[u8], hits: &mut Hits) {
+            if input.windows(8).any(|w| w == b"0123abcd") {
+                hits.push_labeled(7..18, "mine".to_owned());
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlabeled_hit_inside_a_placeholder_in_the_input_is_dropped_and_a_labeled_one_is_kept() {
+        let input = b"a [ERK:test-secret:0123abcd] b";
+        let scan = Scanner::new(vec![Box::new(Needle(b"test-secret", OTHER))]).scan(input).expect("scans");
+        assert!(scan.report.is_empty());
+        assert_eq!(scan.redacted, input);
+        let scan = Scanner::new(vec![Box::new(Known)]).scan(input).expect("scans");
+        assert_eq!(plain(&scan), "a [ERK:other] b");
+        assert_eq!(scan.report.findings()[0].label(), Some("mine"));
+    }
+
     #[test]
     fn a_scan_that_keeps_finding_new_secrets_fails_closed_with_no_output() {
         // Each pass finds the `z` after the last placeholder, so `z`s take a pass each.
@@ -1190,6 +1261,141 @@ mod tests {
                 }
             })
             .cover("redacted something", 50.0)
+            .check();
+        }
+
+        /// Pieces of text from the places the readers look at: rule keywords and separators, markers
+        /// and cut ones, control characters, bytes that are not UTF-8 and runs as long as the
+        /// readers' bounds. Secrets are made at run time. Returns the pieces and how many of them,
+        /// from the front, are secrets.
+        fn mixed_pieces() -> (Vec<Vec<u8>>, usize) {
+            let mut pieces: Vec<Vec<u8>> = vec![
+                format!("ghp_{}", token(11, ALNUM, 36)).into_bytes(),
+                format!("ghp_{}", token(12, ALNUM, 36)).into_bytes(),
+                format!("AKIA{}", token(13, UPPER_DIGITS, 16)).into_bytes(),
+            ];
+            let secrets = pieces.len();
+            let text: &[&str] = &[
+                "secret",
+                "password",
+                "token",
+                "api_key",
+                "Authorization",
+                "Bearer ",
+                "Cookie",
+                "export ",
+                "postgres://u:",
+                "@h/",
+                "&",
+                "!",
+                "*",
+                "-",
+                ": ",
+                ":",
+                "=",
+                " ",
+                "\t",
+                "\"",
+                "'",
+                "\n",
+                "\r\n",
+                "\\",
+                "{",
+                "}",
+                "[",
+                "]",
+                "|",
+                ">",
+                "#",
+                "[ERK",
+                "[ERK:",
+                "[ERK?",
+                "secret: &",
+                "password: !",
+                "key:\t&[ERK?",
+                "[ERK:yaml-secret:00000000]",
+                "[ERK:high-entropy:ffffffff]",
+                "[ERK:known]",
+                "ERK:",
+                "o*:",
+                "@./",
+                "hunter2x",
+            ];
+            pieces.extend(text.iter().map(|t| t.as_bytes().to_vec()));
+            pieces.extend([b"\x00".to_vec(), b"\x0b".to_vec(), b"\x1b".to_vec(), b"\x7f".to_vec(), b"\xc2\x85".to_vec()]);
+            pieces.extend([
+                b"\xff".to_vec(),
+                b"\x8b".to_vec(),
+                b"\xf7\x8b".to_vec(),
+                b"\x80".to_vec(),
+                b"\xe2\x82".to_vec(),
+                b"\xf0\x9f\x98\x80".to_vec(),
+            ]);
+            // Runs at the bounds of the readers (a skipped token is at most 128 bytes, a blank run 1024).
+            for len in [1usize, 2, 126, 127, 128, 129, 130, 1023, 1025] {
+                pieces.push(vec![b'a'; len]);
+            }
+            pieces.push(vec![b' '; 1025]);
+            pieces.push(vec![0xff; 130]);
+            (pieces, secrets)
+        }
+
+        fn mixed() -> Gen<Vec<usize>> {
+            gens::vec(gens::usize_range(0..=mixed_pieces().0.len().saturating_sub(1)), 0..=14)
+        }
+
+        /// The rule: after one pass, a second pass finds nothing and changes nothing, and no byte of
+        /// a planted secret is left. Over text mixed from keywords, markers, control characters,
+        /// bytes that are not UTF-8 and secrets that touch each other, with the whole scanner and with
+        /// a stream of any chunk size.
+        #[test]
+        fn redacting_mixed_text_is_idempotent_and_leaves_no_secret() {
+            let (pieces, secrets) = mixed_pieces();
+            let scanner = Scanner::default();
+            property((mixed(), gens::usize_range(1..=40)), |cx, (picks, chunk): (Vec<usize>, usize)| {
+                let input: Vec<u8> = picks.iter().flat_map(|&i| pieces[i].clone()).collect();
+                let Ok(once) = scanner.scan(&input) else { return };
+                if !once.report.is_empty() {
+                    cx.collect("redacted something");
+                }
+                let twice = scanner.scan(&once.redacted).expect("the output scans");
+                prop_assert!(twice.report.is_empty(), "{input:?} -> {:?}", String::from_utf8_lossy(&once.redacted));
+                prop_assert_eq!(&twice.redacted, &once.redacted);
+                // A key with a non-word byte (or an end) on both sides is a format hit wherever it
+                // stands: some finding covers it. (A key glued to word bytes is read as part of a longer
+                // word: a limit of the formats, not of this rule.)
+                let word = |at: Option<usize>| at.and_then(|i| input.get(i)).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                for secret in &pieces[..secrets] {
+                    for start in (0..input.len()).filter(|&i| input[i..].starts_with(secret)) {
+                        let end = start + secret.len();
+                        if word(start.checked_sub(1)) || word(Some(end)) {
+                            continue;
+                        }
+                        prop_assert!(
+                            once.report.findings().iter().any(|f| f.range().start <= start && end <= f.range().end),
+                            "{input:?} left a secret at {start}: {:?}",
+                            String::from_utf8_lossy(&once.redacted)
+                        );
+                    }
+                }
+                for finding in once.report.findings() {
+                    let range = finding.range();
+                    prop_assert!(range.start < range.end && range.end <= input.len());
+                    let rendered = format!("{} {} {range:?}", finding.kind(), finding.placeholder());
+                    for secret in &pieces[..secrets] {
+                        prop_assert!(!contains(rendered.as_bytes(), &secret[..8]));
+                    }
+                }
+                let mut stream = scanner.stream();
+                let mut streamed = Vec::new();
+                for piece in input.chunks(chunk) {
+                    streamed.extend(stream.feed(piece).expect("feeds"));
+                }
+                streamed.extend(stream.finish().expect("finishes"));
+                let restreamed = scanner.scan(&streamed).expect("the stream's output scans");
+                prop_assert!(restreamed.report.is_empty(), "{input:?} streamed as {:?}", String::from_utf8_lossy(&streamed));
+            })
+            .cover("redacted something", 20.0)
             .check();
         }
 
