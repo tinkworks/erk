@@ -220,38 +220,11 @@ impl Report {
     /// input path, or any caller-chosen label) or `null` when `None`. Each finding lists `kind`,
     /// `placeholder`, `label` (only when [`Finding::label`] is `Some`), and `start` and `end` byte
     /// offsets in the input. A string is escaped like any JSON string; no byte of a secret is in
-    /// the report, so none can appear here. The CLI's `scan` and `redact` `--json` output is this
+    /// the report, so none can appear here. A `source` over [`MAX_TEXT_BYTES`](crate::MAX_TEXT_BYTES) is
+    /// cut, ending with [`CUT_MARK`](crate::CUT_MARK), and the report says `"truncated":true`. The CLI's `scan` and `redact` `--json` output is this
     /// string plus a newline.
     pub fn to_json(&self, source: Option<&str>) -> String {
-        let mut out = String::from("{\"version\":");
-        let _ = write!(out, "{REPORT_JSON_VERSION}");
-        out.push_str(",\"source\":");
-        match source {
-            Some(source) => {
-                out.push('"');
-                escape_json(&mut out, source);
-                out.push('"');
-            }
-            None => out.push_str("null"),
-        }
-        out.push_str(",\"findings\":[");
-        for (i, finding) in self.findings.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"kind\":\"");
-            escape_json(&mut out, finding.kind().name());
-            out.push_str("\",\"placeholder\":\"");
-            escape_json(&mut out, finding.placeholder().as_str());
-            if let Some(label) = finding.label() {
-                out.push_str("\",\"label\":\"");
-                escape_json(&mut out, label);
-            }
-            let range = finding.range();
-            let _ = write!(out, "\",\"start\":{},\"end\":{}}}", range.start, range.end);
-        }
-        let _ = write!(out, "],\"count\":{}}}", self.findings.len());
-        out
+        crate::ReportDoc::from_report(self, source).to_json()
     }
 }
 

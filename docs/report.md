@@ -14,12 +14,25 @@ report because it was not found.
 - **Version.** `version` is an integer, `1` today. The reader refuses any other (`UnsupportedVersion`),
   and ignores fields it does not know, so an additive field of a later writer within version 1 does
   not break an older reader. The schema describes what this erk writes and so lists no extras.
-- **Limits.** The reader takes a stranger's text, so it bounds it: 16 MiB of text
-  (`MAX_REPORT_BYTES`), 100,000 findings (`MAX_FINDINGS`), 4096 bytes for `source`, `path` and
-  `field` (`MAX_TEXT_BYTES`), 64 for a `label` and a kind. It also checks that `count` is the
-  number of findings, that a placeholder is `[ERK:<kind>:<8 hex>]` of the finding's own kind and
-  that a position has exactly one of the three shapes. An error names a line and column or a
-  limit, never a byte of the text.
+- **Limits.** One set, for the reader and the writer, so the reader takes whatever erk writes:
+  16 MiB of text (`MAX_REPORT_BYTES`), 100,000 findings (`MAX_FINDINGS`), 4096 bytes for `source`,
+  `path` and `field` (`MAX_TEXT_BYTES`), 64 for a `label` and a kind. The reader also checks that
+  `count` is the number of findings, that a placeholder is `[ERK:<kind>:<8 hex>]` of the finding's
+  own kind and that a position has exactly one of three shapes: a byte span (`start`, `end`), a
+  transcript field (`line`, `field`) or a cell (`path` a string for a diff or `null` for a log,
+  `line`, `column`). A key of another shape, a missing `path`, a `null` where the schema has none,
+  a repeated key and an object written as an array are refused. The version is read first: any
+  other is `UnsupportedVersion`, whatever else the text holds. An error names a line and column or
+  a limit, never a byte of the text; `ReadError` is `#[non_exhaustive]`.
+- **Truncation.** The writer (`ReportDoc::to_json`, so `Report::to_json` and every `--json`) cuts a
+  string over its limit on a character boundary and ends it with `[erk:cut]` (`CUT_MARK`), and
+  leaves out the findings that would pass the size or count limit. Either adds `"truncated":true`
+  after `count`, which is then the number written. A consumer must check `truncated`: a report
+  without it is complete, one with it is not, and the redacted output is complete either way. A
+  string that ends with `[erk:cut]` is not a real path or field name.
+- **Printing.** Strings come from the scanned input and can hold control characters (escape
+  sequences, newlines, bidirectional marks): escape them before showing one in a terminal or a log.
 - Tests: `report_doc.rs` has property tests (tear): reading back what was written gives the same
-  report for any strings, no byte sequence panics the reader, and no report holds a four-byte
-  window of a planted secret. The e2e test reads every CLI `--json` output with `ReportDoc`.
+  report for any strings, whatever the writer writes the reader reads (long strings included), no
+  byte sequence panics the reader, and no report holds a four-byte window of a planted secret. The
+  e2e test reads every CLI `--json` output with `ReportDoc`, including one with an over-long field.

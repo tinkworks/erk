@@ -1295,6 +1295,29 @@ fn whole_input_json_summaries_and_the_library_report_validate_against_the_schema
     );
 }
 
+/// A 5,000-byte JSON key or file name in the input must not make erk write a report its own reader
+/// refuses: the string is cut and marked, and the report says so.
+#[test]
+fn a_report_of_an_over_long_field_or_path_is_cut_marked_and_read_back() {
+    let token = structured_token("sC8");
+    let key = "k".repeat(5000);
+    let transcript = format!("{{\"{key}\":\"{token}\"}}\n");
+    let (code, out, err) = run_erk(&["scan", "--transcript", "--json"], transcript.as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    let doc = erk_scan::ReportDoc::parse(&out).expect("the CLI's own report is read");
+    assert!(doc.truncated);
+    let erk_scan::Position::Field { field, .. } = &doc.findings[0].position else { panic!("a transcript field") };
+    assert!(field.len() <= erk_scan::MAX_TEXT_BYTES && field.ends_with(erk_scan::CUT_MARK), "{field}");
+    assert!(!String::from_utf8_lossy(&out).contains(&token));
+
+    let path = "d".repeat(5000);
+    let diff = format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1 @@\n+value {token}\n");
+    let (code, out, err) = run_erk(&["scan", "--diff", "--json"], diff.as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    let doc = erk_scan::ReportDoc::parse(&out).expect("the CLI's own diff report is read");
+    assert!(doc.truncated);
+}
+
 #[test]
 fn transcript_and_structured_json_summaries_validate_against_the_schema() {
     let sample = transcript_sample();

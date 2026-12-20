@@ -21,10 +21,10 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use erk_scan::{Kind, REPORT_JSON_VERSION, Scanner};
+use erk_scan::{DocFinding, Kind, Position, ReportDoc, Scanner};
 use serde_json::{Map, Value};
 
-use super::io::{escape_json, read_input, scanner};
+use super::io::{read_input, scanner};
 
 /// One transcript hit: where it was (line and field path) and what the scanner reported, never the
 /// secret.
@@ -217,34 +217,16 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
 /// "placeholder":...}],"count":N}`, with `"label":"..."` after `placeholder` for a known hit only.
 /// Every string is escaped; no secret can appear. `source` is `null` for stdin.
 pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
-    let mut out = format!("{{\"version\":{REPORT_JSON_VERSION},\"source\":");
-    match source {
-        Some(source) => {
-            out.push('"');
-            escape_json(&mut out, source);
-            out.push('"');
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"findings\":[");
-    for (i, hit) in hits.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        let _ = write!(out, "{{\"line\":{},\"field\":\"", hit.line);
-        escape_json(&mut out, &hit.field);
-        out.push_str("\",\"kind\":\"");
-        escape_json(&mut out, &hit.kind.to_string());
-        out.push_str("\",\"placeholder\":\"");
-        escape_json(&mut out, &hit.placeholder);
-        if let Some(label) = &hit.label {
-            out.push_str("\",\"label\":\"");
-            escape_json(&mut out, label);
-        }
-        out.push_str("\"}");
-    }
-    let _ = write!(out, "],\"count\":{}}}", hits.len());
-    out
+    let findings = hits
+        .iter()
+        .map(|hit| DocFinding {
+            kind: hit.kind.to_string(),
+            placeholder: hit.placeholder.clone(),
+            label: hit.label.clone(),
+            position: Position::Field { line: hit.line as u64, field: hit.field.clone() },
+        })
+        .collect();
+    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json()
 }
 
 #[cfg(test)]
