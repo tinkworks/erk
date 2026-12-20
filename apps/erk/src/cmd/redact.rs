@@ -60,7 +60,8 @@ fn run_inner(args: &Args) -> Result<u8, String> {
         let outcome = super::transcript::process(args.file.as_deref(), state_dir.as_deref())?;
         let code = u8::from(!outcome.hits.is_empty());
         if args.json {
-            let mut out = super::transcript::json_summary(outcome.source.as_deref(), &outcome.hits);
+            let mut out =
+                super::transcript::json_summary(outcome.source.as_deref(), &outcome.hits, &super::io::scanner(state_dir.as_deref())?);
             out.push('\n');
             super::io::write_stdout(out.as_bytes())?;
         } else {
@@ -77,7 +78,8 @@ fn run_inner(args: &Args) -> Result<u8, String> {
         let outcome = super::structured::process(mode, args.file.as_deref(), state_dir.as_deref())?;
         let code = u8::from(!outcome.hits.is_empty());
         if args.json {
-            let mut out = super::structured::json_summary(outcome.source.as_deref(), &outcome.hits);
+            let mut out =
+                super::structured::json_summary(outcome.source.as_deref(), &outcome.hits, &super::io::scanner(state_dir.as_deref())?);
             out.push('\n');
             super::io::write_stdout(out.as_bytes())?;
         } else {
@@ -88,7 +90,7 @@ fn run_inner(args: &Args) -> Result<u8, String> {
     let (source, input) = super::io::read_input(args.file.as_deref())?;
     let scan = super::io::scan(&input, state_dir.as_deref())?;
     if args.json {
-        let mut out = super::io::json_summary(source.as_deref(), &scan.report);
+        let mut out = super::io::json_summary(source.as_deref(), &scan.report, &super::io::scanner(state_dir.as_deref())?);
         out.push('\n');
         super::io::write_stdout(out.as_bytes())?;
     } else {

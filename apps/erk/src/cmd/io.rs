@@ -1,10 +1,9 @@
 //! Shared input, output and reporting for `scan` and `redact`.
 
-use std::fmt::Write as _;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use erk_scan::{Classifier, DecisionPolicy, Limits, Report, Scan, Scanner, builtin, builtin_with_classifier};
+use erk_scan::{Classifier, DecisionPolicy, Limits, Report, ReportDoc, Scan, Scanner, builtin, builtin_with_classifier};
 use erk_store::Store;
 
 /// Reads the whole input, bounded one byte past the scanner's limit so an oversized input
@@ -138,25 +137,9 @@ pub(crate) fn write_stderr(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// The versioned JSON summary both commands print with `--json`: the canonical
-/// [`Report::to_json`] output, one line with no trailing newline (the caller adds it).
-pub(crate) fn json_summary(source: Option<&str>, report: &Report) -> String {
-    report.to_json(source)
-}
-
-pub(crate) fn escape_json(out: &mut String, text: &str) {
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if c < ' ' => {
-                let _ = write!(out, "\\u{:04x}", u32::from(c));
-            }
-            c => out.push(c),
-        }
-    }
+/// [`ReportDoc::to_json_with`] output (names scanned, strings bounded), one line with no trailing newline (the caller adds it).
+pub(crate) fn json_summary(source: Option<&str>, report: &Report, scanner: &Scanner) -> String {
+    ReportDoc::from_report(report, source).to_json_with(scanner)
 }
 
 /// The 1-based line and byte column of byte offset `start` in `input`.

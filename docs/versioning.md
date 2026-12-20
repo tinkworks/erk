@@ -116,6 +116,9 @@ independent of the crate version.
   changing a field's type or meaning, adding a required field, or changing a position shape
   incompatibly). `REPORT_JSON_VERSION`, the schema, the CLI summaries and the docs change
   together.
+- `truncated` (`true`, written only when set) is such an additive field: a writer cut a string or
+  left findings out to keep to the size limits ([report.md](report.md)). A reader that ignores it
+  reads a short report as complete, so check it.
 - `Report::to_json` and `erk scan`/`erk redact --json` share the schema; the CLI adds a newline
   and the transcript (`line`, `field`) and diff/log (`path`, `line`, `column`) finding shapes.
 - No report ever contains secret bytes; `label` is user-chosen enrollment data, not input.

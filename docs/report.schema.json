@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/tinkworks/erk/blob/main/docs/report.schema.json",
   "title": "erk report JSON, version 1",
-  "description": "The JSON summary written by erk-scan's Report::to_json and by erk scan/redact --json. Version 1. Every report has version, source, findings and count; each finding has one position shape: start and end byte offsets for a whole-input report, line and field for a transcript report, or path, line and column for a diff or log report. No secret bytes appear in any report.",
+  "description": "The JSON summary written by erk-scan's Report::to_json and by erk scan/redact --json. Version 1. Every report has version, source, findings and count; each finding has one position shape: start and end byte offsets for a whole-input report, line and field for a transcript report, or path, line and column for a diff or log report. No secret bytes appear in any report. A report is bounded: strings over 4096 bytes (64 for a label) are cut and marked, at most 100,000 findings and 16 MiB are written, and `truncated` says when any of it happened.",
   "type": "object",
   "additionalProperties": false,
   "required": ["version", "source", "findings", "count"],
@@ -19,7 +19,11 @@
         ]
       }
     },
-    "count": { "$ref": "#/$defs/count" }
+    "count": { "$ref": "#/$defs/count" },
+    "truncated": {
+      "const": true,
+      "description": "Present, and true, only when the report is not the whole story: a string over its limit was cut (it ends with [erk:cut]) or findings were left out (count is the number written). The input was still redacted in full. Absent means complete."
+    }
   },
   "$defs": {
     "version": {

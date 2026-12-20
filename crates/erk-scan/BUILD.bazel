@@ -4,5 +4,7 @@ exports_files(["Cargo.toml"])
 
 erk_library(
     name = "erk-scan",
-    compile_data = ["README.md"],
+    compile_data = [
+        "README.md",
+    ] + glob(["report-examples/*.json"]),
 )

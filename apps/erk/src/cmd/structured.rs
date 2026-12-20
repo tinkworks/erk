@@ -24,9 +24,9 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use erk_scan::{Kind, REPORT_JSON_VERSION, ScanError, Scanner};
+use erk_scan::{DocFinding, Kind, Position, ReportDoc, ScanError, Scanner};
 
-use super::io::{escape_json, read_input, scanner};
+use super::io::{read_input, scanner};
 
 /// Which line-oriented input format to process.
 #[derive(Clone, Copy, Debug)]
@@ -508,42 +508,17 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
 /// "kind":...,"placeholder":...}],"count":N}`, with `"label":"..."` after `placeholder` for a known
 /// hit only. Log findings have `path: null`; diff findings have the reported file path. Every
 /// string is escaped; no secret can appear. `source` is `null` for stdin.
-pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit]) -> String {
-    let mut out = format!("{{\"version\":{REPORT_JSON_VERSION},\"source\":");
-    match source {
-        Some(source) => {
-            out.push('"');
-            escape_json(&mut out, source);
-            out.push('"');
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"findings\":[");
-    for (i, hit) in hits.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{\"path\":");
-        match &hit.path {
-            Some(path) => {
-                out.push('"');
-                escape_json(&mut out, path);
-                out.push('"');
-            }
-            None => out.push_str("null"),
-        }
-        let _ = write!(out, ",\"line\":{},\"column\":{},\"kind\":\"", hit.line, hit.column);
-        escape_json(&mut out, &hit.kind.to_string());
-        out.push_str("\",\"placeholder\":\"");
-        escape_json(&mut out, &hit.placeholder);
-        if let Some(label) = &hit.label {
-            out.push_str("\",\"label\":\"");
-            escape_json(&mut out, label);
-        }
-        out.push_str("\"}");
-    }
-    let _ = write!(out, "],\"count\":{}}}", hits.len());
-    out
+pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner) -> String {
+    let findings = hits
+        .iter()
+        .map(|hit| DocFinding {
+            kind: hit.kind.to_string(),
+            placeholder: hit.placeholder.clone(),
+            label: hit.label.clone(),
+            position: Position::Cell { path: hit.path.clone(), line: hit.line as u64, column: hit.column as u64 },
+        })
+        .collect();
+    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json_with(scanner)
 }
 
 #[cfg(test)]

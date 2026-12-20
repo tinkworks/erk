@@ -85,6 +85,7 @@ mod formats;
 pub mod hook;
 pub mod known;
 mod report;
+mod report_doc;
 mod scan;
 mod stream;
 
@@ -98,5 +99,8 @@ pub use known::{
     RecordError, TAG_LEN, WINDOW_LEN, enroll,
 };
 pub use report::{Finding, Kind, KindName, Placeholder, REPORT_JSON_VERSION, Report};
+pub use report_doc::{
+    CUT_MARK, DocFinding, MAX_FINDINGS, MAX_LABEL_BYTES, MAX_REPORT_BYTES, MAX_TEXT_BYTES, Position, ReadError, ReportDoc,
+};
 pub use scan::{MAX_PASSES, Scan, Scanner};
 pub use stream::{STREAM_CARRY_BYTES, StreamScanner};

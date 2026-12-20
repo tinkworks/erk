@@ -55,13 +55,17 @@ versioned JSON with no trailing newline, and `REPORT_JSON_VERSION` is the curren
 {"version":1,"source":"file.txt","findings":[{"kind":"github-pat","placeholder":"[ERK:github-pat:<digest>]","start":6,"end":46}],"count":1}
 ```
 
-- Keys are written in a fixed order: top-level `version`, `source`, `findings`, `count`; each
+A report that was cut, or from which findings were left out, ends `...,"count":N,"truncated":true}`.
+
+- Keys are written in a fixed order: top-level `version`, `source`, `findings`, `count` and, only when set, `truncated`; each
   finding has `kind`, `placeholder`, `label` (only when `Finding::label()` is `Some`, which is a
   known-secret hit), `start` and `end`.
 - `source` is the string passed by the caller, or `null` for `None`; `start` and `end` are byte
   offsets in the input and `end` is greater than `start`.
+- `source` is scanned and redacted, then cut to 4096 bytes (`[erk:cut]` ends a cut string).
 - Strings are JSON-escaped, and a label is user-chosen data. A report never holds a byte of a
   secret, so none can appear in the JSON.
+- [docs/report.md](../../docs/report.md) describes the format and its reader, `ReportDoc`.
 - [docs/report.schema.json](../../docs/report.schema.json) is the schema (JSON Schema 2020-12).
   `erk scan --json` and `erk redact --json` print this string plus a newline; their `--transcript`,
   `--diff` and `--log` summaries also carry `"version": 1` with their own position fields

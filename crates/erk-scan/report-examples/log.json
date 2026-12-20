@@ -1,0 +1,1 @@
+{"version":1,"source":null,"findings":[{"path":null,"line":7,"column":1,"kind":"password-field","placeholder":"[ERK:password-field:0123abcd]"}],"count":1}

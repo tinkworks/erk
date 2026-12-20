@@ -1,0 +1,1 @@
+{"version":1,"source":"from-a-later-writer.txt","note":"fields a reader does not know are ignored","findings":[{"kind":"github-pat","placeholder":"[ERK:github-pat:0123abcd]","start":0,"end":40,"rule":"github-pat/v2"}],"count":1,"generated_by":"erk 9"}
