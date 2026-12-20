@@ -1209,6 +1209,9 @@ fn assert_report_schema(output: &[u8], what: &str) -> serde_json::Value {
     if let Err(err) = validate_report_schema(&schema, &value, &schema, "$") {
         panic!("{what} does not validate against docs/report.schema.json: {err}: {text}");
     }
+    // The shared reader takes every shape the CLI writes, and writes it back unchanged.
+    let doc = erk_scan::ReportDoc::parse(output).unwrap_or_else(|err| panic!("{what}: ReportDoc cannot read it: {err}: {text}"));
+    assert_eq!(doc.to_json().as_bytes(), output.strip_suffix(b"\n").unwrap_or(output), "{what}: ReportDoc round trip");
     value
 }
 

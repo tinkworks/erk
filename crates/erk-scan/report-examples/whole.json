@@ -1,0 +1,1 @@
+{"version":1,"source":"notes.txt","findings":[{"kind":"github-pat","placeholder":"[ERK:github-pat:0123abcd]","start":6,"end":46},{"kind":"known","placeholder":"[ERK:known:89abcdef]","label":"deploy-key","start":60,"end":92}],"count":2}

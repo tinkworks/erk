@@ -1,0 +1,1 @@
+{"version":1,"source":"change.diff","findings":[{"path":"src/config.rs","line":12,"column":18,"kind":"github-pat","placeholder":"[ERK:github-pat:0123abcd]"}],"count":1}

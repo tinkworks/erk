@@ -1,0 +1,1 @@
+{"version":1,"source":"session.jsonl","findings":[{"line":3,"field":"message.content[0].text","kind":"aws-access-key-id","placeholder":"[ERK:aws-access-key-id:0123abcd]"}],"count":1}

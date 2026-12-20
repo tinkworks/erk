@@ -257,7 +257,7 @@ impl Report {
 
 /// Escapes `text` for a JSON string body. Control characters below a space become `\u00xx`, and
 /// the quote, backslash, newline, carriage return and tab get their short escapes.
-fn escape_json(out: &mut String, text: &str) {
+pub(crate) fn escape_json(out: &mut String, text: &str) {
     for c in text.chars() {
         match c {
             '"' => out.push_str("\\\""),

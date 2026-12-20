@@ -62,6 +62,7 @@ versioned JSON with no trailing newline, and `REPORT_JSON_VERSION` is the curren
   offsets in the input and `end` is greater than `start`.
 - Strings are JSON-escaped, and a label is user-chosen data. A report never holds a byte of a
   secret, so none can appear in the JSON.
+- [docs/report.md](../../docs/report.md) describes the format and its reader, `ReportDoc`.
 - [docs/report.schema.json](../../docs/report.schema.json) is the schema (JSON Schema 2020-12).
   `erk scan --json` and `erk redact --json` print this string plus a newline; their `--transcript`,
   `--diff` and `--log` summaries also carry `"version": 1` with their own position fields
