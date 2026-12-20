@@ -121,6 +121,32 @@ pub(crate) fn placeholder_len(bytes: &[u8]) -> Option<usize> {
     Some(b"[ERK:".len().saturating_add(kind).saturating_add(suffix))
 }
 
+/// The placeholders in `text` whose kind `written` accepts, sorted and disjoint (a placeholder
+/// holds no `[`, so none overlaps another). The scan passes the kinds of its own detectors: a
+/// placeholder of another kind is text it did not write, and a key can hide in its kind
+/// (`[ERK:key-<hex>]`), so it is read like any other text.
+pub(crate) fn placeholder_spans(text: &[u8], written: impl Fn(&[u8]) -> bool) -> Vec<Range<usize>> {
+    let mut spans = Vec::new();
+    let mut at = 0usize;
+    while let Some(open) = text.get(at..).and_then(|rest| rest.iter().position(|&b| b == b'[')) {
+        let start = at.saturating_add(open);
+        let rest = text.get(start..).unwrap_or_default();
+        match placeholder_len(rest) {
+            Some(len) => {
+                let end = start.saturating_add(len);
+                let kind = rest.get(b"[ERK:".len()..).unwrap_or_default();
+                let kind = kind.get(..kind.iter().take_while(|&&b| is_kind_byte(b)).count()).unwrap_or_default();
+                if written(kind) {
+                    spans.push(start..end);
+                }
+                at = end;
+            }
+            None => at = start.saturating_add(1),
+        }
+    }
+    spans
+}
+
 fn is_kind_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
 }
@@ -249,6 +275,16 @@ pub(crate) fn escape_json(out: &mut String, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholder_spans_are_the_placeholders_in_order() {
+        let text = b"a [ERK:x:0123abcd] [ERK b [ERK:y] [[ERK:z:ffffffff]] [ERK:w:0123abc]";
+        let found: Vec<&[u8]> = placeholder_spans(text, |_| true).into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, [b"[ERK:x:0123abcd]".as_slice(), b"[ERK:y]", b"[ERK:z:ffffffff]"]);
+        assert_eq!(placeholder_spans(b"", |_| true).len(), 0);
+        let found: Vec<&[u8]> = placeholder_spans(text, |kind| kind != b"x").into_iter().map(|r| &text[r]).collect();
+        assert_eq!(found, [b"[ERK:y]".as_slice(), b"[ERK:z:ffffffff]"]);
+    }
 
     #[test]
     fn a_placeholder_is_read_with_or_without_its_digest() {

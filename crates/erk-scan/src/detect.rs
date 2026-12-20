@@ -1,6 +1,7 @@
 //! Detectors: each finds the byte ranges of one family of secrets.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use crate::classifier::{Classifier, DecisionPolicy};
 use crate::report::Kind;
@@ -29,8 +30,14 @@ pub struct Hits {
     /// What earlier detectors reported, less any range inside another: non-empty ranges whose starts
     /// and ends both rise.
     covered: Vec<Range<usize>>,
-    /// How many ranges inside `covered` were pushed.
+    /// How many ranges inside `covered` or `opaque` were pushed.
     repeats: usize,
+    /// The placeholders in the text of a kind the scan's detectors have, so ones it could have
+    /// written, holding only a kind name and a digest; sorted and disjoint. An unlabeled hit inside
+    /// one is dropped and takes no slot, like one inside `covered`: such a placeholder holds no
+    /// secret, and a detector that reads a stretch of text that ends in one (a bounded token, a
+    /// value) can land on a piece of it. A labeled (known-secret) hit is kept: its range is widened to the whole placeholder.
+    opaque: std::sync::Arc<[Range<usize>]>,
 }
 
 impl Hits {
@@ -42,7 +49,14 @@ impl Hits {
     /// A sink with room for `capacity` new hits and `limit` hits inside one of the earlier detectors'
     /// `covered` ranges (non-empty, none inside another, sorted by start and so by end too).
     pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
-        Self { ranges: Vec::new(), labels: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0 }
+        Self { ranges: Vec::new(), labels: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0, opaque: Arc::from([]) }
+    }
+
+    /// The same sink, with `opaque` (placeholders of the text of the scan's kinds, sorted, disjoint)
+    /// opaque to unlabeled hits.
+    pub(crate) fn with_opaque(mut self, opaque: Arc<[Range<usize>]>) -> Self {
+        self.opaque = opaque;
+        self
     }
 
     /// Records that `range` of the input is a secret. Order does not matter and ranges may
@@ -61,7 +75,7 @@ impl Hits {
     }
 
     fn record(&mut self, range: Range<usize>, label: Option<String>) {
-        if self.is_covered(&range) {
+        if self.is_covered(&range) || (label.is_none() && self.in_placeholder(&range)) {
             if self.repeats < self.limit {
                 self.repeats = self.repeats.saturating_add(1);
             } else {
@@ -80,6 +94,12 @@ impl Hits {
     fn is_covered(&self, range: &Range<usize>) -> bool {
         let after = self.covered.partition_point(|c| c.start <= range.start);
         range.start < range.end && after.checked_sub(1).and_then(|i| self.covered.get(i)).is_some_and(|c| range.end <= c.end)
+    }
+
+    /// True if a non-empty `range` lies inside one placeholder.
+    fn in_placeholder(&self, range: &Range<usize>) -> bool {
+        let after = self.opaque.partition_point(|p| p.start <= range.start);
+        range.start < range.end && after.checked_sub(1).and_then(|i| self.opaque.get(i)).is_some_and(|p| range.end <= p.end)
     }
 
     /// True once a [`push`](Self::push) was refused for the scan's hit limit: the scan then fails, so

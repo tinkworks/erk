@@ -8,7 +8,7 @@ and property tests miss.
 |-----------------|-------------------------------------------------|-----------------------------------------------------------------------------------|
 | `cursor_decode` | `erk_core::paginator::decode`                    | a decoded cursor re-encodes to the same value                                     |
 | `hook_json`     | `erk_scan::hook::process_hook_json`              | a decision is a JSON object with a decision field; errors start `erk: ` and are ASCII |
-| `scan_bytes`    | `erk_scan::Scanner::scan`                        | findings are non-empty ranges in order; placeholders reconstruct the output; redacting twice changes nothing |
+| `scan_bytes`    | `erk_scan::Scanner::scan`                        | findings are non-empty ranges in order; placeholders reconstruct the output; redacting twice finds nothing and changes nothing |
 | `stream_chunks` | `erk_scan::StreamScanner` vs `Scanner::scan`     | arbitrary splits (including empty and oversized chunks) match the whole-input scan; buffered bytes stay within `STREAM_CARRY_BYTES` |
 
 `fuzz/` is its own workspace with its own `Cargo.lock`, on the nightly pinned in

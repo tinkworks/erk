@@ -896,6 +896,121 @@ mod tests {
         }
     }
 
+    /// `len` bytes of `class` that can stand in a placeholder's kind (`a`-`z`, `0`-`9`, `-`), from a
+    /// xorshift64 seeded with `seed`, first and last a letter or digit: made at run time, so the
+    /// source holds no key.
+    fn placeholder_body(class: Class, len: usize, seed: u64) -> String {
+        let alphabet: Vec<u8> =
+            class.alphabet().iter().copied().filter(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-').collect();
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1);
+        (0..len)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let at = usize::try_from(x.checked_rem(alphabet.len() as u64).unwrap_or(0)).unwrap_or(0);
+                let byte = alphabet.get(at).copied().unwrap_or(b'a');
+                char::from(if (i == 0 || i.saturating_add(1) == len) && byte == b'-' { b'0' } else { byte })
+            })
+            .collect()
+    }
+
+    fn format_named(name: &str) -> Format {
+        formats().into_iter().find(|f| f.kind.name() == name).unwrap_or_else(|| panic!("no format {name}"))
+    }
+
+    /// A key of `name`'s shape at its shortest body, made only of bytes a placeholder's kind holds.
+    fn placeholder_key(name: &str, prefix: &[u8], seed: u64) -> String {
+        let format = format_named(name);
+        format!("{}{}", String::from_utf8_lossy(prefix), placeholder_body(format.class, format.body.start, seed))
+    }
+
+    /// Regressions from the review of #111: the scanner did not write these placeholders, and the key
+    /// inside each one is redacted as it is anywhere else.
+    #[test]
+    fn a_key_inside_a_placeholder_the_scanner_did_not_write_is_redacted() {
+        let slack = |prefix: &str| format!("{prefix}1234567890-1234567890-{}", placeholder_body(Class::Alnum, 24, 9));
+        let cases = [
+            ("mailgun-api-key", placeholder_key("mailgun-api-key", b"key-", 1), "x [ERK:KEY] y"),
+            ("mailgun-api-key", placeholder_key("mailgun-api-key", b"key-", 2), "x [ERK:KEY:0123abcd] y"),
+            ("pulumi-token", placeholder_key("pulumi-token", b"pul-", 3), "x [ERK:KEY] y"),
+            ("pulumi-token", placeholder_key("pulumi-token", b"pul-", 4), "PULUMI_ACCESS_TOKEN=[ERK:KEY]"),
+            ("gitlab-trigger-token", placeholder_key("gitlab-trigger-token", b"glptt-", 5), "x [ERK:KEY] y"),
+            ("slack-bot-token", slack("xoxb-"), "x [ERK:KEY] y"),
+            ("slack-user-token", slack("xoxp-"), "x [ERK:KEY:0123abcd] y"),
+            ("slack-app-token", slack("xapp-"), "x [ERK:KEY] y"),
+            ("openai-api-key", placeholder_key("openai-api-key", b"sk-", 6), "x [ERK:KEY] y"),
+            ("databricks-token", placeholder_key("databricks-token", b"dapi", 7), "x [ERK:KEY] y"),
+        ];
+        let mut wrong = Vec::new();
+        for (name, key, shape) in cases {
+            let text = shape.replace("KEY", &key);
+            let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+            let redacted = String::from_utf8_lossy(&scan.redacted).into_owned();
+            let again = Scanner::default().scan(&scan.redacted).expect("scans");
+            if redacted.contains(&key) || scan.report.is_empty() || !again.report.is_empty() {
+                wrong.push(format!("{name}: {text:?} -> {redacted:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    mod props {
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        use super::*;
+
+        /// A key of every format, with a body made only of bytes a placeholder's kind holds (so it
+        /// fits in one) or of any byte of its class, inside a placeholder the scanner did not write:
+        /// with or without a digest, with a kind before it, after a variable name. It is redacted,
+        /// and a second scan finds nothing.
+        #[test]
+        fn a_key_of_any_format_inside_a_fake_placeholder_is_redacted() {
+            let all = formats();
+            let count = all.len();
+            let scanner = Scanner::default();
+            let cases = gens::tuple((
+                gens::usize_range(0..=count),
+                gens::usize_range(0..=3),
+                gens::usize_range(0..=1000),
+                gens::u64_range(1..=u64::MAX),
+                gens::usize_range(0..=4),
+                gens::bool(),
+            ));
+            property(cases, |cx, (which, prefix, len, seed, shape, fits): (usize, usize, usize, u64, usize, bool)| {
+                let key = if let Some(format) = all.get(which) {
+                    let prefix = format.prefixes[prefix % format.prefixes.len()];
+                    let span = format.body.end.saturating_sub(format.body.start).max(1);
+                    let len = format.body.start.saturating_add(len % span);
+                    let body = if fits { placeholder_body(format.class, len, seed) } else { body(format.class, len) };
+                    format!("{}{body}", String::from_utf8_lossy(prefix))
+                } else {
+                    // The classic GitLab PAT, a detector of its own.
+                    format!("glpat-{}", placeholder_body(Class::UrlSafe, 20, seed))
+                };
+                let text = match shape {
+                    0 => format!("a [ERK:{key}] b"),
+                    1 => format!("a [ERK:{key}:0123abcd] b"),
+                    2 => format!("a [ERK:x-{key}] b"),
+                    3 => format!("TOKEN=[ERK:{key}]\n"),
+                    _ => format!("[ERK:{key}]"),
+                };
+                if crate::report::placeholder_len(&text.as_bytes()[text.find("[ERK:").unwrap_or(0)..]).is_some() {
+                    cx.collect("placeholder-shaped");
+                }
+                let once = scanner.scan(text.as_bytes()).expect("scans");
+                let redacted = String::from_utf8_lossy(&once.redacted);
+                prop_assert!(!redacted.contains(&key), "{text:?} -> {redacted:?}");
+                let twice = scanner.scan(&once.redacted).expect("scans");
+                prop_assert!(twice.report.is_empty(), "{text:?} -> {redacted:?} -> a new finding");
+                prop_assert_eq!(&twice.redacted, &once.redacted);
+            })
+            .cover("placeholder-shaped", 15.0)
+            .check();
+        }
+    }
+
     #[test]
     fn the_readme_lists_every_format_with_its_kind_and_prefix() {
         let readme = include_str!("../README.md");
