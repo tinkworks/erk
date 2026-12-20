@@ -107,10 +107,13 @@ Re-exported from the crate root:
 
 `Scanner::scan` fails closed: on any error it returns no output, never partly scanned text.
 Redaction runs to a fixed point, so redacting already-redacted output changes nothing.
-A placeholder (`[ERK:<kind>:<digest>]`), whether erk wrote it or the input held it, is one opaque
-piece to every pass: a hit that lies inside it is dropped, and a hit that cuts into it covers it
-whole, so no detector can read a piece of a marker as a new secret. A known-secret hit inside one is
-the exception: it is kept and covers the placeholder.
+A placeholder (`[ERK:<kind>:<digest>]`, or `[ERK:<kind>]`) whose kind is one of the scanner's own
+detectors' kinds, whether erk wrote it or the input held it, is one opaque piece to every pass: a
+hit that lies inside it is dropped, and a hit that cuts into it covers it whole, so no detector can
+read a piece of a marker as a new secret. Such a placeholder holds only a kind name and eight hex
+digits, never a secret. A known-secret hit inside one is the exception: it is kept and covers the
+placeholder. A placeholder-shaped string of any other kind is not one erk wrote, and a key can fit
+in its kind (`[ERK:key-<hex>]`), so it is read like any other text and the key in it is redacted.
 Overlapping hits merge into one finding covering their union, named by the hit that starts first
 (the longest on a tie; the earlier detector on the same range), with one placeholder keyed on the
 union. Touching hits stay separate. A known hit merged into an earlier or longer hit of another

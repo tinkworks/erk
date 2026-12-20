@@ -1030,6 +1030,26 @@ fn redact_stdin_replaces_a_secret_and_a_second_redact_is_a_no_op() {
     assert_eq!(again, out, "redacting redacted text changes nothing");
 }
 
+/// A Mailgun key (`key-` and 32 lowercase hex digits) fits in a placeholder's kind. erk did not
+/// write `[ERK:key-…]`, so the key in it is redacted, with `--log` too, and a second redact changes
+/// nothing.
+#[test]
+fn redact_a_key_inside_a_placeholder_erk_did_not_write() {
+    let hex: String = (0..32).map(|i| char::from(b"0123456789abcdef"[(i * 7 + 3) % 16])).collect();
+    let key = format!("key-{hex}");
+    for args in [&["redact"][..], &["redact", "--log"][..]] {
+        for shape in ["x [ERK:KEY] y\n", "x [ERK:KEY:0123abcd] y\n"] {
+            let input = shape.replace("KEY", &key);
+            let (code, out, err) = run_erk(args, input.as_bytes());
+            assert_eq!(code, Some(1), "{args:?} {input:?}: stderr {}", String::from_utf8_lossy(&err));
+            assert_no_secret_in_output(&out, &err, &key, "redact");
+            let (code, again, _) = run_erk(args, &out);
+            assert_eq!(code, Some(0), "{args:?}: {}", String::from_utf8_lossy(&out));
+            assert_eq!(again, out, "{args:?}: redacting redacted text changes nothing");
+        }
+    }
+}
+
 #[test]
 fn redact_is_binary_safe() {
     let secret = github_token();

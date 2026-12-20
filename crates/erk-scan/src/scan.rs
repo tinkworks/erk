@@ -138,11 +138,16 @@ impl Scanner {
     }
 
     /// One pass of every detector over `text`, in order; `earlier` hits already took a slot of the
-    /// limit each. The placeholders in `text` are opaque (see [`Hits`]): an unlabeled hit inside one
-    /// is dropped, so the same rule holds for text we just wrote and text we are given. The hits
-    /// are ranges of `text`, widened to whole characters and to whole placeholders.
+    /// limit each. A placeholder in `text` of a kind one of this scanner's detectors has is opaque
+    /// (see [`Hits`]): an unlabeled hit inside one is dropped, so the same rule holds for text we
+    /// just wrote and text we are given. Such a placeholder holds only a kind name and a digest, so
+    /// no secret; one of any other kind (`[ERK:key-<hex>]`) is read like any other text, since a key
+    /// fits in its kind. The hits are ranges of `text`, widened to whole characters and to whole
+    /// opaque placeholders.
     fn detect(&self, text: &[u8], earlier: usize) -> Result<Vec<Hit>, ScanError> {
-        let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text).into();
+        let mut kinds: Vec<&[u8]> = self.detectors.iter().map(|d| d.kind().name().as_bytes()).collect();
+        kinds.sort_unstable();
+        let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
         for detector in &self.detectors {
@@ -808,16 +813,30 @@ mod tests {
         let twice = scanner.scan(&once.redacted).expect("scans");
         assert!(twice.report.is_empty(), "{:?}", String::from_utf8_lossy(&twice.redacted));
         assert_eq!(twice.redacted, once.redacted);
+        let thrice = scanner.scan(&twice.redacted).expect("scans");
+        assert!(thrice.report.is_empty());
+        assert_eq!(thrice.redacted, once.redacted);
     }
 
     #[test]
     fn a_hit_on_part_of_a_placeholder_in_the_input_covers_the_whole_placeholder() {
-        let scanner = Scanner::new(vec![Box::new(Needle(b"RK:test-secret:0123abcd]x", OTHER))]);
-        let scan = scanner.scan(b"a [ERK:test-secret:0123abcd]x b").expect("scans");
+        let scanner = Scanner::new(vec![Box::new(Needle(b"RK:other:0123abcd]x", OTHER))]);
+        let scan = scanner.scan(b"a [ERK:other:0123abcd]x b").expect("scans");
         assert_eq!(plain(&scan), "a [ERK:other] b");
-        let scanner = Scanner::new(vec![Box::new(Needle(b"x [ERK:test-sec", OTHER))]);
-        let scan = scanner.scan(b"a x [ERK:test-secret:0123abcd] b").expect("scans");
+        let scanner = Scanner::new(vec![Box::new(Needle(b"x [ERK:oth", OTHER))]);
+        let scan = scanner.scan(b"a x [ERK:other:0123abcd] b").expect("scans");
         assert_eq!(plain(&scan), "a [ERK:other] b");
+    }
+
+    /// A placeholder of a kind none of the scanner's detectors has is not one it wrote: what is
+    /// inside it is read like any other text, and a hit there covers only itself.
+    #[test]
+    fn a_placeholder_of_a_kind_the_scanner_has_not_is_plain_text() {
+        let scanner = Scanner::new(vec![Box::new(Needle(b"test-secret", OTHER))]);
+        let scan = scanner.scan(b"a [ERK:test-secret:0123abcd] b").expect("scans");
+        assert_eq!(plain(&scan), "a [ERK:[ERK:other]:0123abcd] b");
+        let again = scanner.scan(&scan.redacted).expect("scans");
+        assert!(again.report.is_empty());
     }
 
     /// A known-secret hit on a placeholder that is in the input, with a label.
@@ -829,15 +848,15 @@ mod tests {
 
         fn detect(&self, input: &[u8], hits: &mut Hits) {
             if input.windows(8).any(|w| w == b"0123abcd") {
-                hits.push_labeled(7..18, "mine".to_owned());
+                hits.push_labeled(7..14, "mine".to_owned());
             }
         }
     }
 
     #[test]
     fn an_unlabeled_hit_inside_a_placeholder_in_the_input_is_dropped_and_a_labeled_one_is_kept() {
-        let input = b"a [ERK:test-secret:0123abcd] b";
-        let scan = Scanner::new(vec![Box::new(Needle(b"test-secret", OTHER))]).scan(input).expect("scans");
+        let input = b"a [ERK:other:0123abcd] b";
+        let scan = Scanner::new(vec![Box::new(Needle(b"other", OTHER))]).scan(input).expect("scans");
         assert!(scan.report.is_empty());
         assert_eq!(scan.redacted, input);
         let scan = Scanner::new(vec![Box::new(Known)]).scan(input).expect("scans");

@@ -32,10 +32,11 @@ pub struct Hits {
     covered: Vec<Range<usize>>,
     /// How many ranges inside `covered` or `opaque` were pushed.
     repeats: usize,
-    /// The placeholders in the text, sorted and disjoint. An unlabeled hit inside one is dropped
-    /// and takes no slot, like one inside `covered`: a placeholder holds no secret, and a detector
-    /// that reads a stretch of text that ends in one (a bounded token, a value) can land on a piece
-    /// of it. A labeled (known-secret) hit is kept: its range is widened to the whole placeholder.
+    /// The placeholders in the text of a kind the scan's detectors have, so ones it could have
+    /// written, holding only a kind name and a digest; sorted and disjoint. An unlabeled hit inside
+    /// one is dropped and takes no slot, like one inside `covered`: such a placeholder holds no
+    /// secret, and a detector that reads a stretch of text that ends in one (a bounded token, a
+    /// value) can land on a piece of it. A labeled (known-secret) hit is kept: its range is widened to the whole placeholder.
     opaque: std::sync::Arc<[Range<usize>]>,
 }
 
@@ -51,7 +52,8 @@ impl Hits {
         Self { ranges: Vec::new(), labels: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0, opaque: Arc::from([]) }
     }
 
-    /// The same sink, with the placeholders of the text (sorted, disjoint) opaque to unlabeled hits.
+    /// The same sink, with `opaque` (placeholders of the text of the scan's kinds, sorted, disjoint)
+    /// opaque to unlabeled hits.
     pub(crate) fn with_opaque(mut self, opaque: Arc<[Range<usize>]>) -> Self {
         self.opaque = opaque;
         self
