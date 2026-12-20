@@ -309,7 +309,8 @@ mod tests {
 
     #[test]
     fn a_whole_input_report_is_written_as_report_to_json_does() {
-        let scan = crate::Scanner::default().scan(b"token ghp_abcdefghijklmnopqrstuvwxyz0123456789 end").expect("scans");
+        let input = format!("token {}{} end", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        let scan = crate::Scanner::default().scan(input.as_bytes()).expect("scans");
         assert!(!scan.report.is_empty());
         let doc = ReportDoc::from_report(&scan.report, Some("a.txt"));
         assert_eq!(doc.to_json(), scan.report.to_json(Some("a.txt")));
