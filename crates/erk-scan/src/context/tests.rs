@@ -1174,6 +1174,237 @@ fn every_context_kind_has_its_own_name() {
     assert!(names.iter().all(|n| !formats.contains(n)), "a context kind reuses a format's name");
 }
 
+// --- one walk for every assignment syntax (#114) ---------------------------------------------------
+// The detectors of a pass share one walk of the assignments. These tests pin that the scan finds
+// what it found with one walk per syntax: the same hits, in the same order, under every limit.
+
+/// The walk before #114, one per syntax: pushes the value of each assignment of syntax `want`.
+/// Stops only once a hit was refused.
+fn reference_assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
+    let mut lines = DsnLines::default();
+    let mut at = 0;
+    while at < input.len() && !hits.overflowed() {
+        let Some(token) = next_token(input, at) else { return };
+        let end = skip(input, token, is_key_byte);
+        at = end;
+        let start = after_escape(input, token, end);
+        let Some(key) = input.get(start..end).and_then(key_info) else { continue };
+        if let Some(found) = assignment(input, start..end, &key, &mut lines) {
+            at = at.max(found.resume);
+            if found.syntax == want
+                && let Some(value) = found.value
+            {
+                hits.push(value);
+            }
+        }
+    }
+}
+
+/// [`Assignment`] as it was before #114: its own walk.
+struct ReferenceAssignment(Syntax);
+
+impl Detector for ReferenceAssignment {
+    fn kind(&self) -> Kind {
+        Assignment(self.0).kind()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        reference_assignments(input, self.0, hits);
+    }
+}
+
+/// [`ConnectionString`] as it was before #114: its own walk.
+struct ReferenceConnectionString;
+
+impl Detector for ReferenceConnectionString {
+    fn kind(&self) -> Kind {
+        ConnectionString.kind()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        urls(input, true, hits);
+        reference_assignments(input, Syntax::Dsn, hits);
+    }
+}
+
+/// The builtin detectors with each walk of the assignments its own, as before #114.
+fn reference_detectors() -> Vec<Box<dyn Detector>> {
+    let mut all = crate::formats::detectors();
+    all.extend(vec![
+        Box::new(Header(HeaderKind::Authorization)) as Box<dyn Detector>,
+        Box::new(Header(HeaderKind::ApiKey)),
+        Box::new(Header(HeaderKind::Cookie)),
+        Box::new(Url),
+        Box::new(ReferenceConnectionString),
+        Box::new(ReferenceAssignment(Syntax::Json)),
+        Box::new(ReferenceAssignment(Syntax::Yaml)),
+        Box::new(ReferenceAssignment(Syntax::Env)),
+        Box::new(ReferenceAssignment(Syntax::Generic)),
+    ]);
+    all.extend(crate::entropy::detectors());
+    all
+}
+
+/// A scan's redacted text, digests left out, and each finding's kind and range.
+type Outcome = (String, Vec<(String, Range<usize>)>);
+
+/// What a scan gives, digests left out (each scanner has its own key): the redacted text and each
+/// finding's kind and range, or the error.
+fn outcome(scanner: &Scanner, input: &[u8]) -> Result<Outcome, ScanError> {
+    let scan = scanner.scan(input)?;
+    let findings = scan.report.findings().iter().map(|f| (f.kind().to_string(), f.range())).collect();
+    Ok((crate::report::without_digests(&scan.redacted), findings))
+}
+
+/// The redacted output of a stream fed `input` in `chunk`-byte pieces, digests left out.
+fn streamed(scanner: &Scanner, input: &[u8], chunk: usize) -> Result<String, ScanError> {
+    let mut stream = scanner.stream();
+    let mut out = Vec::new();
+    for piece in input.chunks(chunk.max(1)) {
+        out.extend(stream.feed(piece)?);
+    }
+    out.extend(stream.finish()?);
+    Ok(crate::report::without_digests(&out))
+}
+
+/// `input` scans the same with the shared walk as with one walk per syntax, whole, streamed and at
+/// each hit limit in `limits`.
+#[track_caller]
+fn same_as_reference(name: &str, input: &[u8], chunks: &[usize], limits: &[usize]) {
+    let shared = Scanner::default();
+    let reference = Scanner::new(reference_detectors());
+    assert_eq!(outcome(&shared, input), outcome(&reference, input), "{name}");
+    for &chunk in chunks {
+        assert_eq!(streamed(&shared, input, chunk), streamed(&reference, input, chunk), "{name}, {chunk}-byte chunks");
+    }
+    for &max_hits in limits {
+        let limits = Limits { max_hits, ..Limits::default() };
+        let (shared, reference) = (Scanner::default().with_limits(limits), Scanner::new(reference_detectors()).with_limits(limits));
+        assert_eq!(outcome(&shared, input), outcome(&reference, input), "{name}, max_hits {max_hits}");
+    }
+}
+
+/// A deterministic text of about `len` bytes mixing every assignment syntax with quotes, escapes,
+/// comments, templates, connection strings, URLs, headers, CRLF line ends, multi-byte UTF-8 and a
+/// line longer than [`MAX_QUOTED`].
+fn mixed_text(len: usize) -> Vec<u8> {
+    const LINES: &[&str] = &[
+        "password=hunter2x\n",
+        "export TOKEN=\"abc\\\"123\"\r\n",
+        "  api_key: s3cr3t-value # a comment\n",
+        "  - token: >\n    folded\n    block\n",
+        "{\"password\": \"p\\u00e9ss\", \"token\": \"t\"}\n",
+        "{\\\"secret\\\":\\\"inner\\\"}\n",
+        "host=db port=5432 password='pa ss' user=me\r\n",
+        "Server=db;Pwd={a}}b};User=x\n",
+        "postgres://u:pw@db/x https://a:b@c\n",
+        "Authorization: Bearer abc.def\nX-Api-Key: k3y\nCookie: sid=s1; theme=dark\n",
+        "x password={{ vault.pw }} y=1\n",
+        "spring.datasource.password = é-ü-日本\n",
+        "PASSWORD=$HOME\nclient_secret => 'r'\n",
+        "the password_hint is a word, max_tokens: 5\n",
+        "x  PGPASSWORD=hunter2 \"password=inside\" `token: back`\n",
+        "password: \"never closed\n",
+        "token=日本語の秘密\r\n",
+        "no assignment on this line, only prose: a: b\n",
+    ];
+    let mut out = Vec::with_capacity(len.saturating_add(1 << 17));
+    let mut state: u64 = 0x5EED_0114;
+    while out.len() < len {
+        state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        let pick = usize::try_from(state >> 33).unwrap_or(0);
+        out.extend_from_slice(LINES.get(pick.checked_rem(LINES.len()).unwrap_or(0)).copied().unwrap_or_default().as_bytes());
+        if pick.checked_rem(97) == Some(0) {
+            // A line longer than any bounded read, ending in an assignment.
+            out.extend_from_slice(b"x token=");
+            out.extend(std::iter::repeat_n(b'a', MAX_QUOTED.saturating_add(10)));
+            out.extend_from_slice("é\n".as_bytes());
+        }
+    }
+    out
+}
+
+#[test]
+fn the_shared_walk_finds_what_one_walk_per_syntax_found_in_the_crates_texts() {
+    // This crate's docs, sources and tests are full of every syntax, secret-shaped on purpose.
+    for (name, text) in [
+        ("README.md", include_str!("../../README.md")),
+        ("context.rs", include_str!("../context.rs")),
+        ("context/tests.rs", include_str!("tests.rs")),
+        ("formats.rs", include_str!("../formats.rs")),
+        ("entropy/tests.rs", include_str!("../entropy/tests.rs")),
+        ("scan.rs", include_str!("../scan.rs")),
+        ("stream.rs", include_str!("../stream.rs")),
+        ("whole.json", include_str!("../../report-examples/whole.json")),
+        ("transcript.json", include_str!("../../report-examples/transcript.json")),
+        ("diff.json", include_str!("../../report-examples/diff.json")),
+        ("log.json", include_str!("../../report-examples/log.json")),
+    ] {
+        same_as_reference(name, text.as_bytes(), &[4096], &[1, 7, 100]);
+    }
+}
+
+#[test]
+fn the_shared_walk_finds_what_one_walk_per_syntax_found_in_a_mixed_text() {
+    let text = mixed_text(256 * 1024);
+    let (_, findings) = outcome(&Scanner::default(), &text).expect("scans");
+    for kind in [JSON, CONN, YAML, ENV, ASSIGN, URL, AUTH, API, COOKIE] {
+        assert!(findings.iter().any(|(k, _)| k == kind), "the mixed text has no {kind}");
+    }
+    // Odd chunk sizes cut CRLF pairs and UTF-8 characters at chunk edges.
+    same_as_reference("mixed text", &text, &[4096, 4099, 65_537], &[1, 2, 5, 50, 500, 5000]);
+}
+
+#[test]
+fn the_shared_walk_keeps_each_syntax_in_input_order() {
+    let text = b"password=a1\nPASSWORD=b2\n{\"token\": \"c3\"}\nx token=d4\napi_key: e5\nhost=db password=f6\nPASSWORD=g7\n";
+    let mut walk = Vec::new();
+    walk_assignments(text, |syntax, value| {
+        walk.push((syntax, String::from_utf8_lossy(text.get(value).unwrap_or_default()).into_owned()));
+        false
+    });
+    let walk: Vec<(Syntax, &str)> = walk.iter().map(|(s, v)| (*s, v.as_str())).collect();
+    assert_eq!(
+        walk,
+        [
+            (Syntax::Env, "a1"),
+            (Syntax::Env, "b2"),
+            (Syntax::Json, "c3"),
+            (Syntax::Generic, "d4"),
+            (Syntax::Yaml, "e5"),
+            (Syntax::Dsn, "f6"),
+            (Syntax::Env, "g7"),
+        ]
+    );
+}
+
+#[test]
+fn a_walk_is_used_only_for_the_text_it_read() {
+    // A sink's pass shared by a detector that reads another text walks that text afresh.
+    let (first, second) = (b"x password=one\n".as_slice(), b"x password=two\n".as_slice());
+    let mut hits = Hits::new(8);
+    Assignment(Syntax::Generic).detect(first, &mut hits);
+    Assignment(Syntax::Generic).detect(second, &mut hits);
+    assert_eq!(hits.into_ranges(), [11..14, 11..14]);
+    let mut hits = Hits::new(8);
+    Assignment(Syntax::Generic).detect(first, &mut hits);
+    Assignment(Syntax::Generic).detect(b"none here", &mut hits);
+    assert_eq!(hits.into_ranges(), vec![11..14]);
+}
+
+#[test]
+fn a_walk_kept_for_a_small_sink_is_walked_again_for_a_larger_one() {
+    let text = "x password=a1 token=b2 secret=c3 ".repeat(4);
+    let pass = std::sync::Arc::new(crate::detect::Pass::default());
+    let mut small = Hits::new(1).in_pass(pass.clone());
+    Assignment(Syntax::Generic).detect(text.as_bytes(), &mut small);
+    assert!(small.overflowed());
+    let mut large = Hits::new(100).in_pass(pass);
+    Assignment(Syntax::Generic).detect(text.as_bytes(), &mut large);
+    assert!(!large.overflowed());
+    assert_eq!(large.into_ranges().len(), 12);
+}
+
 mod props {
     use super::*;
     use tear_pbt::prelude::*;
@@ -1244,6 +1475,45 @@ mod props {
             let once = Scanner::default().scan(input.as_bytes()).expect("scans");
             let twice = Scanner::default().scan(&once.redacted).expect("scans");
             prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+        })
+        .check();
+    }
+
+    /// Every assignment detector pushes the same values in the same order with the shared walk as
+    /// with its own, and overflows at the same push, whatever the mix and the sink's room.
+    #[test]
+    fn the_shared_walk_pushes_what_one_walk_per_syntax_pushed() {
+        property(text_gen(), |_cx, pieces: Vec<usize>| {
+            let input = text(&pieces);
+            for room in [0, 1, 2, 3, usize::MAX] {
+                let pass = std::sync::Arc::new(crate::detect::Pass::default());
+                for syntax in [Syntax::Dsn, Syntax::Json, Syntax::Yaml, Syntax::Env, Syntax::Generic] {
+                    let mut shared = Hits::new(room).in_pass(pass.clone());
+                    assignments(input.as_bytes(), syntax, &mut shared);
+                    let mut reference = Hits::new(room);
+                    reference_assignments(input.as_bytes(), syntax, &mut reference);
+                    prop_assert_eq!(shared.overflowed(), reference.overflowed());
+                    prop_assert_eq!(shared.into_ranges(), reference.into_ranges());
+                }
+            }
+        })
+        .check();
+    }
+
+    /// The default scanner finds and redacts the same with the shared walk as with one walk per
+    /// syntax, whole and at small hit limits.
+    #[test]
+    fn the_shared_walk_scans_like_one_walk_per_syntax() {
+        property(text_gen(), |_cx, pieces: Vec<usize>| {
+            let input = text(&pieces);
+            prop_assert_eq!(
+                outcome(&Scanner::default(), input.as_bytes()),
+                outcome(&Scanner::new(reference_detectors()), input.as_bytes())
+            );
+            let limits = Limits { max_hits: 2, ..Limits::default() };
+            let shared = Scanner::default().with_limits(limits);
+            let reference = Scanner::new(reference_detectors()).with_limits(limits);
+            prop_assert_eq!(outcome(&shared, input.as_bytes()), outcome(&reference, input.as_bytes()));
         })
         .check();
     }
