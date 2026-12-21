@@ -1099,10 +1099,12 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
 /// reads `password: #x` as `#x`. A template (`{{ … }}`, `{% … %}`, `<% … %>`, a Helm `Secret`'s
 /// usual form) is read first, through its closer, to the line end before a ` #` comment, blanks
 /// and all ([`line_value_end`]); a statement runs to the line end. Aliases (`*x`) and flow
-/// collections (`{`, `[`) are no hit. A tag or anchor (`!x`, `&x`, up to two) is skipped only when a
-/// value follows it on its line; otherwise it is the value (#110): a `key: value` line in a config
-/// that is not YAML may well hold `password: &hunter2`. One over [`MAX_KEY`] bytes is the value too,
-/// with the rest of its line.
+/// collections (`{`, `[`) are no hit. A tag or anchor (`!x`, `&x`, up to two) is skipped when a
+/// value follows it on its line. One that ends its line is the value (#110), as a `key: value` line
+/// in a config that is not YAML may well hold `password: &hunter2`, unless [`names_a_node`] says it
+/// tags or anchors the block node below or is a type in code. A Rust reference type with more after
+/// it (`token: &'a str,`, `&mut T`) is no hit. One over [`MAX_KEY`] bytes is the value, with the
+/// rest of its line.
 ///
 /// A `dotted` key (`spring.datasource.password: …`) is read as a `.properties` line: after any
 /// block scalar, the value runs to the line end, `#` and blanks included, continued after a `\` at
@@ -1118,9 +1120,18 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
             // Longer than any tag or anchor read: a value, read with the rest of its line.
             return yaml_plain(input, v, true);
         }
+        let token = input.get(v..end).unwrap_or_default();
+        if is_reference_type(token) {
+            // A parameter or field of Rust code (`token: &'a str,`, `secret: &mut Vec<u8>,`).
+            return (None, end);
+        }
         let next = skip_blank(input, end);
         if matches!(get(input, next), None | Some(b'\r' | b'\n' | b'#')) {
-            // Nothing after it on its line but a comment: it is the value.
+            // Nothing after it on its line but a comment: it is the value, unless it names the
+            // block node below it, is a tag, or is a type in code.
+            if names_a_node(input, token, end, column) {
+                return (None, end);
+            }
             break;
         }
         v = next;
@@ -1136,6 +1147,55 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
         Some(b'*' | b'{' | b'[') => (None, v.saturating_add(1)),
         Some(_) => yaml_plain(input, v, false),
     }
+}
+
+/// The Rust types that follow a `&` in a signature.
+const PRIMITIVES: &[&[u8]] = &[
+    b"bool", b"char", b"f32", b"f64", b"i128", b"i16", b"i32", b"i64", b"i8", b"isize", b"self", b"Self", b"str", b"u128", b"u16", b"u32",
+    b"u64", b"u8", b"usize",
+];
+
+/// A `&` that starts a Rust reference type with more after it: a lifetime (`&'a`), `&mut`, `&dyn`.
+fn is_reference_type(token: &[u8]) -> bool {
+    token.starts_with(b"&'") || token == b"&mut" || token == b"&dyn"
+}
+
+/// Whether a tag or anchor `token` that ends its line (before a comment) is no value: a tag that is
+/// a word (`!Ref`, `!aws/secret`) or has the `!!` handle (`!!binary`); a Rust type (`&str,`,
+/// `&[u8]`, `&Secret` before a `)`); or the anchor or tag of the block node on the lines below
+/// it, indented deeper than `column` or a `- ` item at it. A password has a digit or a symbol, and
+/// a line of a config that is not YAML is followed by its sibling, so `password: &hunter2xyz`
+/// stays the value (#110).
+fn names_a_node(input: &[u8], token: &[u8], end: usize, column: usize) -> bool {
+    if let Some(tag) = token.strip_prefix(b"!") {
+        let word = |b: u8| b.is_ascii_alphabetic() || matches!(b, b'/' | b':' | b'.' | b'-' | b'_');
+        if tag.starts_with(b"!") || tag.iter().all(|&b| word(b)) {
+            return true;
+        }
+    } else if let Some(body) = token.strip_prefix(b"&") {
+        let code_end = token.last().is_some_and(|&b| matches!(b, b',' | b')' | b';' | b'{' | b'>'));
+        if code_end || body.starts_with(b"[") || body.contains(&b'<') || body.windows(2).any(|w| w == b"::") || PRIMITIVES.contains(&body) {
+            return true;
+        }
+    }
+    let limit = end.saturating_add(MAX_QUOTED).min(input.len());
+    let mut line = line_end(input, end).saturating_add(1);
+    for _ in 0..64 {
+        if line >= limit {
+            return false;
+        }
+        let content = skip(input, line, |b| b == b' ');
+        let stop = line_end(input, line).min(limit);
+        let text = trim_end(input, content..stop);
+        let first = get(input, content);
+        if !text.is_empty() && first != Some(b'#') {
+            let indent = content.saturating_sub(line);
+            let item = first == Some(b'-') && get(input, content.saturating_add(1)).is_none_or(|b| is_blank(b) || is_line_end(b));
+            return indent > column || (indent == column && item) || matches!(first, Some(b')' | b'}' | b']'));
+        }
+        line = stop.saturating_add(1);
+    }
+    false
 }
 
 /// A plain scalar at `v`, or a value that starts with a template, or any value of a `dotted` key.

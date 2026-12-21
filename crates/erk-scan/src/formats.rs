@@ -715,7 +715,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_109_neighbours_stay_no_hit() {
+    fn issue_109_neighbors_stay_no_hit() {
         let pat = format("github-pat");
         let quiet = quiet_example(&pat, b"ghp_", 36);
         for text in [

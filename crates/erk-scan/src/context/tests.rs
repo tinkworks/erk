@@ -308,6 +308,34 @@ fn issue_110_a_tag_or_anchor_before_a_value_on_its_line_is_still_skipped() {
     clean("password: !!null ~\n");
 }
 
+/// A tag or anchor that ends its line names the block node below it when the next line is indented
+/// deeper (or starts a `- ` item at the key's column), and a bare `!!tag` or word-only `!Tag` is a
+/// tag. Neither is the value (#110's rule reads them as one otherwise).
+#[test]
+fn issue_110_a_tag_or_anchor_before_a_block_node_is_skipped() {
+    clean("password: &pw\n  from: vault\n");
+    clean("api_key: &api_key\n  value: abc\n");
+    clean("client_secret: &cs # comment\n  from: vault\n");
+    clean("password: &pw\n\n  # the vault path\n  from: vault\n");
+    clean("password: &pw\n- one\n- two\n");
+    clean("password: !!str &pw\n  from: vault\n");
+    clean("token: !Ref\n");
+    clean("secret: !!binary\n");
+    clean("secret: !aws/secret\n");
+    check("  password: &hunter2xyz\nnext: 1\n", "  password: [ERK:yaml-secret]\nnext: 1\n", &[YAML]);
+    check("  password: &hunter2xyz\n  next: 1\n", "  password: [ERK:yaml-secret]\n  next: 1\n", &[YAML]);
+}
+
+/// A parameter of a multi-line Rust signature reads like `key: &anchor`; it is code, not a value.
+#[test]
+fn issue_110_a_reference_type_in_a_rust_signature_is_no_hit() {
+    clean("fn f(\n    password: &str,\n    token: &Secret,\n) {}\n");
+    clean("fn f(\n    token: &Secret\n) {}\n");
+    clean("fn f(\n    api_key: &'a str,\n    secret: &mut Vec<u8>,\n    token: &[u8],\n) {}\n");
+    clean("fn f(\n    password: &str\n) -> Result<(), E> {\n");
+    clean("struct S<'a> {\n    token: &'a str,\n    secret: &'static Secret,\n}\n");
+}
+
 #[test]
 fn a_yaml_value_in_quotes_with_escapes_is_redacted_whole() {
     let r = "[ERK:yaml-secret]";
