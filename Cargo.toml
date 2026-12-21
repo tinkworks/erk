@@ -51,7 +51,7 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad0
 # RUSTFLAGS="--cfg loom", so ordinary builds never compile it.
 loom = { version = "0.7", default-features = false }
 # tot's model loader and linear classifier library, optional behind erk-tot's `model` feature
-# (docs/tot-classifier.md). Pinned to tag v0.1.0; default builds never compile it.
+# (docs/tot-classifier.md). Pinned to a commit (tot#111); default builds never compile it.
 tot-model = { git = "https://github.com/tinkworks/tot", rev = "f02d6a0ff3dfa215783c001a40a8de374e2e69fe", default-features = false }
 
 [workspace.lints.rust]
