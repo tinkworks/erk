@@ -150,11 +150,13 @@ impl Scanner {
         let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
+        let pass = std::sync::Arc::new(crate::detect::Pass::default());
         for detector in &self.detectors {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
             let taken = earlier.saturating_add(hits.len());
             let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered))
-                .with_opaque(opaque.clone());
+                .with_opaque(opaque.clone())
+                .in_pass(pass.clone());
             detector.detect(text, &mut sink);
             if sink.overflowed() {
                 return Err(ScanError::TooManyHits { limit: self.limits.max_hits });

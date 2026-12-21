@@ -1,7 +1,7 @@
 //! Detectors: each finds the byte ranges of one family of secrets.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::classifier::{Classifier, DecisionPolicy};
 use crate::report::Kind;
@@ -38,6 +38,17 @@ pub struct Hits {
     /// secret, and a detector that reads a stretch of text that ends in one (a bounded token, a
     /// value) can land on a piece of it. A labeled (known-secret) hit is kept: its range is widened to the whole placeholder.
     opaque: std::sync::Arc<[Range<usize>]>,
+    /// What the detectors of one pass over one text share, so a walk several of them need runs once.
+    pass: Arc<Pass>,
+}
+
+/// Work shared by the detectors of one pass over one text: the scanner hands every detector's
+/// [`Hits`] the same `Pass`. Each entry remembers the text it was made from and is used only for
+/// that text.
+#[derive(Debug, Default)]
+pub(crate) struct Pass {
+    /// Every assignment of a secret-like key, sorted by syntax (`context::Walk`).
+    pub(crate) assignments: OnceLock<crate::context::Walk>,
 }
 
 impl Hits {
@@ -49,7 +60,34 @@ impl Hits {
     /// A sink with room for `capacity` new hits and `limit` hits inside one of the earlier detectors'
     /// `covered` ranges (non-empty, none inside another, sorted by start and so by end too).
     pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
-        Self { ranges: Vec::new(), labels: Vec::new(), capacity, limit, overflowed: false, covered, repeats: 0, opaque: Arc::from([]) }
+        Self {
+            ranges: Vec::new(),
+            labels: Vec::new(),
+            capacity,
+            limit,
+            overflowed: false,
+            covered,
+            repeats: 0,
+            opaque: Arc::from([]),
+            pass: Arc::default(),
+        }
+    }
+
+    /// The same sink, sharing `pass` with the other detectors of this pass over the same text.
+    pub(crate) fn in_pass(mut self, pass: Arc<Pass>) -> Self {
+        self.pass = pass;
+        self
+    }
+
+    /// The work shared by the detectors of this pass.
+    pub(crate) fn pass(&self) -> Arc<Pass> {
+        Arc::clone(&self.pass)
+    }
+
+    /// The most pushes this sink takes before [`overflowed`](Self::overflowed) is true: each push
+    /// takes a slot, takes one of the repeats inside an earlier range, or overflows.
+    pub(crate) fn most_pushes(&self) -> usize {
+        self.capacity.saturating_add(self.limit).saturating_add(1)
     }
 
     /// The same sink, with `opaque` (placeholders of the text of the scan's kinds, sorted, disjoint)

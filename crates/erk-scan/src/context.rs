@@ -6,12 +6,14 @@
 //!
 //! Three engines do the parsing, and each detector runs one and keeps the hits of its own kind:
 //!
-//! - [`assignments`] walks every word that could be a key, keeps those with a secret-like name
+//! - [`walk_assignments`] walks every word that could be a key, keeps those with a secret-like name
 //!   ([`KeyInfo`]) and sorts each assignment into one [`Syntax`] by its punctuation and its place on
 //!   the line: a quoted key (`json-secret`), a `password=` next to other connection string keys
 //!   (`connection-string-password`), a key at the start of a line followed by `: ` (`yaml-secret`),
 //!   a shell variable name at the start of a line followed by `=` (`env-secret`), anything else
 //!   (`secret-assignment`). Each syntax reads its value its own way (quotes, escapes, line ends).
+//!   The walk is the same for every syntax, so the five detectors that read assignments share one
+//!   walk of each text ([`Walk`]).
 //! - [`headers`] finds HTTP header names and reads the value after the colon.
 //! - [`urls`] finds `scheme://user:password@host` and takes the password.
 //!
@@ -532,22 +534,118 @@ struct Found {
     resume: usize,
 }
 
-/// Pushes the value of each assignment of syntax `want`. Stops only once a hit was refused.
+/// Pushes the value of each assignment of syntax `want`, in input order. Stops only once a hit was
+/// refused.
+///
+/// The walk is the same for every syntax, so the detectors of one pass share it: the first to ask
+/// makes a [`Walk`] of the text, the others read it (#114).
 fn assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
+    let need = hits.most_pushes();
+    let pass = hits.pass();
+    let local;
+    let walk = match pass.assignments.get_or_init(|| Walk::of(input, need)) {
+        shared if shared.serves(input, need) => shared,
+        _ => {
+            local = Walk::of(input, need);
+            &local
+        }
+    };
+    for value in walk.values(want) {
+        if hits.overflowed() {
+            return;
+        }
+        hits.push(value.clone());
+    }
+}
+
+/// The value of every assignment of a secret-like key in one text, sorted by syntax, each in input
+/// order: one walk of the words of the text ([`walk_assignments`]) for all five syntaxes.
+#[derive(Debug)]
+pub(crate) struct Walk {
+    /// The text the walk read, by address and length. A pass holds its text borrowed and unchanged,
+    /// so the same address and length are the same bytes.
+    text: (usize, usize),
+    /// The most values kept per syntax; the walk stops once every syntax has this many.
+    most: usize,
+    json: Vec<Range<usize>>,
+    dsn: Vec<Range<usize>>,
+    yaml: Vec<Range<usize>>,
+    env: Vec<Range<usize>>,
+    generic: Vec<Range<usize>>,
+}
+
+impl Walk {
+    /// Walks `input`, keeping at most `most` values per syntax: a detector whose sink takes at most
+    /// `most` pushes has overflowed by then, and stops.
+    fn of(input: &[u8], most: usize) -> Self {
+        let mut walk = Self {
+            text: (input.as_ptr() as usize, input.len()),
+            most,
+            json: Vec::new(),
+            dsn: Vec::new(),
+            yaml: Vec::new(),
+            env: Vec::new(),
+            generic: Vec::new(),
+        };
+        walk_assignments(input, |syntax, value| {
+            let most = walk.most;
+            let values = walk.values_mut(syntax);
+            if values.len() < most {
+                values.push(value);
+            }
+            walk.is_full()
+        });
+        walk
+    }
+
+    /// True if this walk is of `input` and kept at least `need` values of each syntax that had
+    /// that many.
+    fn serves(&self, input: &[u8], need: usize) -> bool {
+        self.text == (input.as_ptr() as usize, input.len()) && need <= self.most
+    }
+
+    fn values(&self, syntax: Syntax) -> &[Range<usize>] {
+        match syntax {
+            Syntax::Json => &self.json,
+            Syntax::Dsn => &self.dsn,
+            Syntax::Yaml => &self.yaml,
+            Syntax::Env => &self.env,
+            Syntax::Generic => &self.generic,
+        }
+    }
+
+    fn values_mut(&mut self, syntax: Syntax) -> &mut Vec<Range<usize>> {
+        match syntax {
+            Syntax::Json => &mut self.json,
+            Syntax::Dsn => &mut self.dsn,
+            Syntax::Yaml => &mut self.yaml,
+            Syntax::Env => &mut self.env,
+            Syntax::Generic => &mut self.generic,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        [&self.json, &self.dsn, &self.yaml, &self.env, &self.generic].iter().all(|v| v.len() >= self.most)
+    }
+}
+
+/// Calls `found` with the syntax and value of each assignment of a secret-like key, in input order,
+/// until it returns true.
+fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
     let mut lines = DsnLines::default();
     let mut at = 0;
-    while at < input.len() && !hits.overflowed() {
+    while at < input.len() {
         let Some(token) = next_token(input, at) else { return };
         let end = skip(input, token, is_key_byte);
         at = end;
         let start = after_escape(input, token, end);
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
-        if let Some(found) = assignment(input, start..end, &key, &mut lines) {
-            at = at.max(found.resume);
-            if found.syntax == want
-                && let Some(value) = found.value
+        if let Some(assigned) = assignment(input, start..end, &key, &mut lines) {
+            at = at.max(assigned.resume);
+            if let Some(value) = assigned.value
+                && found(assigned.syntax, value)
             {
-                hits.push(value);
+                return;
             }
         }
     }

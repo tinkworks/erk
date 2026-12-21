@@ -35,8 +35,8 @@ CI machine says so in its machine column.
 
 | Row | Measure | Value | Runs (range) | Date | Machine | Command |
 | --- | --- | --- | --- | --- | --- | --- |
-| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 3 runs; output verified against findings and no-secret check) | 7.1 MiB/s | 3 runs x 5 scans (7.0-7.1 MiB/s) | 2026-12-15 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
-| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 3 runs; output SHA-256 equals whole-input scan) | 6.1 MiB/s | 3 runs x 5 scans (6.1-6.1 MiB/s) | 2026-12-15 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
+| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 5 runs; output verified against findings and no-secret check) | 9.3 MiB/s | 5 runs x 5 scans (9.3-9.3 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
+| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 5 runs; output SHA-256 equals whole-input scan) | 5.7 MiB/s | 5 runs x 5 scans (4.5-5.9 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
 
 ## Memory
 
