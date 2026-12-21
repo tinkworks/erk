@@ -336,6 +336,41 @@ fn issue_110_a_reference_type_in_a_rust_signature_is_no_hit() {
     clean("struct S<'a> {\n    token: &'a str,\n    secret: &'static Secret,\n}\n");
 }
 
+/// `&mut`, `&dyn` and `&'x` before a value on the same line are skipped like any anchor (as on main).
+#[test]
+fn issue_110_reference_looking_token_before_a_value_mut() {
+    check("password: &mut hunter2x\n", &format!("password: &mut {r}\n", r = "[ERK:yaml-secret]"), &[YAML]);
+}
+
+#[test]
+fn issue_110_reference_looking_token_before_a_value_dyn() {
+    check("password: &dyn S3cr3t!x\n", &format!("password: &dyn {r}\n", r = "[ERK:yaml-secret]"), &[YAML]);
+}
+
+#[test]
+fn issue_110_reference_looking_token_before_a_value_lifetime() {
+    check("password: &'pw hunter2xyz\n", &format!("password: &'pw {r}\n", r = "[ERK:yaml-secret]"), &[YAML]);
+}
+
+#[test]
+fn issue_110_reference_looking_token_before_a_value_list_item_mut() {
+    check("- password: &mut p@ssw0rd!\n", &format!("- password: &mut {r}\n", r = "[ERK:yaml-secret]"), &[YAML]);
+}
+
+#[test]
+fn issue_110_reference_looking_token_before_a_value_second_token() {
+    check("password: !x &'a hunter2x\n", &format!("password: !x &'a {r}\n", r = "[ERK:yaml-secret]"), &[YAML]);
+}
+
+/// Signatures stay no hit.
+#[test]
+fn issue_110_reference_types_in_signatures_stay_no_hit() {
+    clean("struct S<'a> {\n    password: &'a str,\n    token: &'static str,\n}\n");
+    clean("fn f(\n    password: &'a str\n) {}\n");
+    clean("fn f(\n    secret: &mut Vec<u8>\n) {}\n");
+    clean("fn f(password: &'a str) {}\n");
+}
+
 #[test]
 fn a_yaml_value_in_quotes_with_escapes_is_redacted_whole() {
     let r = "[ERK:yaml-secret]";
