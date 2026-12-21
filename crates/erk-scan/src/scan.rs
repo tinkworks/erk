@@ -1341,6 +1341,18 @@ mod tests {
                 "o*:",
                 "@./",
                 "hunter2x",
+                // #109: a bare prefix, and word bytes, to glue keys to.
+                "ghp_",
+                "x",
+                // #110: a tag or anchor with no value after it on its line.
+                "password: &",
+                "password: !!str &",
+                "token: !x ",
+                // #112: placeholders erk could not have written.
+                "[ERK:hunter2]",
+                "[ERK:hunter2:0123abcd]",
+                "password=[ERK:",
+                "hunter2]",
             ];
             pieces.extend(text.iter().map(|t| t.as_bytes().to_vec()));
             pieces.extend([b"\x00".to_vec(), b"\x0b".to_vec(), b"\x1b".to_vec(), b"\x7f".to_vec(), b"\xc2\x85".to_vec()]);
@@ -1383,13 +1395,17 @@ mod tests {
                 prop_assert!(twice.report.is_empty(), "{input:?} -> {:?}", String::from_utf8_lossy(&once.redacted));
                 prop_assert_eq!(&twice.redacted, &once.redacted);
                 // A key with a non-word byte (or an end) on both sides is a format hit wherever it
-                // stands: some finding covers it. (A key glued to word bytes is read as part of a longer
-                // word: a limit of the formats, not of this rule.)
+                // stands: some finding covers it. A GitHub key (a distinctive prefix, a body of one
+                // length) is one whatever comes before it, and when another `ghp_` follows it (#109).
+                // (Another key glued to word bytes is read as part of a longer word: a limit of the
+                // formats, not of this rule.)
                 let word = |at: Option<usize>| at.and_then(|i| input.get(i)).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
                 for secret in &pieces[..secrets] {
+                    let glues = secret.starts_with(b"ghp_");
                     for start in (0..input.len()).filter(|&i| input[i..].starts_with(secret)) {
                         let end = start + secret.len();
-                        if word(start.checked_sub(1)) || word(Some(end)) {
+                        let after = word(Some(end)) && !(glues && input[end..].starts_with(b"ghp_"));
+                        if (word(start.checked_sub(1)) && !glues) || after {
                             continue;
                         }
                         prop_assert!(

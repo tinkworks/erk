@@ -8,6 +8,18 @@
 //!   longer or shorter run is no hit;
 //! - the byte after the body must not be a letter, a digit or `_`.
 //!
+//! Two exceptions find keys glued to text (#109), only for a format that can be cut exactly: its
+//! body has one length and a class with no separator, and its prefix is distinctive (four bytes or
+//! more with a `_`, such as `ghp_`, or five or more with a byte that is no letter or digit, such as
+//! `glptt-`; not `sk-`, `hf_`, `key-`, `AKIA`). Such a prefix is no part of a word, so:
+//!
+//! - a run longer than the body is cut after a full body when a distinctive prefix starts right
+//!   there: `ghp_<36>ghp_<36>` is two keys;
+//! - the prefix may follow a letter, a digit or `_` (`xghp_<36>`, or the second key above) if the
+//!   body holds both a letter and a digit. An identifier that happens to hold `ghp_` and then exactly
+//!   36 letters and digits is camel case with no digit, or longer; a random body of 32 bytes or more
+//!   lacks one of the two about once in a few hundred, where the entropy detector still reads it.
+//!
 //! JWTs, private key blocks and GitLab routable PATs have their own detectors ([`Jwt`],
 //! [`PrivateKeyBlock`], [`GitlabPat`]). `README.md` lists every format and is checked against this
 //! file by a test.
@@ -101,6 +113,42 @@ impl Format {
     fn max_body(&self) -> usize {
         self.body.end.saturating_sub(1)
     }
+
+    /// The body length when there is just one and the class has no separator, so a longer run can be
+    /// cut after it (#109).
+    fn exact_body(&self) -> Option<usize> {
+        (self.body.len() == 1 && !self.class.has_separator()).then_some(self.body.start)
+    }
+
+    /// True if a key that starts with `prefix` may follow a word byte or end where another key starts
+    /// (see the module docs).
+    fn glues(&self, prefix: &[u8]) -> bool {
+        self.exact_body().is_some() && is_distinctive(prefix)
+    }
+}
+
+/// A prefix that is no part of a word: four bytes or more with a `_`, or five or more with a byte
+/// that is no letter or digit.
+fn is_distinctive(prefix: &[u8]) -> bool {
+    let separated = prefix.iter().any(|b| !b.is_ascii_alphanumeric());
+    (prefix.len() >= 4 && prefix.contains(&b'_')) || (prefix.len() >= 5 && separated)
+}
+
+/// The prefixes of the formats that glue ([`Format::glues`]), so a run of one format can be cut
+/// where a key of another starts.
+fn glue_prefixes() -> &'static [&'static [u8]] {
+    static PREFIXES: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+    PREFIXES.get_or_init(|| formats().iter().flat_map(|f| f.prefixes.iter().copied().filter(|p| f.glues(p))).collect())
+}
+
+/// True if a key of a format that glues starts at `at`: its prefix is there.
+fn glue_prefix_at(input: &[u8], at: usize) -> bool {
+    input.get(at..).is_some_and(|rest| glue_prefixes().iter().any(|p| rest.starts_with(p)))
+}
+
+/// True if `body` holds a letter and a digit.
+fn mixed(body: &[u8]) -> bool {
+    body.iter().any(u8::is_ascii_alphabetic) && body.iter().any(u8::is_ascii_digit)
 }
 
 /// The length of the run of `class` bytes at `at`, counting at most `limit`.
@@ -121,17 +169,32 @@ impl Format {
         while at < input.len() && !hits.overflowed() {
             let Some((start, prefix_len)) = self.next_prefix(input, at, &mut next) else { return };
             at = start.saturating_add(1);
-            if follows_word(input, start) {
+            let glues = self.glues(input.get(start..start.saturating_add(prefix_len)).unwrap_or_default());
+            let after_word = follows_word(input, start);
+            if after_word && !glues {
                 continue;
             }
             let body_start = start.saturating_add(prefix_len);
             let run = run_len(input, body_start, self.class, self.max_body().saturating_add(1));
-            let end = body_start.saturating_add(run);
-            let ok = self.body.contains(&run) && !input.get(end).is_some_and(|&b| is_word(b));
+            let mut end = body_start.saturating_add(run);
+            let mut ok = self.body.contains(&run) && !input.get(end).is_some_and(|&b| is_word(b));
+            if !ok
+                && glues
+                && let Some(exact) = self.exact_body()
+                && run >= exact
+                && glue_prefix_at(input, body_start.saturating_add(exact))
+            {
+                // A full body, then another key: `ghp_<36>ghp_<36>`.
+                end = body_start.saturating_add(exact);
+                ok = true;
+            }
+            if ok && after_word {
+                ok = mixed(input.get(body_start..end).unwrap_or_default());
+            }
             if ok {
                 hits.push(start..end);
                 at = end;
-            } else if !self.class.has_separator() {
+            } else if !self.class.has_separator() && !glues {
                 // A prefix inside this run follows a word byte, so it cannot start a key either.
                 at = at.max(end);
             }
@@ -594,6 +657,84 @@ mod tests {
             let text = format!("word{key} and _{key}");
             let (_, kinds) = scan(&text);
             assert!(kinds.is_empty(), "{}: {text:?}", format.kind);
+        }
+    }
+
+    fn format(name: &str) -> Format {
+        formats().into_iter().find(|f| f.kind.name() == name).expect("a format of that name")
+    }
+
+    /// With the format detectors only: the entropy detector reads a random key glued to a word too,
+    /// and its finding of the whole word would hide which keys a format found.
+    fn scan_formats(text: &str) -> (String, Vec<&'static str>) {
+        let scan = Scanner::new(detectors()).scan(text.as_bytes()).expect("scans");
+        let kinds = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+        (crate::report::without_digests(&scan.redacted), kinds)
+    }
+
+    #[test]
+    fn issue_109_keys_glued_to_each_other_are_each_found() {
+        let pat = format("github-pat");
+        let (a, b) = (example(&pat, b"ghp_", 36), format!("ghp_{}", body(Class::Alnum, 36).chars().rev().collect::<String>()));
+        let npm = example(&format("npm-token"), b"npm_", 36);
+        let shop = example(&format("shopify-token"), b"shpat_", 32);
+        let lin = example(&format("linear-api-key"), b"lin_api_", 40);
+        for (text, want, kinds) in [
+            (format!("{a}{b}"), "[ERK:github-pat][ERK:github-pat]".to_owned(), vec!["github-pat", "github-pat"]),
+            (format!("{a}{a}{a}"), "[ERK:github-pat]".repeat(3), vec!["github-pat"; 3]),
+            (format!("x {a}{npm} y"), "x [ERK:github-pat][ERK:npm-token] y".to_owned(), vec!["github-pat", "npm-token"]),
+            (format!("{shop}{shop}"), "[ERK:shopify-token][ERK:shopify-token]".to_owned(), vec!["shopify-token"; 2]),
+            (format!("{shop}{a}"), "[ERK:shopify-token][ERK:github-pat]".to_owned(), vec!["shopify-token", "github-pat"]),
+            (format!("{lin}{a}\n"), "[ERK:linear-api-key][ERK:github-pat]\n".to_owned(), vec!["linear-api-key", "github-pat"]),
+        ] {
+            let (redacted, found) = scan_formats(&text);
+            assert_eq!(redacted, want, "{text:?}");
+            assert_eq!(found, kinds, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn issue_109_a_key_after_word_bytes_is_found_when_its_prefix_is_distinctive() {
+        let pat = example(&format("github-pat"), b"ghp_", 36);
+        let dop = example(&format("digitalocean-token"), b"dop_v1_", 64);
+        let glptt = example(&format("gitlab-trigger-token"), b"glptt-", 40);
+        for (before, key, kind) in [
+            ("x", &pat, "github-pat"),
+            ("token", &pat, "github-pat"),
+            ("_", &pat, "github-pat"),
+            ("9", &dop, "digitalocean-token"),
+            ("ab", &glptt, "gitlab-trigger-token"),
+        ] {
+            let (redacted, kinds) = scan_formats(&format!("{before}{key} y"));
+            assert_eq!(redacted, format!("{before}[ERK:{kind}] y"));
+            assert_eq!(kinds, [kind]);
+        }
+        // A prefix inside a run of its own class: `abc` then `ghp_` is a run `abcghp` too short for a key.
+        let (redacted, kinds) = scan_formats(&format!("ghp_abc{pat}"));
+        assert_eq!((redacted.as_str(), kinds.as_slice()), ("ghp_abc[ERK:github-pat]", ["github-pat"].as_slice()));
+    }
+
+    #[test]
+    fn issue_109_neighbors_stay_no_hit() {
+        let pat = format("github-pat");
+        let quiet = quiet_example(&pat, b"ghp_", 36);
+        for text in [
+            // A word before a key whose body has no digit (an identifier, not a key).
+            format!("x{quiet} y"),
+            // Prefixes that are short or all letters and digits keep the word rule.
+            format!("x{} y", example(&format("huggingface-token"), b"hf_", 34)),
+            format!("x{} y", example(&format("mailgun-api-key"), b"key-", 32)),
+            format!("monkey-{} y", body(Class::Hex, 32)),
+            format!("x{} y", example(&format("aws-access-key-id"), b"AKIA", 16)),
+            format!("x{} y", example(&format("openai-api-key"), b"sk-", 48)),
+            // A body length a range allows (no exact length to cut at) after a word.
+            format!("task{} y", example(&format("stripe-secret-key"), b"sk_live_", 30)),
+            // A full body glued to text that starts no key is still one run too long.
+            format!("{}abc y", example(&pat, b"ghp_", 36)),
+            format!("{}hf_{} y", example(&pat, b"ghp_", 36), body(Class::Alnum, 34)),
+        ] {
+            let (redacted, kinds) = scan_formats(&text);
+            assert!(kinds.is_empty(), "{text:?}: {redacted:?} {kinds:?}");
         }
     }
 

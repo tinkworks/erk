@@ -82,6 +82,14 @@ A report that was cut, or from which findings were left out, ends `...,"count":N
   is no hit); and
 - the next byte is not a letter, a digit or `_`.
 
+Keys glued to text are found for a format with one body length, a body class with no separator and a
+distinctive prefix (four bytes or more with a `_`, such as `ghp_`, or five or more with a byte that is
+no letter or digit, such as `glptt-`): a run longer than the body is cut after a full body when such
+a prefix starts right there (`ghp_<36>ghp_<36>` is two keys), and the prefix may follow a letter, a
+digit or `_` (`xghp_<36>`) when the body holds both a letter and a digit, which an identifier that
+happens to contain the prefix rarely does. Short or all-alphanumeric prefixes (`sk-`, `hf_`, `key-`,
+`AKIA`) and bodies with a length range keep the rules above.
+
 The kind is the name in the placeholder (`[ERK:<kind>:<digest>]`). Examples in the tests are made at run
 time from a prefix and a body that has the shape of a key and is no real one.
 
@@ -155,7 +163,7 @@ start at the same byte, the longer; of two with the same range, the format's). S
 | URL with a password in its user info (non-database schemes) | `url-password` | `https://user:<password>@host/` | never: a URL ends at a blank, a line end, a quote, `<`, `>` or `\`; the user info runs from `://` to the last `@` before the first `/`, `?` or `#` that follows an `@`, and the password from its first `:` to that `@`, so `/`, `?`, `#`, `@` and `:` in it are covered, after digits too (`app:1234#abcd@db`) |
 | Database and broker URLs (`postgres`, `mysql`, `mongodb`, `redis`, `amqp` …) and key=value connection strings (`host=… password=…`, `Server=…;Password=…;`) | `connection-string-password` | `postgres://app:<password>@db/app` | never; URLs end as for `url-password`; libpq quoting and backslashes (`'…\'…'`, `ab\cd`), ADO.NET doubled quotes (`"a""b"`) and ODBC braces (`{…}}…}`) are read, and a value cut off inside them is redacted to its line end |
 | Quoted key: JSON, and JS or Python literals | `json-secret` | `"password": "<value>"` | a JSON string holds `\n` escapes, not raw line ends: the value is the whole string, and a cut-off one is redacted to its line end; JSON inside a JSON string (`{\"password\":\"…\"}`) is read too, cut off or not. An unquoted value (a number, YAML `"password": x`) is the rest of its line at the start of a line, else it ends as a generic value |
-| YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines, and a cut-off one to the end of the input; a plain scalar ends at its line end, or at a blank followed by `#`. A dotted key (`spring.datasource.password: …`) may be a `.properties` line: its value runs to the line end, `#` included |
+| YAML key at the start of a line or list item | `yaml-secret` | `api_key: <value>` | block scalars (`\|`, `>`, with indicators) through the last line indented more than the key; quoted scalars across lines, and a cut-off one to the end of the input; a plain scalar ends at its line end, or at a blank followed by `#`. A tag or anchor (`!!str`, `&x`) is skipped when a value follows it on its line. One that ends its line is the value (`password: &hunter2`), as is one over 128 bytes, unless the next line is indented deeper or is a `- ` item at the key's column, it is a `!!` or word-only tag (`!Ref`), or it is a Rust type (`token: &str,`, `&'a str`). A dotted key (`spring.datasource.password: …`) may be a `.properties` line: its value runs to the line end, `#` included |
 | Shell or `.env` assignment at the start of a line (or after `export `) | `env-secret` | `DB_PASSWORD=<value>` | inside `"…"` or `'…'` (a cut-off one to the end of the input), and after a `\` at a line end. An unquoted value runs to its line end; only for an environment-style key (`DB_PASSWORD`, `[A-Z_][A-Z0-9_]*`) does a blank followed by `#` after the value start a dotenv comment. Any other key (`password=`, `db_password=`) may be a `.properties` or INI line, so its value runs to the line end, `#` and all, and so does a quoted one with more after its closing quote (`password="abc" #x`). `;`, `&`, `\|`, `<`, `>` and blanks are part of it, so `PGPASSWORD=x psql -h db` redacts the command too |
 | Any other `key=value`, `key: value`, `key := value`, `key => value` | `secret-assignment` | `--password=<value>`, `?access_token=<value>&` | only inside backticks (a JS template literal); a cut-off quoted value is redacted to its line end. A key at the start of a line before a bare `=` (`db.password = …`, INI) is a `.properties` or INI line: its value runs to the line end, as for `env-secret`. Elsewhere an unquoted value ends at a blank, `,`, `;`, `&` or a quote; brackets opened in it are part of it (`hunter(2)`, `p@ss[w0rd]`), and a closer with none open ends it only where the value could end (`f(password=x)`) |
 
@@ -221,7 +229,8 @@ enough that it cannot hide a real secret:
   that `;` (`hunter2;`, `accessToken;`, `1234;`) and a quoted string are hits. A known default
   reveals nothing, and redacting every example in the docs would hide what they teach. erk's own
   placeholders are placeholders too, one or more with blanks around them, so redacting twice changes
-  nothing; `[ERK:x]hunter2` is a hit.
+  nothing; `[ERK:x]hunter2` is a hit. Only a placeholder of a kind the scanner's detectors have counts:
+  `password=[ERK:hunter2]` is a hit, as the kind could be the secret.
 - **Code is no hit, when it is only names, dots and brackets.** An unquoted value that is a call
   with no arguments (`getpass()`), a call or index with a string argument (`os.environ["X"]`,
   `os.getenv('X')`), or a field of the key's own name on an object whose name starts in lower case
