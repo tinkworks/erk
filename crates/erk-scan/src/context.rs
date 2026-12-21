@@ -33,7 +33,7 @@
 use std::ops::Range;
 
 use crate::detect::{Detector, Hits};
-use crate::report::{Kind, KindName, placeholder_len};
+use crate::report::{Kind, KindName};
 
 macro_rules! kinds {
     ($($ty:ident $name:literal,)+) => {
@@ -194,6 +194,13 @@ fn accept(input: &[u8], range: Range<usize>, interp: Interp) -> Option<Range<usi
     (!value.is_empty() && value.len() < MAX_QUOTED && !is_placeholder(value, interp)).then_some(range)
 }
 
+/// Pushes a value unless it is only placeholders the scan could have written ([`Hits::only_placeholders`]).
+fn push_value(input: &[u8], range: Range<usize>, hits: &mut Hits) {
+    if !hits.only_placeholders(input, range.clone()) {
+        hits.push(range);
+    }
+}
+
 /// Values that stand for a secret rather than being one.
 const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"...",
@@ -225,8 +232,6 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
 /// environment variable name, `[A-Z_][A-Z0-9_]*`:
 ///
 /// - one of [`PLACEHOLDER_WORDS`] (any case);
-/// - erk's own `[ERK:<kind>:<digest>]` (or `[ERK:<kind>]`, from before digests), one or more with
-///   blanks between and around them, so redacting twice changes nothing;
 /// - `${NAME}`, `${NAME:-}` or `${NAME-}` anywhere, by convention (a default after `:-` may be a
 ///   secret, so it is a hit; so is `${db.password}` or `${Hunter2x}`);
 /// - in `.env` values of an environment-style key only ([`Interp::Shell`]): `$NAME`, by convention.
@@ -245,7 +250,6 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
     let inner = lower.get(1..lower.len().saturating_sub(1)).unwrap_or_default();
     PLACEHOLDER_WORDS.contains(&lower.as_slice())
         || lower.is_empty()
-        || is_erk_placeholder(value)
         || is_braced_reference(value)
         || (interp == Interp::Shell && value.strip_prefix(b"$").is_some_and(is_env_var))
         || (is_template(value) && !(interp != Interp::Literal && value.starts_with(b"#{")))
@@ -258,21 +262,6 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
         || lower.starts_with(b"your_")
         || lower.starts_with(b"your-")
         || first.is_some_and(|f| b"*x.#".contains(&f) && lower.iter().all(|&b| b == f))
-}
-
-/// erk's own placeholders and blanks, the whole value, at least one placeholder: they hold no byte
-/// of a secret. A hit that ran over a closing quote can leave a blank after its placeholder, inside
-/// the quotes that close another value (`"token": "[ERK:…] "`); that is still no secret.
-fn is_erk_placeholder(value: &[u8]) -> bool {
-    let mut rest = value.trim_ascii();
-    if rest.is_empty() {
-        return false;
-    }
-    while !rest.is_empty() {
-        let Some(len) = placeholder_len(rest) else { return false };
-        rest = rest.get(len..).unwrap_or_default().trim_ascii_start();
-    }
-    true
 }
 
 /// A name of a variable: a letter or `_`, then letters, digits and `_` (and `.` when `dots`).
@@ -543,10 +532,11 @@ fn assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
     let need = hits.most_pushes();
     let pass = hits.pass();
     let local;
-    let walk = match pass.assignments.get_or_init(|| Walk::of(input, need)) {
+    let erk = |range: &Range<usize>| hits.only_placeholders(input, range.clone());
+    let walk = match pass.assignments.get_or_init(|| Walk::of(input, need, erk)) {
         shared if shared.serves(input, need) => shared,
         _ => {
-            local = Walk::of(input, need);
+            local = Walk::of(input, need, erk);
             &local
         }
     };
@@ -576,8 +566,9 @@ pub(crate) struct Walk {
 
 impl Walk {
     /// Walks `input`, keeping at most `most` values per syntax: a detector whose sink takes at most
-    /// `most` pushes has overflowed by then, and stops.
-    fn of(input: &[u8], most: usize) -> Self {
+    /// `most` pushes has overflowed by then, and stops. A value that is only placeholders the scan
+    /// could have written (`erk`) holds no secret and is not kept.
+    fn of(input: &[u8], most: usize, erk: impl Fn(&Range<usize>) -> bool) -> Self {
         let mut walk = Self {
             text: (input.as_ptr() as usize, input.len()),
             most,
@@ -590,7 +581,7 @@ impl Walk {
         walk_assignments(input, |syntax, value| {
             let most = walk.most;
             let values = walk.values_mut(syntax);
-            if values.len() < most {
+            if values.len() < most && !erk(&value) {
                 values.push(value);
             }
             walk.is_full()
@@ -1108,7 +1099,10 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
 /// reads `password: #x` as `#x`. A template (`{{ … }}`, `{% … %}`, `<% … %>`, a Helm `Secret`'s
 /// usual form) is read first, through its closer, to the line end before a ` #` comment, blanks
 /// and all ([`line_value_end`]); a statement runs to the line end. Aliases (`*x`) and flow
-/// collections (`{`, `[`) are no hit; a tag or anchor (`!x`, `&x`) is skipped.
+/// collections (`{`, `[`) are no hit. A tag or anchor (`!x`, `&x`, up to two) is skipped only when a
+/// value follows it on its line; otherwise it is the value (#110): a `key: value` line in a config
+/// that is not YAML may well hold `password: &hunter2`. One over [`MAX_KEY`] bytes is the value too,
+/// with the rest of its line.
 ///
 /// A `dotted` key (`spring.datasource.password: …`) is read as a `.properties` line: after any
 /// block scalar, the value runs to the line end, `#` and blanks included, continued after a `\` at
@@ -1116,9 +1110,20 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
 fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value {
     let mut v = skip_blank(input, after);
     for _ in 0..2 {
-        if matches!(get(input, v), Some(b'!' | b'&')) {
-            v = skip_blank(input, skip_bounded(input, v, MAX_KEY, |b| !b.is_ascii_whitespace()));
+        if !matches!(get(input, v), Some(b'!' | b'&')) {
+            break;
         }
+        let end = skip_bounded(input, v, MAX_KEY, |b| !b.is_ascii_whitespace());
+        if get(input, end).is_some_and(|b| !b.is_ascii_whitespace()) {
+            // Longer than any tag or anchor read: a value, read with the rest of its line.
+            return yaml_plain(input, v, true);
+        }
+        let next = skip_blank(input, end);
+        if matches!(get(input, next), None | Some(b'\r' | b'\n' | b'#')) {
+            // Nothing after it on its line but a comment: it is the value.
+            break;
+        }
+        v = next;
     }
     match get(input, v) {
         None | Some(b'\r' | b'\n') => (None, v),
@@ -1585,7 +1590,7 @@ fn urls(input: &[u8], db: bool, hits: &mut Hits) {
         };
         at = userinfo_end.saturating_add(1);
         if let Some(range) = accept(input, first..userinfo_end, Interp::Literal) {
-            hits.push(range);
+            push_value(input, range, hits);
         }
     }
 }
@@ -1702,13 +1707,13 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         match kind {
             HeaderKind::Authorization => {
                 if let Some(range) = credentials(input, region) {
-                    hits.push(range);
+                    push_value(input, range, hits);
                 }
             }
             HeaderKind::ApiKey => {
                 let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
                 if !blank && let Some(range) = accept(input, region, Interp::Literal) {
-                    hits.push(range);
+                    push_value(input, range, hits);
                 }
             }
             HeaderKind::Cookie => cookies(input, region, hits),
@@ -1760,7 +1765,7 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
             v..skip(input, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
         };
         if let Some(range) = accept(input, value, Interp::Literal) {
-            hits.push(range);
+            push_value(input, range, hits);
         }
     }
 }

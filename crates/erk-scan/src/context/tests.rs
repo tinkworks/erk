@@ -125,9 +125,32 @@ fn empty_and_placeholder_values_are_no_hit() {
         "x password=null",
         "x api_key=YOUR_API_KEY",
         "x password=[ERK:secret-assignment]",
+        "x password=[ERK:secret-assignment:0123abcd]",
+        "x password=[ERK:github-pat:0123abcd] [ERK:high-entropy]",
+        "{\"token\": \"[ERK:json-secret:0123abcd] \"}",
+        "password: [ERK:yaml-secret]\n",
+        "DB_PASSWORD=[ERK:env-secret:ffffffff]\n",
+        "postgres://u:[ERK:url-password]@h/db",
+        "Authorization: Bearer [ERK:authorization-header:0123abcd]",
+        "Cookie: sid=[ERK:session-cookie]",
     ] {
         clean(text);
     }
+}
+
+/// A value shaped like a placeholder whose kind is none of the scanner's own holds whatever it holds:
+/// erk did not write it, so it is a value like any other (#112; the format detectors since #111).
+#[test]
+fn issue_112_a_placeholder_erk_could_not_have_written_is_a_value() {
+    let r = "[ERK:secret-assignment]";
+    check("x password=[ERK:hunter2]", &format!("x password={r}"), &[ASSIGN]);
+    check("x password=[ERK:hunter2:0123abcd]", &format!("x password={r}"), &[ASSIGN]);
+    check("{\"token\": \"[ERK:hunter2]\"}", "{\"token\": \"[ERK:json-secret]\"}", &[JSON]);
+    check("password: \"[ERK:hunter2]\"\n", "password: \"[ERK:yaml-secret]\"\n", &[YAML]);
+    check("DB_PASSWORD=[ERK:hunter2]\n", "DB_PASSWORD=[ERK:env-secret]\n", &[ENV]);
+    check("postgres://u:[ERK:hunter2]@h/db", "postgres://u:[ERK:connection-string-password]@h/db", &[CONN]);
+    check("Authorization: Bearer [ERK:hunter2]\n", "Authorization: Bearer [ERK:authorization-header]\n", &[AUTH]);
+    check("Cookie: sid=[ERK:hunter2]\n", "Cookie: sid=[ERK:session-cookie]\n", &[COOKIE]);
 }
 
 #[test]
@@ -257,6 +280,32 @@ fn a_yaml_field_keeps_the_key_and_redacts_the_value() {
     check("users:\n  - name: bob\n  - api_key: abc123\n", &format!("users:\n  - name: bob\n  - api_key: {r}\n"), &[YAML]);
     check("password: hunter2 # rotate monthly\n", &format!("password: {r} # rotate monthly\n"), &[YAML]);
     check("password: !!str hunter2\n", &format!("password: !!str {r}\n"), &[YAML]);
+}
+
+#[test]
+fn issue_110_a_tag_or_anchor_with_no_value_after_it_on_its_line_is_the_value() {
+    let r = "[ERK:yaml-secret]";
+    check("password: &hunter2xyz\n", &format!("password: {r}\n"), &[YAML]);
+    check("password: &hunter2xyz", &format!("password: {r}"), &[YAML]);
+    check("password: !hunter2xyz\n", &format!("password: {r}\n"), &[YAML]);
+    check("password: !!str &hunter2xyz\n", &format!("password: !!str {r}\n"), &[YAML]);
+    check("password: &hunter2xyz \r\nnext: 1\n", &format!("password: {r} \r\nnext: 1\n"), &[YAML]);
+    check("password: &hunter2xyz # old\n", &format!("password: {r} # old\n"), &[YAML]);
+    // A token over the cap (128 bytes) is redacted whole, not from its 128th byte.
+    let long = format!("&{}tail", "Q".repeat(200));
+    check(&format!("password: {long}\n"), &format!("password: {r}\n"), &[YAML]);
+    check(&format!("password: !!str {long}\n"), &format!("password: !!str {r}\n"), &[YAML]);
+}
+
+#[test]
+fn issue_110_a_tag_or_anchor_before_a_value_on_its_line_is_still_skipped() {
+    let r = "[ERK:yaml-secret]";
+    check("password: &pw hunter2\n", &format!("password: &pw {r}\n"), &[YAML]);
+    check("password: !!str &pw hunter2\n", &format!("password: !!str &pw {r}\n"), &[YAML]);
+    check("password: !vault |\n  abc123\nnext: 1\n", &format!("password: !vault |\n  {r}\nnext: 1\n"), &[YAML]);
+    check("token: !!str \"hunter2\"\n", &format!("token: !!str \"{r}\"\n"), &[YAML]);
+    clean("password: &pw *other\n");
+    clean("password: !!null ~\n");
 }
 
 #[test]
@@ -1178,8 +1227,8 @@ fn every_context_kind_has_its_own_name() {
 // The detectors of a pass share one walk of the assignments. These tests pin that the scan finds
 // what it found with one walk per syntax: the same hits, in the same order, under every limit.
 
-/// The walk before #114, one per syntax: pushes the value of each assignment of syntax `want`.
-/// Stops only once a hit was refused.
+/// The walk before #114, one per syntax: pushes the value of each assignment of syntax `want`
+/// (unless it is only the scan's placeholders, #112). Stops only once a hit was refused.
 fn reference_assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
     let mut lines = DsnLines::default();
     let mut at = 0;
@@ -1194,7 +1243,7 @@ fn reference_assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
             if found.syntax == want
                 && let Some(value) = found.value
             {
-                hits.push(value);
+                push_value(input, value, hits);
             }
         }
     }

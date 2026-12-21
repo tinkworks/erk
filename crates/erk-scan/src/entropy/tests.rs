@@ -329,6 +329,25 @@ fn two_tokens_are_two_findings_of_one_kind() {
     check(&format!("{a} {b}"), &format!("{R} {R}"), &["high-entropy", "high-entropy"]);
 }
 
+/// A placeholder erk could not have written (no kind of the scanner's) is read like any other text
+/// (#112): a password run that holds one is still a password. (Its kind holds only lowercase letters,
+/// digits and `-`, which alone the detector never reads as a token.)
+#[test]
+fn issue_112_a_password_run_with_a_placeholder_erk_could_not_have_written_is_redacted() {
+    let password = "x7(Kq!2@pL,9vZm4";
+    for text in [format!("x {password}[ERK:hunter2] y"), format!("x [ERK:hunter2:0123abcd]{password} y")] {
+        let scan = entropy_only().scan(text.as_bytes()).expect("scans");
+        assert!(!scan.report.is_empty(), "{text:?}");
+        assert!(!contains(&scan.redacted, password.as_bytes()), "{text:?}: {:?}", String::from_utf8_lossy(&scan.redacted));
+        let twice = entropy_only().scan(&scan.redacted).expect("scans");
+        assert!(twice.report.is_empty(), "{:?}", String::from_utf8_lossy(&scan.redacted));
+        assert_eq!(twice.redacted, scan.redacted);
+    }
+    // A placeholder of one of the scanner's own kinds is still part of the word around it.
+    clean("x [ERK:high-entropy] y");
+    assert!(entropy_only().scan(b"x [ERK:high-entropy:0123abcd] y").expect("scans").report.is_empty());
+}
+
 #[test]
 fn a_key_with_a_body_one_byte_off_its_format_is_still_caught_here() {
     // `ghp_` takes 36 bytes; 35 is no `github-pat`, but it is random.

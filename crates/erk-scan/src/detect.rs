@@ -134,6 +134,39 @@ impl Hits {
         range.start < range.end && after.checked_sub(1).and_then(|i| self.covered.get(i)).is_some_and(|c| range.end <= c.end)
     }
 
+    /// The length of the placeholder of one of the scan's kinds that starts at `at` of the text, if
+    /// one does: one the scan could have written, so it holds no secret.
+    pub(crate) fn placeholder_at(&self, at: usize) -> Option<usize> {
+        let span = self.opaque.get(self.opaque.partition_point(|p| p.start < at))?;
+        (span.start == at).then(|| span.end.saturating_sub(span.start))
+    }
+
+    /// True if a placeholder of the scan's kinds starts in `range` of the text.
+    pub(crate) fn placeholder_in(&self, range: Range<usize>) -> bool {
+        self.opaque.get(self.opaque.partition_point(|p| p.start < range.start)).is_some_and(|p| p.start < range.end)
+    }
+
+    /// True if `range` of `text` holds at least one placeholder of the scan's kinds and nothing else
+    /// but ASCII blanks: a value that is no secret, so redacting twice changes nothing. A
+    /// placeholder of any other kind (`[ERK:hunter2]`) is text like any other (#112).
+    pub(crate) fn only_placeholders(&self, text: &[u8], range: Range<usize>) -> bool {
+        let blank = |at: usize| text.get(at).is_some_and(u8::is_ascii_whitespace);
+        let mut at = range.start;
+        while at < range.end && blank(at) {
+            at = at.saturating_add(1);
+        }
+        let mut any = false;
+        while at < range.end {
+            let Some(len) = self.placeholder_at(at) else { return false };
+            any = true;
+            at = at.saturating_add(len);
+            while at < range.end && blank(at) {
+                at = at.saturating_add(1);
+            }
+        }
+        any && at == range.end
+    }
+
     /// True if a non-empty `range` lies inside one placeholder.
     fn in_placeholder(&self, range: &Range<usize>) -> bool {
         let after = self.opaque.partition_point(|p| p.start <= range.start);

@@ -5,8 +5,8 @@
 //! The input is cut into words at blanks, quotes, brackets, `,`, `;`, `|`, any byte that is not
 //! printable ASCII, and escapes: `\` with the character after it (`\n`, `\"`, `\\`), and the hex
 //! digits of `\xXX`, `\uXXXX` and `\UXXXXXXXX`, so a token in a JSON or C string starts after the
-//! escape and redacting it keeps the string valid. A placeholder (`[ERK:<kind>:<digest>]`) is part of the word
-//! it is in, so redacted text is cut into the same words and redacting it twice changes nothing. The
+//! escape and redacting it keeps the string valid. A placeholder of one of the scan's kinds (`[ERK:<kind>:<digest>]`)
+//! is part of the word it is in (one of any other kind, `[ERK:hunter2]`, is text like any other), so redacted text is cut into the same words and redacting it twice changes nothing. The
 //! body of a PEM block of public material (a certificate, a public key, a CRL, a signature) is
 //! skipped through its matching `-----END` line, and so is a private key block that the
 //! `private-key-block` detector finds; a block of any other label, or one with no matching `-----END`
@@ -62,7 +62,7 @@ use std::sync::Arc;
 
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
-use crate::report::{Kind, KindName, placeholder_len};
+use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
 
@@ -238,7 +238,7 @@ impl Detector for Entropy {
             // A placeholder is part of the word it is in, as the secret it replaced was: so the
             // redacted text is cut into the same words, and redacting it again finds nothing new.
             if b == b'['
-                && let Some(len) = input.get(at..).and_then(placeholder_len)
+                && let Some(len) = hits.placeholder_at(at)
             {
                 word.get_or_insert(at);
                 chunk.get_or_insert((at, hits.len()));
@@ -298,8 +298,9 @@ impl Entropy {
     /// ASCII, when quotes, brackets or `,;|` cut it into words: `x7(Kq!2@pL,9vZm4`.
     fn chunk(&self, input: &[u8], chunk: Range<usize>, hits: &mut Hits) {
         let bytes = input.get(chunk.clone()).unwrap_or_default();
-        // A placeholder in the run would make redacting twice redact more.
-        if contains(bytes, b"[ERK:") {
+        // A placeholder the scan could have written in the run would make redacting twice redact
+        // more; one of another kind (`[ERK:hunter2]`) is text like any other (#112).
+        if hits.placeholder_in(chunk.clone()) {
             return;
         }
         let lead = bytes.iter().take_while(|&&b| !is_word_byte(b)).count();
@@ -421,7 +422,7 @@ impl Entropy {
         let mut claimed = false;
         let mut at = part.start;
         while at < part.end && !hits.overflowed() {
-            if let Some(len) = input.get(at..part.end).and_then(placeholder_len) {
+            if let Some(len) = hits.placeholder_at(at).filter(|&len| at.saturating_add(len) <= part.end) {
                 if !claimed {
                     self.symbols(input, stretch..at, word, hits);
                 }
