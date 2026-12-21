@@ -162,8 +162,9 @@ let scanner = scanner.with_limits(limits); // the classifier stays attached
 ## Real adapter, configuration and failure semantics (#28)
 
 `crates/erk-tot` implements `erk_scan::Classifier` over `tot-model`, pinned in the root
-`Cargo.toml` to tinkworks/tot tag `v0.1.0` at commit
-`bdc99a6dcd1d01c2c15c6f65be991d443bca5fe7` behind the optional `model` feature (`default = []`).
+`Cargo.toml` to tinkworks/tot commit
+`f02d6a0ff3dfa215783c001a40a8de374e2e69fe` (tot#111, the classifier retrained in tot#108 for long
+tokens and password shapes) behind the optional `model` feature (`default = []`).
 The default workspace and CLI builds compile no `tot-model` dependency and no model file ships in
 erk. `erk`'s `tot-classifier` feature forwards to `erk-tot/model`; `erk-eval` has the same
 optional feature for the corpus command below.
@@ -171,9 +172,11 @@ optional feature for the corpus command below.
 - **Environment.** `ERK_CLASSIFIER_MODEL` is the path to a tot model file; `ERK_CLASSIFIER_PIN` is
   its expected tot model id in `tot_model::id_of`/`ModelId::parse` format: `sha256:` followed by
   64 lowercase hex digits. It is the SHA-256 of tot's canonical model form under the
-  `tot-model-v1` domain tag, not the raw file SHA-256. For tot v0.1.0 `models/secret.json`, the raw
-  file SHA-256 is `a9aa5c4d4d828bbc6f448a80f5ba06a9c313050e068e68bfccb5eb466a8f2553` and the tot model
-  id (pin) is `sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de`.
+  `tot-model-v1` domain tag, not the raw file SHA-256. For `models/secret.json` at that tot
+  commit, the raw file SHA-256 is `19dc376cc4bf9a88c6bd66cf74bbd2842c716d49babdf1d4772fc19a1f0fab4b`
+  and the tot model id (pin) is
+  `sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`. The measurements
+  below were taken with the earlier v0.1.0 model (pin `sha256:a9045641...`) and are not redone.
 - **Absent both:** no classifier, unchanged scanning (`Scanner::default()`), no error.
 - **Explicitly configured:** `erk scan`, `erk redact` (including `--transcript`, `--diff` and
   `--log`) and `erk hook` load the model once before scanning and use it with the provisional
