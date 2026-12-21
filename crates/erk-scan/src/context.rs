@@ -1102,9 +1102,9 @@ fn properties_value(input: &[u8], v: usize, field: &[u8]) -> Value {
 /// collections (`{`, `[`) are no hit. A tag or anchor (`!x`, `&x`, up to two) is skipped when a
 /// value follows it on its line. One that ends its line is the value (#110), as a `key: value` line
 /// in a config that is not YAML may well hold `password: &hunter2`, unless [`names_a_node`] says it
-/// tags or anchors the block node below or is a type in code. A Rust reference type with a type's end after
-/// it (`token: &'a str,`, `&mut T` before a `)`) is no hit; with a value after it, it is skipped. One over [`MAX_KEY`] bytes is the value, with the
-/// rest of its line.
+/// tags or anchors the block node below or is a type in code. A token with text after it on its
+/// line (`&mut x`, `&'a str,`) is skipped as on main, and what follows is the value. One over
+/// [`MAX_KEY`] bytes is the value, with the rest of its line.
 ///
 /// A `dotted` key (`spring.datasource.password: …`) is read as a `.properties` line: after any
 /// block scalar, the value runs to the line end, `#` and blanks included, continued after a `\` at
@@ -1121,10 +1121,6 @@ fn yaml_value(input: &[u8], after: usize, column: usize, dotted: bool) -> Value 
             return yaml_plain(input, v, true);
         }
         let token = input.get(v..end).unwrap_or_default();
-        if is_reference_type(token) && rest_reads_as_type(input, end) {
-            // A parameter or field of Rust code (`token: &'a str,`, `secret: &mut Vec<u8>,`).
-            return (None, end);
-        }
         let next = skip_blank(input, end);
         if matches!(get(input, next), None | Some(b'\r' | b'\n' | b'#')) {
             // Nothing after it on its line but a comment: it is the value, unless it names the
@@ -1154,39 +1150,6 @@ const PRIMITIVES: &[&[u8]] = &[
     b"bool", b"char", b"f32", b"f64", b"i128", b"i16", b"i32", b"i64", b"i8", b"isize", b"self", b"Self", b"str", b"u128", b"u16", b"u32",
     b"u64", b"u8", b"usize",
 ];
-
-/// A `&` that starts a Rust reference type with more after it: a lifetime (`&'a`), `&mut`, `&dyn`.
-fn is_reference_type(token: &[u8]) -> bool {
-    token.starts_with(b"&'") || token == b"&mut" || token == b"&dyn"
-}
-
-/// Whether what follows a reference-type token (from `end`) reads as the rest of a Rust type: it is
-/// not empty and ends its line in `,` `)` `;` `{` or `>`, or the next line with content starts with
-/// `)`, `}` or `]`. Otherwise a value follows (`password: &mut hunter2x`) and the token is skipped.
-fn rest_reads_as_type(input: &[u8], end: usize) -> bool {
-    let stop = line_end(input, end);
-    let rest = trim_end(input, skip_blank(input, end).min(stop)..stop);
-    if rest.is_empty() {
-        return false;
-    }
-    if input.get(rest).and_then(|r| r.last()).is_some_and(|&b| matches!(b, b',' | b')' | b';' | b'{' | b'>')) {
-        return true;
-    }
-    let limit = end.saturating_add(MAX_QUOTED).min(input.len());
-    let mut line = stop.saturating_add(1);
-    for _ in 0..64 {
-        if line >= limit {
-            return false;
-        }
-        let content = skip(input, line, |b| b == b' ');
-        let next_stop = line_end(input, line).min(limit);
-        if !trim_end(input, content..next_stop).is_empty() {
-            return matches!(get(input, content), Some(b')' | b'}' | b']'));
-        }
-        line = next_stop.saturating_add(1);
-    }
-    false
-}
 
 /// Whether a tag or anchor `token` that ends its line (before a comment) is no value: a tag that is
 /// a word (`!Ref`, `!aws/secret`) or has the `!!` handle (`!!binary`); a Rust type (`&str,`,
