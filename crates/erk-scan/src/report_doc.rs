@@ -40,8 +40,9 @@ pub const CUT_MARK: &str = "[erk:cut]";
 const MAX_KIND_BYTES: usize = 64;
 /// Room kept for the end of the text: `],"count":100000,"truncated":true}` and a newline.
 const TAIL_RESERVE: usize = 64;
-/// What stands for a name the scanner could not scan (too large): never the name itself.
-const UNSCANNED: &str = "[erk:unscanned]";
+/// What stands for a name that was not scanned, being too large: never the name itself. The report also
+/// says `"truncated":true`.
+pub const UNSCANNED: &str = "[erk:unscanned]";
 
 /// A report read from JSON, or ready to be written as JSON.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -22,7 +22,7 @@
     "count": { "$ref": "#/$defs/count" },
     "truncated": {
       "const": true,
-      "description": "Present, and true, only when the report is not the whole story: a string over its limit was cut (it ends with [erk:cut]) or findings were left out (count is the number written). The input was still redacted in full. Absent means complete."
+      "description": "Present, and true, only when the report is not the whole story: a string over its limit was cut (it ends with [erk:cut]), a name was too long to scan (it is [erk:unscanned]) or findings were left out (count is the number written). The input was still redacted in full. Absent means complete."
     }
   },
   "$defs": {

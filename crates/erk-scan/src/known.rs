@@ -59,6 +59,10 @@ impl Detector for Matcher {
             hits.push_labeled(hit.range, hit.label);
         }
     }
+
+    fn shortest_text(&self) -> usize {
+        self.shortest_secret()
+    }
 }
 
 /// The fixed window length, in bytes, slid over input text by the matcher.

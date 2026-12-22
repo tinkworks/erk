@@ -13,7 +13,9 @@ report because it was not found.
   redacts it before it cuts it (a token across the cut is already a placeholder); `ReportDoc::to_json`
   uses the built-in detectors and `to_json_with` the scanner you pass (the CLI passes its own, with
   known secrets). A name no detector knows is written as it is, and a name too large to scan is
-  `[erk:unscanned]`. A placeholder holds the kind and a
+  `[erk:unscanned]` (`UNSCANNED`). So is a diff's `path` or a transcript's `field` over 8192 bytes in
+  every report of the CLI, `--json` or not: it is never cut before it is scanned, and the finding at it
+  is reported and redacted like any other. A placeholder holds the kind and a
   32-bit keyed digest (see the crate README), which reveals nothing of the secret. A `label` is
   chosen by the user who enrolled a known secret, not read from the input.
 - **Version.** `version` is an integer, `1` today. The reader refuses any other (`UnsupportedVersion`;
@@ -41,10 +43,11 @@ report because it was not found.
 - **Truncation.** The writer (`ReportDoc::to_json`, so `Report::to_json` and every `--json`) cuts a
   string over its limit on a character boundary and ends it with `[erk:cut]` (`CUT_MARK`), and
   leaves out the findings that would pass the size or count limit, and a finding the reader would
-  refuse (`start >= end`, line or column 0, a kind or placeholder of the wrong form). Any of these adds `"truncated":true`
+  refuse (`start >= end`, line or column 0, a kind or placeholder of the wrong form). Any of these, and
+  a name that is `[erk:unscanned]`, adds `"truncated":true`
   after `count`, which is then the number written. A consumer must check `truncated`: a report
   without it is complete, one with it is not, and the redacted output is complete either way. A
-  string that ends with `[erk:cut]` is not a real path or field name.
+  string that ends with `[erk:cut]`, or is `[erk:unscanned]`, is not a real path or field name.
 - **Printing.** Strings come from the scanned input and can hold control characters (escape
   sequences, newlines, bidirectional marks): escape them before showing one in a terminal or a log.
 - Tests: `report_doc.rs` has property tests (tear): reading back what was written gives the same

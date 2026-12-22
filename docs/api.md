@@ -81,7 +81,10 @@ Re-exported from the crate root:
 - **`Detector`, `Hits`, `builtin`, `builtin_with_classifier`**: a `Detector` is `Send + Sync`,
   with `kind() -> Kind` and `detect(&self, input: &[u8], hits: &mut Hits)`. It records each
   secret's non-empty, in-bounds byte range with `hits.push(range)` and must not panic on any
-  input. `Hits` is an append-only sink owned by the scan; a detector cannot remove another
+  input. The provided method `shortest_text() -> usize` is the length of the shortest text the
+  detector can find something in; the scanner does not run it on a shorter one. Its default, `0`,
+  runs the detector on every text, so a detector that does not know its shortest text leaves it out:
+  a number one too high misses a secret. `Hits` is an append-only sink owned by the scan; a detector cannot remove another
   detector's hit or choose a kind at run time. `hits.overflowed()` reports whether a push was
   refused by the hit limit. A hit that lies inside one range an earlier detector reported takes no
   slot of the limit. `builtin()` returns the default detectors in order: provider key formats,

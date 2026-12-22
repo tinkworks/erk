@@ -10,7 +10,8 @@
 //!
 //! Every hit is reported by 1-based line number and field path: object keys joined by `.` and array
 //! indexes as `[i]` (for example `message.content[0].text` or `toolUseResult.stdout`), `$` for a
-//! root-level string, and the redacted key name when the hit is in an object key. All lines are
+//! root-level string, and the redacted key name when the hit is in an object key; `[erk:unscanned]`
+//! stands for a path that is too long ([`super::place::MAX_PATH`]). All lines are
 //! parsed and scanned before any output is written; an invalid JSON or UTF-8 line fails closed with
 //! exit 2 and a message that names only the input path and line number, never the content.
 //!
@@ -21,16 +22,17 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use erk_scan::{DocFinding, Kind, Position, ReportDoc, Scanner};
+use erk_scan::{DocFinding, Kind, Position, ReportDoc, ScanError, Scanner};
 use serde_json::{Map, Value};
 
 use super::io::{read_input, scanner};
+use super::place::{Counted, Place};
 
 /// One transcript hit: where it was (line and field path) and what the scanner reported, never the
 /// secret.
 pub(crate) struct Hit {
     line: usize,
-    field: String,
+    field: Place,
     kind: Kind,
     placeholder: String,
     label: Option<String>,
@@ -54,7 +56,6 @@ pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<O
     if input.len() > limit {
         return Err(format!("erk: {source_label}: input is {} bytes, over the scan limit of {limit} bytes", input.len()));
     }
-    let max_hits = scanner.limits().max_hits;
     let mut redacted = Vec::with_capacity(input.len());
     let mut hits = Vec::new();
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
@@ -68,9 +69,6 @@ pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<O
         let before = hits.len();
         let result = process_value(&value, &scanner, line, &FieldPath::Root, &mut hits)
             .map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
-        if hits.len() > max_hits {
-            return Err(format!("erk: {source_label}: line {line}: detectors reported more than {max_hits} hits, over the scan limit"));
-        }
         if hits.len() == before {
             redacted.extend_from_slice(chunk);
         } else {
@@ -133,17 +131,28 @@ enum FieldPath<'a> {
 impl std::fmt::Display for FieldPath<'_> {
     /// Object keys joined by `.` and array indexes as `[i]`, `$` for the root alone.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Root => f.write_str("$"),
-            Self::Key(parent, key) if parent.is_dollar() => f.write_str(key),
-            Self::Key(parent, key) => write!(f, "{parent}.{key}"),
-            Self::Index(parent, index) if parent.is_dollar() => write!(f, "[{index}]"),
-            Self::Index(parent, index) => write!(f, "{parent}[{index}]"),
-        }
+        self.write_to(&mut Counted(f))
     }
 }
 
 impl FieldPath<'_> {
+    fn write_to(&self, out: &mut Counted<'_, '_>) -> std::fmt::Result {
+        match self {
+            Self::Root => return out.write_str("$"),
+            Self::Key(parent, _) | Self::Index(parent, _) if parent.is_dollar() => {}
+            Self::Key(parent, _) => {
+                parent.write_to(out)?;
+                out.write_str(".")?;
+            }
+            Self::Index(parent, _) => parent.write_to(out)?,
+        }
+        match self {
+            Self::Root => Ok(()),
+            Self::Key(_, key) => out.write_str(key),
+            Self::Index(_, index) => write!(out, "[{index}]"),
+        }
+    }
+
     /// Whether the path is written `$`, which what follows it replaces: the root, and a key `$` in it.
     fn is_dollar(&self) -> bool {
         match self {
@@ -154,12 +163,21 @@ impl FieldPath<'_> {
     }
 }
 
-fn record_findings(findings: Vec<OwnedFinding>, line: usize, path: &FieldPath<'_>, hits: &mut Vec<Hit>) {
+/// Adds a hit for each finding, or fails at the first one over `max_hits`, not at the end of its line.
+fn record_findings(
+    findings: Vec<OwnedFinding>,
+    line: usize,
+    path: &FieldPath<'_>,
+    max_hits: usize,
+    hits: &mut Vec<Hit>,
+) -> Result<(), String> {
     for finding in findings {
-        let field = path.to_string();
-        super::work::add(field.len());
-        hits.push(Hit { line, field, kind: finding.kind, placeholder: finding.placeholder, label: finding.label });
+        if hits.len() >= max_hits {
+            return Err(ScanError::TooManyHits { limit: max_hits }.to_string());
+        }
+        hits.push(Hit { line, field: Place::of(path), kind: finding.kind, placeholder: finding.placeholder, label: finding.label });
     }
+    Ok(())
 }
 
 /// Redacts one JSON value recursively: strings are scanned, object keys are scanned and made
@@ -168,7 +186,7 @@ fn process_value(value: &Value, scanner: &Scanner, line: usize, path: &FieldPath
     Ok(match value {
         Value::String(text) => {
             let (redacted, findings) = scan_text(text, scanner)?;
-            record_findings(findings, line, path, hits);
+            record_findings(findings, line, path, scanner.limits().max_hits, hits)?;
             Value::String(redacted)
         }
         Value::Array(items) => {
@@ -195,7 +213,7 @@ fn process_object(
         let (redacted_key, key_findings) = scan_text(key, scanner)?;
         let unique = unique_key(&out, redacted_key);
         let field = FieldPath::Key(path, &unique);
-        record_findings(key_findings, line, &field, hits);
+        record_findings(key_findings, line, &field, scanner.limits().max_hits, hits)?;
         let redacted_value = process_value(value, scanner, line, &field, hits)?;
         out.insert(unique, redacted_value);
     }
@@ -228,7 +246,7 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
     let source_label = source.unwrap_or("-");
     let mut out = String::new();
     for hit in hits {
-        let _ = write!(out, "{source_label}:{}:{} {} {}", hit.line, hit.field, hit.kind, hit.placeholder);
+        let _ = write!(out, "{source_label}:{}:{} {} {}", hit.line, hit.field.as_str(), hit.kind, hit.placeholder);
         if let Some(label) = &hit.label {
             out.push_str(" label ");
             out.push_str(label);
@@ -248,10 +266,11 @@ pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner
             kind: hit.kind.to_string(),
             placeholder: hit.placeholder.clone(),
             label: hit.label.clone(),
-            position: Position::Field { line: hit.line as u64, field: hit.field.clone() },
+            position: Position::Field { line: hit.line as u64, field: hit.field.as_str().to_owned() },
         })
         .collect();
-    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json_with(scanner)
+    let truncated = hits.iter().any(|hit| !hit.field.is_scanned());
+    ReportDoc { source: source.map(str::to_owned), findings, truncated }.to_json_with(scanner)
 }
 
 #[cfg(test)]
@@ -296,8 +315,44 @@ mod tests {
                 process_value(&Value::Object(map), &Scanner::default(), 1, &FieldPath::Root, &mut hits).expect("process")
             });
             let want: Vec<String> = (200..200 + secrets).map(|index| format!("{key}[{index}]")).collect();
-            assert_eq!(hits.iter().map(|hit| hit.field.clone()).collect::<Vec<_>>(), want);
+            assert_eq!(hits.iter().map(|hit| hit.field.as_str().to_owned()).collect::<Vec<_>>(), want);
             assert_eq!(written, want.iter().map(String::len).sum::<usize>());
+        }
+    }
+
+    /// The hits of one array of `count` keys, below a key of `key_len` bytes, under a limit.
+    fn below_a_key(key_len: usize, count: usize, max_hits: usize) -> (Result<Value, String>, Vec<Hit>) {
+        let pat = format!("ghp_{}", "aB3".repeat(12));
+        let mut map = Map::new();
+        map.insert("k".repeat(key_len), Value::Array(vec![Value::String(pat); count]));
+        let scanner = Scanner::default().with_limits(erk_scan::Limits { max_hits, ..erk_scan::Limits::default() });
+        let mut hits = Vec::new();
+        (process_value(&Value::Object(map), &scanner, 1, &FieldPath::Root, &mut hits), hits)
+    }
+
+    #[test]
+    fn the_hit_limit_holds_within_a_line() {
+        let (result, hits) = below_a_key(1, 5, 5);
+        assert!(result.is_ok());
+        assert_eq!(hits.len(), 5);
+        let (result, hits) = below_a_key(1, 500, 5);
+        assert_eq!(result.expect_err("over the limit"), "detectors reported more than 5 hits, over the scan limit");
+        assert_eq!(hits.len(), 5, "stopped at the limit, not at the end of the line");
+    }
+
+    /// The path with its index is one byte too long, or just fits.
+    #[test]
+    fn a_path_over_the_limit_is_reported_as_unscanned_and_its_secret_is_redacted() {
+        let fits = super::super::place::MAX_PATH - "[0]".len();
+        for (key_len, scanned) in [(fits, true), (fits + 1, false), (1_000_000, false)] {
+            let (result, hits) = below_a_key(key_len, 2, 100);
+            assert_eq!(result.expect("process").to_string().matches("\"[ERK:github-pat:").count(), 2);
+            assert_eq!(hits.iter().map(|hit| hit.field.is_scanned()).collect::<Vec<_>>(), [scanned; 2]);
+            let json = json_summary(None, &hits, &Scanner::default());
+            let doc = ReportDoc::parse(json.as_bytes()).expect("read back");
+            assert_eq!((doc.findings.len(), doc.truncated), (2, true), "cut or unscanned");
+            let unscanned = json.matches("\"field\":\"[erk:unscanned]\"").count();
+            assert_eq!(unscanned, if scanned { 0 } else { 2 });
         }
     }
 
@@ -335,6 +390,6 @@ mod tests {
         assert_eq!(out.get(&placeholder), Some(&Value::String("literal".to_owned())));
         assert_eq!(out.get(&format!("{placeholder}#2")), Some(&Value::String("secret-value".to_owned())));
         assert_eq!(hits.len(), 1);
-        assert_eq!(hits[0].field, format!("{placeholder}#2"));
+        assert_eq!(hits[0].field.as_str(), format!("{placeholder}#2"));
     }
 }

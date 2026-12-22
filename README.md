@@ -162,7 +162,8 @@ newline is kept if the input had one).
 
 Each hit is reported with its 1-based line number and field path: object keys joined by `.` and
 array indexes as `[i]`, for example `message.content[0].text` or `toolUseResult.stdout`; `$` names
-a root-level string, and a hit in an object key uses the redacted key name. `scan --transcript`
+a root-level string, and a hit in an object key uses the redacted key name. A path over 8192 bytes is
+shown as `[erk:unscanned]`; what was found there is reported and redacted all the same. `scan --transcript`
 prints one line per hit on stdout, `source:line:field kind placeholder` (with ` label <label>` for
 a known-secret hit, as in plain `scan`); the source is `-` for stdin. A field path is made of JSON
 keys, so it may contain spaces or colons: the kind and placeholder are the last tokens on the
@@ -171,7 +172,7 @@ stderr, so stdout stays usable as a transcript. A clean transcript prints nothin
 copied unchanged by `redact`.
 
 With `--json`, both commands print on stdout instead
-`{"version": 1, "source": ..., "findings": [{"line": N, "field": "...", "kind": "...", "placeholder": "...", "label": "..."}], "count": N}` (plus `"truncated": true` when the report was cut),
+`{"version": 1, "source": ..., "findings": [{"line": N, "field": "...", "kind": "...", "placeholder": "...", "label": "..."}], "count": N}` (plus `"truncated": true` when the report was cut or a name was not scanned),
 where `source` is `null` for stdin, `line` is the 1-based line number and `field` is the field
 path; `label` is present only for a known-secret finding. For `redact --transcript --json`, stdout
 is only the summary (no transcript output) and stderr is empty. Exit codes match plain
@@ -212,7 +213,7 @@ nothing on stdout and only the input path and physical line number on stderr, ne
 secret; all lines are parsed and scanned before any output.
 
 With `--json`, both print on stdout instead
-`{"version": 1, "source": ..., "findings": [{"path": ..., "line": N, "column": N, "kind": "...", "placeholder": "...", "label": "..."}], "count": N}` (plus `"truncated": true` when the report was cut),
+`{"version": 1, "source": ..., "findings": [{"path": ..., "line": N, "column": N, "kind": "...", "placeholder": "...", "label": "..."}], "count": N}` (plus `"truncated": true` when the report was cut or a name was not scanned),
 where `source` is `null` for stdin, `path` is `null` for `--log` and the reported file path for
 `--diff`, and `label` is present only for a known-secret finding. For `redact --diff/--log --json`,
 stdout is only the summary. Exit codes are `0` (nothing found), `1` (at least one secret; redacted

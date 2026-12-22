@@ -44,9 +44,12 @@ pub struct Scan {
 /// digest, so build a new scanner per run or per user; do not share a long-lived one across users or
 /// trust boundaries.
 pub struct Scanner {
-    detectors: Vec<Box<dyn Detector>>,
+    /// Each detector with its [`Detector::shortest_text`], asked for once.
+    detectors: Vec<(usize, Box<dyn Detector>)>,
     limits: Limits,
     key: DigestKey,
+    /// The least [`Detector::shortest_text`] of the detectors: a shorter text has no hit.
+    shortest: usize,
     /// True only for [`Scanner::default`] before its limits are changed: the built-in detectors
     /// under the default limits cannot fail on a small input, so streaming skips the per-feed
     /// probe for it.
@@ -56,13 +59,15 @@ pub struct Scanner {
 impl Default for Scanner {
     /// The [`builtin`] detectors under the default [`Limits`].
     fn default() -> Self {
-        Self { detectors: builtin(), limits: Limits::default(), key: DigestKey::random(), builtin_defaults: true }
+        Self { builtin_defaults: true, ..Self::new(builtin()) }
     }
 }
 
 impl Scanner {
     pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
-        Self { detectors, limits: Limits::default(), key: DigestKey::random(), builtin_defaults: false }
+        let detectors: Vec<_> = detectors.into_iter().map(|detector| (detector.shortest_text(), detector)).collect();
+        let shortest = detectors.iter().map(|(shortest, _)| *shortest).min().unwrap_or(0);
+        Self { detectors, limits: Limits::default(), key: DigestKey::random(), shortest, builtin_defaults: false }
     }
 
     /// The [`builtin`] detectors under the default [`Limits`] with `classifier` attached to the
@@ -74,12 +79,7 @@ impl Scanner {
     /// scanning without one is unchanged. Use [`builtin_with_classifier`] directly to add
     /// detectors, such as a known-secret matcher, alongside the classifier.
     pub fn with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Self {
-        Self {
-            detectors: builtin_with_classifier(classifier, policy),
-            limits: Limits::default(),
-            key: DigestKey::random(),
-            builtin_defaults: false,
-        }
+        Self::new(builtin_with_classifier(classifier, policy))
     }
 
     /// Whether a streaming feed should scan a small buffer immediately to surface errors: not for
@@ -113,6 +113,9 @@ impl Scanner {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
+        if input.len() < self.shortest {
+            return Ok(Scan { redacted: input.to_vec(), report: Report::default() });
+        }
         let mut hits = self.detect(input, 0)?;
         let mut passes: usize = 1;
         loop {
@@ -145,13 +148,13 @@ impl Scanner {
     /// fits in its kind. The hits are ranges of `text`, widened to whole characters and to whole
     /// opaque placeholders.
     fn detect(&self, text: &[u8], earlier: usize) -> Result<Vec<Hit>, ScanError> {
-        let mut kinds: Vec<&[u8]> = self.detectors.iter().map(|d| d.kind().name().as_bytes()).collect();
+        let mut kinds: Vec<&[u8]> = self.detectors.iter().map(|(_, d)| d.kind().name().as_bytes()).collect();
         kinds.sort_unstable();
         let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
         let pass = std::sync::Arc::new(crate::detect::Pass::default());
-        for detector in &self.detectors {
+        for (_, detector) in self.detectors.iter().filter(|(shortest, _)| text.len() >= *shortest) {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
             let taken = earlier.saturating_add(hits.len());
             let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered))

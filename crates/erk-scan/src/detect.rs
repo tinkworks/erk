@@ -215,6 +215,18 @@ pub trait Detector: Send + Sync {
 
     /// Pushes onto `hits` the range of each secret found in `input`.
     fn detect(&self, input: &[u8], hits: &mut Hits);
+
+    /// The length of the shortest text this detector can find something in: it is not run on a
+    /// shorter one, so one byte too many here misses a secret. It must not change. The default, 0,
+    /// runs it on every text.
+    fn shortest_text(&self) -> usize {
+        0
+    }
+}
+
+/// The length of the shortest of `words`, 0 for none: what [`Detector::shortest_text`] is made of.
+pub(crate) fn shortest<T: AsRef<[u8]>>(words: &[T]) -> usize {
+    words.iter().map(|word| word.as_ref().len()).min().unwrap_or(0)
 }
 
 /// The detectors [`Scanner::default`](crate::Scanner) runs, one family per line: provider key
@@ -244,3 +256,6 @@ pub fn builtin_with_classifier(classifier: Box<dyn Classifier>, policy: Decision
     all.extend(crate::entropy::detectors_with_classifier(classifier, policy));
     all
 }
+
+#[cfg(test)]
+mod tests;

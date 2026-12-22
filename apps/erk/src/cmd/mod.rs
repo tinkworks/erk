@@ -2,6 +2,7 @@ pub(crate) mod hook;
 pub(crate) mod inspect;
 pub(crate) mod io;
 pub(crate) mod known;
+pub(crate) mod place;
 pub(crate) mod redact;
 pub(crate) mod scan;
 pub(crate) mod structured;
