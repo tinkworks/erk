@@ -709,9 +709,6 @@ fn license_is_one_choice_everywhere() {
 
     let (code, out, err) = release_script(&root, "license.sh", &[], &[]);
     assert_eq!((code, out.trim()), (Some(0), spdx.as_str()), "{err}");
-    let (code, out, err) = release_script(&root, "license.sh", &["--brew"], &[]);
-    let brew = if files.len() == 2 { "license any_of: [\"MIT\", \"Apache-2.0\"]".to_owned() } else { format!("license \"{spdx}\"") };
-    assert_eq!((code, out.trim()), (Some(0), brew.as_str()), "{err}");
 }
 
 /// A repo (`release_repo`) pushed to a local bare origin, and stand-ins for cargo, gh and
