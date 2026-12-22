@@ -238,14 +238,16 @@ blank lines and `#` comments are ignored, an optional `export ` prefix is allowe
 on the first `=` and surrounding whitespace and matching surrounding quotes are stripped (no
 interpolation; `\"` and `\\` are unescaped inside double quotes). A `--label` override needs
 exactly one entry. Values shorter than 16 bytes or longer than 4096 bytes are skipped and counted,
-never echoed. Labels are clear text, so do not put a secret in a label.
+never echoed. The others are all added in one save, or none is: a label that exists, a full disk or a
+run stopped before its save leaves the store as it was. Runs at the same time wait for each other, up to 30 seconds.
+Labels are clear text, so do not put a secret in a label.
 
 The store is `<state-dir>/known.json` and its key is `<state-dir>/key`, created mode 0600 in a 0700
 directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand, and by `scan`
 and `redact`) selects the directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME`
-is set and non-empty, else `$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. The key
-is separate from the store and never leaves its file; lose it and the store is useless, so
-re-enroll from the sources.
+is set and non-empty, else `$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. An empty
+file, `.known.json.lock`, stays beside the store. The key is separate from the store and never leaves
+its file; lose it and the store is useless, so re-enroll from the sources.
 
 `scan` and `redact` load the store when it exists and match each enrolled secret as kind
 `known`, with placeholder `[ERK:known:<digest>]`; the label is in the report (`label <label>` in

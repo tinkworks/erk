@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use erk_scan::{MAX_SECRET_LEN, MIN_SECRET_LEN};
-use erk_store::{Store, StoreError};
+use erk_store::Store;
 
 const MAX_LABEL_LEN: usize = 64;
 
@@ -35,6 +35,8 @@ pub(crate) enum Command {
     ///
     /// Values shorter than 16 bytes or longer than 4096 bytes are skipped and counted. Labels are
     /// clear text: do not put a secret in a label. Nothing prints or stores a value in clear.
+    ///
+    /// The store is saved once: if a label is refused or the save fails, nothing is added.
     Add(AddArgs),
     /// Print the stored labels, sorted, one per line.
     List,
@@ -156,31 +158,11 @@ fn add_secrets(state_dir: &Path, add: &AddArgs) -> Result<(), String> {
         }
     }
     let mut store = open_store(state_dir)?;
-    let existing: BTreeSet<String> = store.list().into_iter().map(str::to_owned).collect();
-    for candidate in &candidates {
-        if existing.contains(&candidate.label) {
-            return Err(format!("erk: label `{}` already exists", candidate.label));
-        }
-    }
+    let Added { labels, short, long } = enroll(&mut store, &candidates)?;
 
-    let mut added = Vec::new();
-    let mut short = 0usize;
-    let mut long = 0usize;
-    for candidate in candidates {
-        let len = candidate.value.len();
-        if len < MIN_SECRET_LEN {
-            short = short.saturating_add(1);
-        } else if len > MAX_SECRET_LEN {
-            long = long.saturating_add(1);
-        } else {
-            store.add(&candidate.label, candidate.value.as_bytes()).map_err(|err| add_error(&candidate.label, err))?;
-            added.push(candidate.label);
-        }
-    }
-
-    if !added.is_empty() {
+    if !labels.is_empty() {
         let mut out = String::new();
-        for label in &added {
+        for label in &labels {
             let _ = writeln!(out, "added {label}");
         }
         super::io::write_stdout(out.as_bytes())?;
@@ -194,10 +176,35 @@ fn add_secrets(state_dir: &Path, add: &AddArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn add_error(label: &str, err: StoreError) -> String {
-    match err {
-        StoreError::DuplicateLabel => format!("erk: label `{label}` already exists"),
-        other => format!("erk: {other}"),
+/// What [`enroll`] added, and how many values it skipped for their length.
+struct Added<'a> {
+    labels: Vec<&'a str>,
+    short: usize,
+    long: usize,
+}
+
+/// Adds the candidates whose values have an allowed length, all in one save of the store. If a label
+/// exists or is refused, or the save fails, none is added.
+fn enroll<'a>(store: &mut Store, candidates: &'a [Candidate]) -> Result<Added<'a>, String> {
+    existing_label(store, candidates)?;
+    let short = candidates.iter().filter(|candidate| candidate.value.len() < MIN_SECRET_LEN).count();
+    let long = candidates.iter().filter(|candidate| candidate.value.len() > MAX_SECRET_LEN).count();
+    let fits = |candidate: &&Candidate| (MIN_SECRET_LEN..=MAX_SECRET_LEN).contains(&candidate.value.len());
+    let added = store.add_all(candidates.iter().filter(fits).map(|candidate| (candidate.label.as_str(), candidate.value.as_bytes())));
+    if let Err(err) = added {
+        // Another process may have added one of the labels since; the store then holds it now.
+        existing_label(store, candidates)?;
+        return Err(format!("erk: {err}"));
+    }
+    Ok(Added { labels: candidates.iter().filter(fits).map(|candidate| candidate.label.as_str()).collect(), short, long })
+}
+
+/// An error that names the first candidate whose label the store has.
+fn existing_label(store: &Store, candidates: &[Candidate]) -> Result<(), String> {
+    let existing: BTreeSet<&str> = store.list().into_iter().collect();
+    match candidates.iter().find(|candidate| existing.contains(candidate.label.as_str())) {
+        Some(candidate) => Err(format!("erk: label `{}` already exists", candidate.label)),
+        None => Ok(()),
     }
 }
 
@@ -329,6 +336,30 @@ fn parse_value(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn issue_137_the_values_of_one_file_are_saved_once() {
+        let scratch = erk_testkit::Scratch::new("known-saves");
+        let mut candidates: Vec<Candidate> =
+            (0..100).map(|i| Candidate { label: format!("K{i}"), value: format!("a value of its own {i}") }).collect();
+        candidates.push(Candidate { label: "SHORT".to_owned(), value: "short".to_owned() });
+        candidates.push(Candidate { label: "LONG".to_owned(), value: "x".repeat(MAX_SECRET_LEN + 1) });
+        let mut store = open_store(scratch.path()).expect("open");
+        let added = enroll(&mut store, &candidates).expect("enroll");
+        assert_eq!((added.labels.len(), added.short, added.long), (100, 1, 1));
+        assert_eq!((store.list().len(), store.saves()), (100, 1));
+    }
+
+    #[test]
+    fn a_label_another_process_added_meanwhile_is_named_and_nothing_is_added() {
+        let scratch = erk_testkit::Scratch::new("known-meanwhile");
+        let mut store = open_store(scratch.path()).expect("open");
+        open_store(scratch.path()).expect("open").add("TWO", b"added by another one").expect("add");
+        let candidates = ["ONE", "TWO"].map(|label| Candidate { label: label.to_owned(), value: "a value of its own".to_owned() });
+        let err = enroll(&mut store, &candidates).err().expect("refused");
+        assert_eq!(err, "erk: label `TWO` already exists");
+        assert_eq!(open_store(scratch.path()).expect("open").list(), ["TWO"]);
+    }
 
     #[test]
     fn parse_dotenv_handles_comments_export_quotes_and_escapes() {

@@ -1587,6 +1587,75 @@ fn known_add_from_file_skips_long_and_short_values_and_counts_them() {
     assert_no_secret_in(&std::fs::read(dir.join("known.json")).expect("read store"), &short, "store file has short value");
 }
 
+/// Writes a dotenv file of `count` made-up values, their keys starting with `prefix`.
+fn write_values(path: &std::path::Path, prefix: &str, count: usize) {
+    let lines: String = (0..count).map(|i| format!("{prefix}{i}={}{i}\n", known_secret("aB3"))).collect();
+    std::fs::write(path, lines).expect("write values");
+}
+
+/// A file size limit of one block stops the save halfway: by a signal, or, where that is ignored, by
+/// an error as a full disk gives. Both leave the store as it was, and the next run works.
+#[cfg(unix)]
+#[test]
+fn issue_137_a_save_that_stops_halfway_leaves_the_old_store() {
+    let dir = known_scratch("halfway");
+    let state = dir.join("state");
+    let state_arg = state.to_str().expect("utf-8 path");
+    let (one, many) = (dir.join("one.env"), dir.join("many.env"));
+    write_values(&one, "OLD", 1);
+    write_values(&many, "NEW", 100);
+    let add = |file: &std::path::Path| {
+        let (code, _, err) =
+            run_erk_env(&["known", "--state-dir", state_arg, "add", "--from-file", file.to_str().expect("utf-8 path")], b"", &[]);
+        assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    };
+    add(&one);
+    let before = std::fs::read(state.join("known.json")).expect("read store");
+    let files = || std::fs::read_dir(&state).expect("read the state directory").count();
+    let whole = files();
+    // An error first: it leaves no half-written file behind, as a killed run may.
+    for (setup, code) in [("trap '' XFSZ; ulimit -f 1", Some(2)), ("ulimit -f 1", None)] {
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{setup}; exec \"$@\""), "sh", env!("CARGO_BIN_EXE_erk"), "known", "--state-dir", state_arg])
+            .args(["add", "--from-file"])
+            .arg(&many)
+            // Under `make coverage` erk writes a profile too: one that the limit cuts can't be merged.
+            .env("LLVM_PROFILE_FILE", "/dev/null")
+            .output()
+            .expect("run sh");
+        assert_eq!(out.status.code(), code, "{setup}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.stdout.is_empty(), "{setup}");
+        assert_eq!(std::fs::read(state.join("known.json")).expect("read store"), before, "{setup}");
+        assert!(code.is_none() || files() == whole, "{setup}: a file was left behind");
+    }
+    add(&many);
+    let (_, out, _) = run_erk_env(&["known", "--state-dir", state_arg, "list"], b"", &[]);
+    assert_eq!(out.split_inclusive(|&b| b == b'\n').count(), 101);
+}
+
+/// Runs that start together on a store that doesn't exist yet: they agree on one key, and each one's
+/// values are kept.
+#[test]
+fn issue_137_runs_at_the_same_time_lose_nothing() {
+    let dir = known_scratch("together");
+    let state = dir.join("state");
+    let state_arg = state.to_str().expect("utf-8 path");
+    std::thread::scope(|scope| {
+        for run in 0..6 {
+            let file = dir.join(format!("{run}.env"));
+            write_values(&file, &format!("R{run}_"), 20);
+            scope.spawn(move || {
+                let file = file.to_str().expect("utf-8 path");
+                let (code, _, err) = run_erk_env(&["known", "--state-dir", state_arg, "add", "--from-file", file], b"", &[]);
+                assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+            });
+        }
+    });
+    let (code, out, err) = run_erk_env(&["known", "--state-dir", state_arg, "list"], b"", &[]);
+    assert_eq!(code, Some(0), "stderr: {}", String::from_utf8_lossy(&err));
+    assert_eq!(out.split_inclusive(|&b| b == b'\n').count(), 120);
+}
+
 #[test]
 fn known_from_file_label_override_and_error_cases() {
     let dir = known_scratch("file-errors");

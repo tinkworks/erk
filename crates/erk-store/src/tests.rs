@@ -124,7 +124,10 @@ fn a_key_is_created_private_and_apart_from_the_store() {
     assert!(store_path.is_file(), "add writes the store");
     assert_ne!(store_path, key_path, "the key is in its own file");
     #[cfg(unix)]
-    assert_eq!(mode_of(&store_path), 0o600, "the store file is private");
+    {
+        assert_eq!(mode_of(&store_path), 0o600, "the store file is private");
+        assert_eq!(mode_of(&dir.join(".store.json.lock")), 0o600, "the lock file is private");
+    }
 
     let mut names: Vec<String> =
         fs::read_dir(&scratch).expect("read scratch").flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
@@ -133,7 +136,7 @@ fn a_key_is_created_private_and_apart_from_the_store() {
     let mut state_names: Vec<String> =
         fs::read_dir(&dir).expect("read state").flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
     state_names.sort();
-    assert_eq!(state_names, ["key", "store.json"], "no temporary file is left behind");
+    assert_eq!(state_names, [".store.json.lock", "key", "store.json"], "no temporary file is left behind");
 }
 
 #[test]
@@ -170,7 +173,7 @@ fn add_list_remove_and_reopen_round_trip() {
     let mut names: Vec<String> =
         fs::read_dir(&scratch).expect("read scratch").flatten().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
     names.sort();
-    assert_eq!(names, ["key", "store.json"], "add/remove leave no temporary file");
+    assert_eq!(names, [".store.json.lock", "key", "store.json"], "add/remove leave no temporary file");
 }
 
 #[test]
@@ -403,5 +406,123 @@ fn malformed_store_files_are_rejected_without_quoting_their_contents() {
         }
         assert!(!shown.contains(marker), "error quotes the file: {shown}");
         assert!(!shown.contains("not json"), "error quotes the file: {shown}");
+    }
+}
+
+/// The names in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> =
+        fs::read_dir(dir).expect("read dir").map(|entry| entry.expect("entry").file_name().to_string_lossy().into_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn issue_137_many_secrets_are_saved_once_as_one_by_one() {
+    let scratch = Scratch::new("store-add-all");
+    let key_path = scratch.join("key");
+    write_key(&key_path, KEY_A);
+    let secrets: Vec<(String, String)> = (0..200).rev().map(|i| (format!("label-{i}"), format!("a value of its own {i}"))).collect();
+    let pairs = || secrets.iter().map(|(label, secret)| (label.as_str(), secret.as_bytes()));
+    let mut at_once = Store::open(scratch.join("at-once.json"), &key_path).expect("open");
+    at_once.add_all(pairs()).expect("add all");
+    assert_eq!(at_once.saves(), 1);
+    let mut one_by_one = Store::open(scratch.join("one-by-one.json"), &key_path).expect("open");
+    for (label, secret) in pairs() {
+        one_by_one.add(label, secret).expect("add");
+    }
+    assert_eq!(one_by_one.saves(), 200);
+    let bytes = |name: &str| fs::read(scratch.join(name)).expect("read store");
+    assert_eq!(bytes("at-once.json"), bytes("one-by-one.json"));
+    assert_eq!(at_once.list(), one_by_one.list());
+}
+
+#[test]
+fn add_all_adds_none_when_one_is_refused_and_writes_nothing_for_none() {
+    let scratch = Scratch::new("store-all-or-none");
+    let (mut store, store_path, _) = open_new(&scratch);
+    store.add_all([]).expect("nothing to add");
+    assert_eq!(names_in(&scratch), ["key"]);
+    store.add("old", SECRET).expect("add");
+    let before = fs::read(&store_path).expect("read store");
+    let refused = [
+        [("new", SECRET), ("short", &b"15 bytes of it."[..])],
+        [("new", SECRET), ("bad\n", SECRET)],
+        [("new", SECRET), ("old", SECRET)],
+        [("new", SECRET), ("new", SECRET)],
+    ];
+    for secrets in refused {
+        let err = store.add_all(secrets).expect_err("refused");
+        assert!(matches!(err, StoreError::Enroll(_) | StoreError::DuplicateLabel), "got {err:?}");
+        assert_eq!(store.list(), ["old"]);
+        assert_eq!(fs::read(&store_path).expect("read store"), before);
+    }
+    assert_eq!(store.saves(), 1);
+}
+
+/// Two processes that opened the same store before either changed it.
+#[test]
+fn a_change_keeps_what_another_process_changed_since_the_store_was_opened() {
+    let scratch = Scratch::new("store-two");
+    let (mut a, store_path, key_path) = open_new(&scratch);
+    let mut b = Store::open(&store_path, &key_path).expect("open again");
+    a.add("from-a", SECRET).expect("add");
+    b.add("from-b", SECRET).expect("add");
+    assert_eq!(b.list(), ["from-a", "from-b"]);
+    assert!(matches!(a.add("from-b", SECRET), Err(StoreError::DuplicateLabel)));
+    assert!(a.remove("from-b").expect("remove"), "an entry added since is found");
+    assert!(!b.remove("from-b").expect("remove"), "an entry removed since is absent");
+    assert_eq!(Store::open(&store_path, &key_path).expect("reopen").list(), ["from-a"]);
+}
+
+#[test]
+fn a_change_waits_for_the_lock_and_gives_up_at_the_limit() {
+    let scratch = Scratch::new("store-lock");
+    let store_path = scratch.join("store.json");
+    let mut held = Some(lock(&store_path, || false).expect("a free lock"));
+    let mut pauses = 0;
+    let err = lock(&store_path, || {
+        pauses += 1;
+        pauses < 3
+    })
+    .expect_err("held to the limit");
+    assert_eq!((err.kind(), pauses), (ErrorKind::TimedOut, 3));
+    lock(&store_path, || held.take().is_some()).expect("taken once it is released");
+}
+
+/// What a stopped process with this process's id left behind is neither used nor overwritten.
+#[test]
+fn a_temporary_name_that_is_taken_is_skipped() {
+    let scratch = Scratch::new("store-temp");
+    let target = scratch.join("store.json");
+    let taken: Vec<PathBuf> =
+        (0..3).map(|i| sibling(&target, &format!("tmp-{}-{}", std::process::id(), TEMP_SEQ.load(Ordering::Relaxed) + i))).collect();
+    for path in &taken {
+        fs::write(path, "left behind").expect("write");
+    }
+    let temp = write_temp(&target, b"new").expect("write temp");
+    assert_eq!(fs::read(&temp).expect("read"), b"new");
+    for path in &taken {
+        assert_eq!(fs::read(path).expect("read"), b"left behind");
+    }
+}
+
+#[test]
+fn a_key_created_meanwhile_is_used_and_a_dangling_link_is_not_replaced() {
+    let scratch = Scratch::new("store-key-race");
+    let key_path = scratch.join("key");
+    write_key(&key_path, KEY_A);
+    let key = create_key_file(&key_path).expect("the key that is there");
+    let record = |key: &Key| enroll(key, "x", SECRET).expect("enroll").to_record(key).secret_tag;
+    assert_eq!(record(&key), record(&Key::from_bytes(KEY_A)));
+    assert_eq!(fs::read(&key_path).expect("read key"), KEY_A);
+    assert_eq!(names_in(&scratch), ["key"]);
+    #[cfg(unix)]
+    {
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(scratch.join("not-mounted"), &link).expect("symlink");
+        assert!(load_or_create_key(&link).is_err());
+        assert_eq!(names_in(&scratch), ["key", "link"]);
+        assert!(fs::symlink_metadata(&link).expect("metadata").is_symlink());
     }
 }
