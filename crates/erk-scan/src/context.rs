@@ -32,7 +32,7 @@
 
 use std::ops::Range;
 
-use crate::detect::{Detector, Hits};
+use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
 macro_rules! kinds {
@@ -362,6 +362,10 @@ struct KeyInfo {
     field: Vec<u8>,
 }
 
+/// The whole keys that are a password in a connection string.
+const DSN_PASSWORDS: &[&[u8]] = &[b"passwd", b"password", b"pwd"];
+/// The last word that is secret after one of [`KEY_QUALIFIERS`].
+const KEY_WORD: &str = "key";
 /// Last words that are secret by themselves.
 const SECRET_WORDS: &[&str] = &["passphrase", "passwd", "password", "secret", "token"];
 /// Last words that are secret after another word only: `DB_PASS`, `MYSQL_PWD` (`PWD` alone is the
@@ -437,13 +441,21 @@ fn mentions_secret(key: &[u8]) -> bool {
     [b"pass".as_slice(), b"pwd", b"secret", b"token", b"key"].iter().any(|n| key.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
 }
 
+/// The length of the shortest key whose value is a secret: one of the ways [`key_info`] reads one.
+fn shortest_secret_key() -> usize {
+    shortest(SECRET_WORDS)
+        .min(shortest(SECRET_SUFFIXES))
+        .min(shortest(SECRET_AFTER_A_WORD).saturating_add(1))
+        .min(shortest(KEY_QUALIFIERS).saturating_add(KEY_WORD.len()))
+}
+
 /// What `key` says about its value, or `None` when it is no key worth reading.
 fn key_info(key: &[u8]) -> Option<KeyInfo> {
     if key.len() > MAX_KEY || !mentions_secret(key) {
         return None;
     }
     let lower = key.to_ascii_lowercase();
-    let dsn_password = [b"password".as_slice(), b"passwd", b"pwd"].contains(&lower.as_slice());
+    let dsn_password = DSN_PASSWORDS.contains(&lower.as_slice());
     // A number at the end counts the key, it does not name it: `password2`, `db_password_2`.
     let mut words = words(key);
     while words.last().is_some_and(|w| w.bytes().all(|b| b.is_ascii_digit())) {
@@ -458,7 +470,7 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
         !(last == "token" && NOT_SECRET_TOKENS.contains(&prev))
     } else if SECRET_AFTER_A_WORD.contains(&last) {
         !prev.is_empty()
-    } else if last == "key" {
+    } else if last == KEY_WORD {
         KEY_QUALIFIERS.contains(&prev)
     } else {
         SECRET_SUFFIXES.iter().any(|s| last.len() > s.len() && last.ends_with(s))
@@ -468,7 +480,7 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
     // word decided nothing, the last run of letters and digits decides, in any case: `PassWord`,
     // `userPassWord`, `PassPhrase`. A last word that is itself a secret word (`maxToken`,
     // `nextPageToken`) was decided above.
-    let decided = SECRET_WORDS.contains(&last) || SECRET_AFTER_A_WORD.contains(&last) || last == "key";
+    let decided = SECRET_WORDS.contains(&last) || SECRET_AFTER_A_WORD.contains(&last) || last == KEY_WORD;
     let named = lower.iter().rposition(u8::is_ascii_alphabetic).map_or(0, |p| p.saturating_add(1));
     let run = lower.get(..named).unwrap_or_default().rsplit(|b| !b.is_ascii_alphanumeric()).next().unwrap_or_default();
     let run = std::str::from_utf8(run).unwrap_or_default();
@@ -515,6 +527,18 @@ impl Detector for Assignment {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         assignments(input, self.0, hits);
+    }
+
+    /// The key, the least [`assignment`] reads between it and the value, and a value of one byte.
+    fn shortest_text(&self) -> usize {
+        let (key, between) = match self.0 {
+            Syntax::Json => (shortest_secret_key(), b"\"\":".len()),
+            Syntax::Yaml => (shortest_secret_key(), b": ".len()),
+            Syntax::Env | Syntax::Generic => (shortest_secret_key(), b"=".len()),
+            // The key that marks the line may be the value of the password: `pwd=uid=`.
+            Syntax::Dsn => return shortest(DSN_PASSWORDS).saturating_add(shortest(DSN_KEYS)).saturating_add(b"==".len()),
+        };
+        key.saturating_add(between).saturating_add(1)
     }
 }
 
@@ -1534,6 +1558,10 @@ impl Detector for ConnectionString {
         urls(input, true, hits);
         assignments(input, Syntax::Dsn, hits);
     }
+
+    fn shortest_text(&self) -> usize {
+        Assignment(Syntax::Dsn).shortest_text().min(shortest_url(shortest(DB_SCHEMES)))
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1569,6 +1597,12 @@ const URL_STOP: &[u8] = b"\"'`<>\\";
 /// Bytes that start a URL's path, query or fragment.
 const PATH_START: &[u8] = b"/?#";
 
+/// The length of the shortest URL with a password: a scheme of `scheme` bytes, no user, a password of
+/// one byte and no host.
+fn shortest_url(scheme: usize) -> usize {
+    scheme.saturating_add(b"://".len()).saturating_add(b":".len()).saturating_add(1).saturating_add(b"@".len())
+}
+
 /// Finds the password of URLs with a password in their user info (`https://user:pass@host`).
 struct Url;
 
@@ -1579,6 +1613,10 @@ impl Detector for Url {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         urls(input, false, hits);
+    }
+
+    fn shortest_text(&self) -> usize {
+        shortest_url(1)
     }
 }
 
@@ -1673,6 +1711,14 @@ impl Detector for Header {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         headers(input, self.0, hits);
+    }
+
+    /// The name, a colon and a value of one byte, or a cookie with one.
+    fn shortest_text(&self) -> usize {
+        let name = HEADERS.iter().filter(|(_, kind)| *kind == self.0).map(|(name, _)| name.len()).min().unwrap_or(0);
+        let cookie = shortest(SESSION_COOKIE_ENDS).min(SESSION_COOKIE_PART.len()).saturating_add(b"=".len());
+        let value = if self.0 == HeaderKind::Cookie { cookie.saturating_add(1) } else { 1 };
+        name.saturating_add(b":".len()).saturating_add(value)
     }
 }
 
@@ -1790,11 +1836,16 @@ fn credentials(input: &[u8], region: Range<usize>) -> Option<Range<usize>> {
     accept(input, skip_blank(input, region.start.saturating_add(space))..region.end, Interp::Literal)
 }
 
-/// Cookie names that hold a session or a credential: with `sess` in them (`session`, `PHPSESSID`,
-/// `_gh_sess`), or ending in `sid`, `token`, `auth` or `jwt`.
+/// In the name of a session cookie: `session`, `PHPSESSID`, `_gh_sess`.
+const SESSION_COOKIE_PART: &[u8] = b"sess";
+/// At the end of the name of a cookie that holds a session or a credential.
+const SESSION_COOKIE_ENDS: &[&[u8]] = &[b"auth", b"jwt", b"sid", b"token"];
+
+/// Cookie names that hold a session or a credential: with [`SESSION_COOKIE_PART`] in them, or ending
+/// in one of [`SESSION_COOKIE_ENDS`], in any case.
 fn is_session_cookie(name: &[u8]) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.windows(4).any(|w| w == b"sess") || [b"sid".as_slice(), b"token", b"auth", b"jwt"].iter().any(|s| lower.ends_with(s))
+    lower.windows(SESSION_COOKIE_PART.len()).any(|w| w == SESSION_COOKIE_PART) || SESSION_COOKIE_ENDS.iter().any(|s| lower.ends_with(s))
 }
 
 /// Pushes the value of each session cookie in a `Cookie` or `Set-Cookie` value (`a=1; sid=…`).

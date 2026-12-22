@@ -220,7 +220,7 @@ impl Detector for Entropy {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         // No token is shorter than the smallest minimum, so a shorter word is skipped unread.
-        let shortest = self.thresholds.hex.min_len.min(self.thresholds.base64.min_len).min(self.thresholds.symbols.min_len);
+        let shortest = self.shortest_text();
         let mut word: Option<usize> = None;
         // The run of printable bytes the word is in, and how many hits there were when it started.
         let mut chunk: Option<(usize, usize)> = None;
@@ -274,6 +274,10 @@ impl Detector for Entropy {
         {
             self.chunk(input, start..input.len(), hits);
         }
+    }
+
+    fn shortest_text(&self) -> usize {
+        self.thresholds.hex.min_len.min(self.thresholds.base64.min_len).min(self.thresholds.symbols.min_len)
     }
 }
 

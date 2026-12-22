@@ -87,8 +87,9 @@ With `--json`, `scan` and `redact` print a summary on stdout instead of the plai
 - `count` is the number of findings. All strings are JSON-escaped.
 - `source` and `path` are names from the input, so a name that holds a secret is scanned and redacted
   in the report before it is cut to 4096 bytes (a cut name ends with `[erk:cut]` and the report adds
-  `"truncated":true`). The redacted diff itself keeps its headers and paths byte for byte, and the
-  plain-text hit lines print the path as is: only the JSON report scans names. A name no detector
+  `"truncated":true`). A `path` over 8192 bytes is `[erk:unscanned]`, in the plain hit lines too, and
+  the report adds `"truncated":true`. The redacted diff itself keeps its headers and paths byte for byte, and the
+  plain-text hit lines print any other path as is: only the JSON report scans names. A name no detector
   knows is not redacted.
 
 Exit codes for both commands and modes are `0` when nothing was found, `1` when at least one secret

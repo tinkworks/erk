@@ -15,7 +15,8 @@
 //! the line's content or a secret. All lines are parsed and scanned before any output is written.
 //!
 //! Each hit is reported with the source, file path (diff lines only), 1-based line and byte column,
-//! kind and placeholder; a known-secret hit also prints its label. Never a secret.
+//! kind and placeholder; a known-secret hit also prints its label. Never a secret. `[erk:unscanned]`
+//! stands for a file path that is too long ([`super::place::MAX_PATH`]).
 //!
 //! erk is a best effort, not a guarantee: a secret no detector knows passes through unseen.
 
@@ -27,6 +28,7 @@ use std::path::Path;
 use erk_scan::{DocFinding, Kind, Position, ReportDoc, ScanError, Scanner};
 
 use super::io::{read_input, scanner};
+use super::place::{FilePath, Place};
 
 /// Which line-oriented input format to process.
 #[derive(Clone, Copy, Debug)]
@@ -37,7 +39,7 @@ pub(crate) enum Mode {
 
 /// One structured-input hit: where it was and what the scanner reported, never the secret.
 pub(crate) struct Hit {
-    path: Option<String>,
+    path: Option<Place>,
     line: usize,
     column: usize,
     kind: Kind,
@@ -109,13 +111,6 @@ fn scan_line(scanner: &Scanner, content: &[u8]) -> Result<(Vec<u8>, Vec<LineHit>
     Ok((scan.redacted, hits))
 }
 
-/// A hit's own copy of the path of its file. Made for a hit and not for a line: a clean diff with a
-/// long path would take time in proportion to its lines times that path (#117).
-fn reported_path(path: &str) -> String {
-    super::work::add(path.len());
-    path.to_owned()
-}
-
 fn push_line_hits(
     hits: &mut Vec<Hit>,
     line_hits: Vec<LineHit>,
@@ -123,14 +118,16 @@ fn push_line_hits(
     source_label: &str,
     input_line: usize,
     report_line: usize,
-    path: Option<&str>,
+    path: Option<FilePath<'_>>,
 ) -> Result<(), String> {
     if hits.len().saturating_add(line_hits.len()) > max_hits {
         return Err(format!("erk: {source_label}: line {input_line}: detectors reported more than {max_hits} hits, over the scan limit"));
     }
     for hit in line_hits {
         hits.push(Hit {
-            path: path.map(reported_path),
+            // Made for a hit and not for a line: a clean diff with a long path would take time in
+            // proportion to its lines times that path (#117).
+            path: path.as_ref().map(Place::of),
             line: report_line,
             column: hit.column,
             kind: hit.kind,
@@ -401,7 +398,7 @@ fn process_diff(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome
             if line_hits.is_empty() {
                 redacted.extend_from_slice(chunk);
             } else {
-                push_line_hits(&mut hits, line_hits, max_hits, source_label, line, report_line, Some(path))?;
+                push_line_hits(&mut hits, line_hits, max_hits, source_label, line, report_line, Some(FilePath(path)))?;
                 redacted.extend_from_slice(content.get(..1).unwrap_or_default());
                 redacted.extend_from_slice(&redacted_line);
                 redacted.extend_from_slice(ending);
@@ -497,7 +494,7 @@ pub(crate) fn plain_report(source: Option<&str>, hits: &[Hit]) -> String {
     let mut out = String::new();
     for hit in hits {
         if let Some(path) = &hit.path {
-            let _ = write!(out, "{source_label}:{path}:{}:{} {} {}", hit.line, hit.column, hit.kind, hit.placeholder);
+            let _ = write!(out, "{source_label}:{}:{}:{} {} {}", path.as_str(), hit.line, hit.column, hit.kind, hit.placeholder);
         } else {
             let _ = write!(out, "{source_label}:{}:{} {} {}", hit.line, hit.column, hit.kind, hit.placeholder);
         }
@@ -521,10 +518,15 @@ pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner
             kind: hit.kind.to_string(),
             placeholder: hit.placeholder.clone(),
             label: hit.label.clone(),
-            position: Position::Cell { path: hit.path.clone(), line: hit.line as u64, column: hit.column as u64 },
+            position: Position::Cell {
+                path: hit.path.as_ref().map(|path| path.as_str().to_owned()),
+                line: hit.line as u64,
+                column: hit.column as u64,
+            },
         })
         .collect();
-    ReportDoc { source: source.map(str::to_owned), findings, truncated: false }.to_json_with(scanner)
+    let truncated = hits.iter().any(|hit| hit.path.as_ref().is_some_and(|path| !path.is_scanned()));
+    ReportDoc { source: source.map(str::to_owned), findings, truncated }.to_json_with(scanner)
 }
 
 #[cfg(test)]
@@ -544,7 +546,7 @@ mod tests {
             std::fs::write(&file, text).expect("write");
             let (outcome, copied) = work::of(|| process(Mode::Diff, Some(&file), None).expect("process"));
             assert_eq!(outcome.hits.len(), hits);
-            assert!(outcome.hits.iter().all(|hit| hit.path.as_deref() == Some(path.as_str())));
+            assert!(outcome.hits.iter().all(|hit| hit.path.as_ref().map(Place::as_str) == Some(path.as_str())));
             assert_eq!(copied, hits * path.len());
         }
     }
@@ -594,6 +596,11 @@ mod tests {
         ctx.set_new("b/src/app.txt".to_owned());
         assert_eq!(ctx.old_path(), Some("src/app.txt"));
         assert_eq!(ctx.new_path(), Some("src/app.txt"));
+
+        let mut in_a = FileCtx::default();
+        in_a.set_old("a/a/x".to_owned());
+        in_a.set_new("b/a/x".to_owned());
+        assert_eq!((in_a.old_path(), in_a.new_path()), (Some("a/x"), Some("a/x")));
 
         let mut plain = FileCtx::default();
         plain.set_old("src/old.txt".to_owned());

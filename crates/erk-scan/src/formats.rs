@@ -28,7 +28,7 @@
 
 use std::ops::Range;
 
-use crate::detect::{Detector, Hits};
+use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
 /// The characters a key's body is made of.
@@ -260,6 +260,10 @@ impl Detector for Fixed {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         self.0.find(input, hits);
     }
+
+    fn shortest_text(&self) -> usize {
+        shortest(self.0.prefixes).saturating_add(self.0.body.start)
+    }
 }
 
 macro_rules! formats {
@@ -380,6 +384,10 @@ impl Detector for Jwt {
             }
         }
     }
+
+    fn shortest_text(&self) -> usize {
+        const { JWT_MIN_HEADER + b".".len() + JWT_MIN_PAYLOAD + b".".len() + JWT_MIN_SIGNATURE }
+    }
 }
 
 /// A PEM private key: `-----BEGIN ... PRIVATE KEY-----`, its body and, when present, the
@@ -469,6 +477,10 @@ impl Detector for PrivateKeyBlock {
             }
         }
     }
+
+    fn shortest_text(&self) -> usize {
+        const { BEGIN.len() + PRIVATE_KEY.len() + DASHES.len() + b"\n".len() + KEY_MIN_BODY }
+    }
 }
 
 /// A GitLab personal access token: the classic `glpat-` plus 20 URL-safe bytes, or a routable token
@@ -542,6 +554,10 @@ impl Detector for GitlabPat {
                 at = end;
             }
         }
+    }
+
+    fn shortest_text(&self) -> usize {
+        const { GITLAB_PREFIX.len() + if GITLAB_CLASSIC_LEN < GITLAB_PAYLOAD_MIN { GITLAB_CLASSIC_LEN } else { GITLAB_PAYLOAD_MIN } }
     }
 }
 

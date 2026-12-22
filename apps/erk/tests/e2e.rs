@@ -1335,6 +1335,43 @@ fn a_report_of_an_over_long_field_or_path_is_cut_marked_and_read_back() {
     assert!(doc.truncated);
 }
 
+/// A path too long to scan is not in the report, not even in part: a secret in it could be cut. Its
+/// finding is reported and redacted, and the JSON report says that it is not complete.
+#[test]
+fn a_path_too_long_to_scan_is_reported_as_unscanned_and_its_finding_is_redacted() {
+    let token = structured_token("sC7");
+    let long = format!("{}{token}", "k ".repeat(50_000));
+    let transcript = format!("{{\"{long}\":\"value {token}\"}}\n");
+    let diff = format!("--- a/{long}\n+++ b/{long}\n@@ -0,0 +1 @@\n+value {token}\n");
+    for (mode, input, findings) in [("--transcript", &transcript, 2), ("--diff", &diff, 1)] {
+        let (code, out, err) = run_erk(&["scan", mode], input.as_bytes());
+        assert_eq!(code, Some(1), "{mode}: {}", String::from_utf8_lossy(&err));
+        let text = String::from_utf8_lossy(&out);
+        assert_eq!(text.lines().count(), findings, "{mode}: {text}");
+        assert!(text.lines().all(|line| line.contains(":[erk:unscanned]") && line.contains("[ERK:")), "{mode}: {text}");
+        let (code, out, _) = run_erk(&["scan", mode, "--json"], input.as_bytes());
+        assert_eq!(code, Some(1), "{mode}");
+        let doc = erk_scan::ReportDoc::parse(&out).expect("the CLI's own report is read");
+        assert_eq!((doc.findings.len(), doc.truncated), (findings, true), "{mode}");
+        assert!(!String::from_utf8_lossy(&out).contains("k k"), "{mode}: a part of the path");
+        let (code, out, _) = run_erk(&["redact", mode], input.as_bytes());
+        assert_eq!(code, Some(1), "{mode}");
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("value [ERK:") && !text.contains(&format!("value {token}")), "{mode}");
+    }
+}
+
+/// `a/` is taken off once: the directory is named `a`.
+#[test]
+fn a_diff_finding_in_a_directory_named_a_keeps_its_path() {
+    let token = structured_token("sC6");
+    let diff = format!("diff --git a/a/x b/a/x\n--- a/a/x\n+++ b/a/x\n@@ -1 +1 @@\n-old {token}\n+new {token}\n");
+    let (code, out, err) = run_erk(&["scan", "--diff"], diff.as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    let text = String::from_utf8_lossy(&out);
+    assert_eq!(text.lines().filter(|line| line.starts_with("-:a/x:1:5 ")).count(), 2, "{text}");
+}
+
 /// A secret in a name (a diff path, a transcript key, a file name) is redacted in the report too.
 #[test]
 fn a_secret_in_a_name_is_not_in_the_report() {

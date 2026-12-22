@@ -157,6 +157,11 @@ impl Matcher {
         self.entries.is_empty()
     }
 
+    /// The length of the shortest enrolled secret; with none enrolled, no text is long enough.
+    pub(super) fn shortest_secret(&self) -> usize {
+        self.entries.iter().map(|entry| entry.len).min().unwrap_or(usize::MAX)
+    }
+
     /// Finds every occurrence of an enrolled secret in `input`.
     ///
     /// Hits are sorted by `range.start` then `label`; overlapping hits are all returned. A filter
