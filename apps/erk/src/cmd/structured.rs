@@ -109,6 +109,13 @@ fn scan_line(scanner: &Scanner, content: &[u8]) -> Result<(Vec<u8>, Vec<LineHit>
     Ok((scan.redacted, hits))
 }
 
+/// A hit's own copy of the path of its file. Made for a hit and not for a line: a clean diff with a
+/// long path would take time in proportion to its lines times that path (#117).
+fn reported_path(path: &str) -> String {
+    super::work::add(path.len());
+    path.to_owned()
+}
+
 fn push_line_hits(
     hits: &mut Vec<Hit>,
     line_hits: Vec<LineHit>,
@@ -116,14 +123,14 @@ fn push_line_hits(
     source_label: &str,
     input_line: usize,
     report_line: usize,
-    path: Option<String>,
+    path: Option<&str>,
 ) -> Result<(), String> {
     if hits.len().saturating_add(line_hits.len()) > max_hits {
         return Err(format!("erk: {source_label}: line {input_line}: detectors reported more than {max_hits} hits, over the scan limit"));
     }
     for hit in line_hits {
         hits.push(Hit {
-            path: path.clone(),
+            path: path.map(reported_path),
             line: report_line,
             column: hit.column,
             kind: hit.kind,
@@ -351,7 +358,6 @@ fn process_diff(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome
             if path == "/dev/null" {
                 return Err(diff_error(source_label, line, "content line on /dev/null"));
             }
-            let path = path.to_owned();
             let h = hunk.as_mut().ok_or_else(|| diff_error(source_label, line, "hunk line count mismatch"))?;
             let report_line = match kind {
                 ContentKind::Context => {
@@ -523,7 +529,25 @@ pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner
 
 #[cfg(test)]
 mod tests {
+    use super::super::work;
     use super::*;
+
+    #[test]
+    fn issue_117_a_diff_copies_a_path_for_a_hit_and_not_for_a_line() {
+        let scratch = erk_testkit::Scratch::new("diff-path");
+        let file = scratch.path().join("change.diff");
+        let path = "d/".repeat(500);
+        let pat = format!("ghp_{}", "aB3".repeat(12));
+        for hits in [0, 3] {
+            let lines = "+a clean line\n".repeat(200) + &format!("+see {pat}\n").repeat(hits);
+            let text = format!("--- a/{path}\n+++ b/{path}\n@@ -0,0 +1,{} @@\n{lines}", 200 + hits);
+            std::fs::write(&file, text).expect("write");
+            let (outcome, copied) = work::of(|| process(Mode::Diff, Some(&file), None).expect("process"));
+            assert_eq!(outcome.hits.len(), hits);
+            assert!(outcome.hits.iter().all(|hit| hit.path.as_deref() == Some(path.as_str())));
+            assert_eq!(copied, hits * path.len());
+        }
+    }
 
     #[test]
     fn split_ending_keeps_lf_crlf_and_missing_newline() {

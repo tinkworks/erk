@@ -35,45 +35,37 @@ CI machine says so in its machine column.
 
 | Row | Measure | Value | Runs (range) | Date | Machine | Command |
 | --- | --- | --- | --- | --- | --- | --- |
-| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 5 runs; output verified against findings and no-secret check) | 191.6 MiB/s | 5 runs x 5 scans (186.3-192.5 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
-| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 5 runs; output SHA-256 equals whole-input scan) | 118.6 MiB/s | 5 runs x 5 scans (117.6-119.5 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
-| B5 | As B3, on 16 MiB of log lines (timestamps, UUIDs, paths, fields) | 139.0 MiB/s | 5 runs x 5 scans (120.0-140.2 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text log --mode whole --mib 16 --rounds 5` |
-| B6 | As B4, on the input of B5 | 84.8 MiB/s | 5 runs x 5 scans (83.9-85.2 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text log --mode stream --mib 16 --chunk 4096 --rounds 5` |
-| B7 | As B3, on 16 MiB of JSON Lines holding escaped code | 87.1 MiB/s | 5 runs x 5 scans (81.3-87.8 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text transcript --mode whole --mib 16 --rounds 5` |
-| B8 | As B4, on the input of B7 | 53.7 MiB/s | 5 runs x 5 scans (53.2-53.8 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text transcript --mode stream --mib 16 --chunk 4096 --rounds 5` |
-| B9 | As B3, on 16 MiB of diff hunks of code | 171.1 MiB/s | 5 runs x 5 scans (166.3-172.9 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text diff --mode whole --mib 16 --rounds 5` |
-| B10 | As B4, on the input of B9 | 102.7 MiB/s | 5 runs x 5 scans (102.3-103.7 MiB/s) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text diff --mode stream --mib 16 --chunk 4096 --rounds 5` |
-| B11 | `erk scan` of 8,000 findings, one per line (376,000 bytes), its report included | 23.1 ms | 10 runs (22.7-23.6 ms) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text keys --keys 8000 --write target/keys8000 && cargo build --release -p erk && hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/keys8000'` |
-| B12 | `erk scan` of 32,000 findings, one per line (1,504,000 bytes), its report included | 86.2 ms | 10 runs (84.9-88.3 ms) | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --text keys --keys 32000 --write target/keys32000 && cargo build --release -p erk && hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/keys32000'` |
+| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 5 runs; output verified against findings and no-secret check) | 9.3 MiB/s | 5 runs x 5 scans (9.3-9.3 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
+| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 5 runs; output SHA-256 equals whole-input scan) | 5.7 MiB/s | 5 runs x 5 scans (4.5-5.9 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
 
-Until 2026-12-21 the numbers were 9.3 (B3) and 5.7 MiB/s (B4), and `erk scan` read the input from its start
-for the line number of each finding, so B11's input took 1.3 s and B12's 20 s (#117). Streaming is slower than a
-whole-input scan because each full window of the carry is read with the text around it, so most bytes are read more than once.
+### Many findings
 
-### Where the time goes
-
-The time of a scan of B3's input with one detector alone; "Before" is the same benchmark on the scanner of commit
-d76800a. Since #122 one walk of the text serves every detector, so a detector alone still pays for all of it (about
-13 ms), and the numbers don't add up to a scan.
-
-| Row | Measure | Before | Value | Runs (range) | Date | Machine | Command |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| D1 | `high-entropy` alone | 183.4 ms | 58.2 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-| D2 | `connection-string-password` alone | 92.1 ms | 13.2 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-| D3 | `yaml-secret` (`env-secret`, `secret-assignment` and `json-secret` are within 1 ms of it) alone | 84.8 ms | 13.2 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-| D4 | `api-key-header` (`authorization-header` and `session-cookie` are within 1 ms of it) alone | 74.5 ms | 13.1 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-| D5 | `github-pat` (finds the 4 keys, so its text is scanned twice) alone | 24.3 ms | 26.2 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-| D6 | `openai-api-key` alone | 19.8 ms | 13.2 ms | median of 3 scans | 2026-12-21 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 3` |
-
-## Memory
-
-Each value is the process peak RSS from macOS `/usr/bin/time -l` `maximum resident set size`, reported in bytes by the tool and shown here in MiB where 1 MiB is 1,048,576 bytes. It includes the example harness and its buffers, not only the scanner.
+`erk scan FILE` as a process, its report included, on a text with a made-up provider key on every line. The time
+grows with the text and its findings. The machine ran other builds meanwhile (load average about 14 before and after, on 16 cores).
 
 | Row | Measure | Value | Runs (range) | Date | Machine | Command |
 | --- | --- | --- | --- | --- | --- | --- |
-| M1 | Peak RSS, whole-input scan, 16 MiB input with 4 provider keys; includes 16 MiB input buffer, redacted output and harness (median of 3 runs) | 34.56 MiB | 3 runs (34.55-34.58 MiB; 36,225,024-36,257,792 bytes) | 2026-12-21 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
-| M2 | Peak RSS, streaming scan, 16 MiB input fed in 4 KiB chunks; includes 16 MiB input, the whole-input reference scan used to verify output equality, and harness; scanner carry is bounded at 512 KiB (median of 3 runs) | 36.83 MiB | 3 runs (36.81-36.83 MiB; 38,600,704-38,617,088 bytes) | 2026-12-21 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
+| B5 | 1,000 findings, one per line (42,000 bytes) | 6.4 ms | 10 runs (6.3-6.6 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 1000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/findings'` |
+| B6 | 8,000 findings, one per line (336,000 bytes) | 36.4 ms | 10 runs (36.3-36.7 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 8000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/findings'` |
+| B7 | 32,000 findings, one per line (1,344,000 bytes) | 139.4 ms | 10 runs (139.0-139.7 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 32000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/findings'` |
+| B8 | 64,000 findings, one per line (2,688,000 bytes) | 278.6 ms | 10 runs (277.0-283.1 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 64000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/findings'` |
+| B9 | 8,000 findings, each after 900 bytes of words on its line (7,536,000 bytes) | 590.2 ms | 10 runs (587.9-595.4 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 8000 900 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan target/findings'` |
+| B10 | 2 findings in 10,244 bytes: an ordinary small file, start-up included | 2.8 ms | 2 x 400 runs, medians 2.82 and 2.74 ms (2.5-7.6 ms) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 2 5080 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 400 'target/release/erk scan target/findings'` |
+
+Before #117 `erk scan` read the text from its start for the line number of each finding. The same day and in the same
+way, commit d76800a took 1.17 s for the text of B6, 18.3 s for B7's and 26.3 s for B9's, and 2.7 to 2.8 ms for B10's.
+
+## Memory
+
+Each value is the process peak RSS from macOS `/usr/bin/time -l` `maximum resident set size`, reported in bytes by the tool and shown here in MiB where 1 MiB is 1,048,576 bytes. M1 to M3 include the example harness and its buffers, not only the scanner; M4 and M5 are of the whole `erk` process.
+
+| Row | Measure | Value | Runs (range) | Date | Machine | Command |
+| --- | --- | --- | --- | --- | --- | --- |
+| M1 | Peak RSS, whole-input scan, 16 MiB input with 4 provider keys; includes 16 MiB input buffer, redacted output and harness (median of 3 runs) | 33.91 MiB | 3 runs (33.91-33.92 MiB; 35,553,280-35,569,664 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
+| M2 | Peak RSS, streaming scan, 16 MiB input fed in 4 KiB chunks; includes 16 MiB input, the whole-input reference scan used to verify output equality, and harness; scanner carry is bounded at 512 KiB (median of 3 runs) | 36.23 MiB | 3 runs (36.19-36.67 MiB; 37,945,344-38,453,248 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
 | M3 | Peak RSS, known-secret matcher, 1,000 entries, 16 MiB clean text; includes 16 MiB input, matcher and harness (median of 3 runs) | 19.20 MiB | 3 runs (19.17-19.20 MiB; 20,103,168-20,135,936 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example known_matcher_bench -- --entries 1000 --mib 16 --secrets 0 --rounds 5` |
+| M4 | Peak RSS, `erk scan` of the text of B6, 8,000 findings (median of 3 runs) | 6.02 MiB | 3 runs (5.63-6.03 MiB; 5,898,240-6,324,224 bytes) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 8000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent /usr/bin/time -l target/release/erk scan target/findings` |
+| M5 | Peak RSS, `erk scan` of the text of B8, 64,000 findings (median of 3 runs) | 36.91 MiB | 3 runs (36.03-37.91 MiB; 37,781,504-39,747,584 bytes) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 64000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent /usr/bin/time -l target/release/erk scan target/findings` |
 
 ## Not yet measured
 

@@ -420,6 +420,45 @@ mod tests {
 
     const SECRET: &[u8] = b"hunter2-Zq9xV7pL3mK8wR";
 
+    /// What a scan looks at (`work.rs`) grows as the findings do, for each of these shapes: a step that
+    /// reads the text, or the rest of a line, again for each finding grows with their square (#117). The text
+    /// stays under `MAX_QUOTED`, the most a value or a header is read for, which would hide it.
+    #[test]
+    fn issue_117_the_bytes_a_scan_looks_at_grow_no_faster_than_the_findings() {
+        let token = |i: usize| format!("ghp_{i:0>18}{}", "aB3".repeat(6));
+        let value = |i: usize| format!("{i}xQ7");
+        let shapes: &[(&str, &dyn Fn(usize) -> String)] = &[
+            ("keys on lines", &|n| (0..n).map(|i| format!("token {}\n", token(i))).collect()),
+            ("keys on one line", &|n| (0..n).map(|i| format!("token {} ", token(i))).collect()),
+            ("glued keys", &|n| (0..n).map(token).collect()),
+            ("one key again and again", &|n| (0..n).map(|_| format!("{}\n", token(7))).collect()),
+            ("env", &|n| (0..n).map(|i| format!("A{i}_TOKEN={}\n", value(i))).collect()),
+            ("json", &|n| (0..n).map(|i| format!("{{\"password\": \"{}\"}},", value(i))).collect()),
+            ("json in json", &|n| (0..n).map(|i| format!("{{\\\"password\\\": \\\"{}\\\"}},", value(i))).collect()),
+            ("nested json", &|n| {
+                (0..n).map(|i| format!("{{\"password\": \"{}\", \"a\": ", value(i))).collect::<String>() + "1" + &"}".repeat(n)
+            }),
+            ("yaml", &|n| (0..n).map(|i| format!("- a: b\r\n  password: {}\r\n", value(i))).collect()),
+            ("connection strings", &|n| (0..n).map(|i| format!("host=db password={};", value(i))).collect()),
+            ("urls", &|n| (0..n).map(|i| format!("https://u:{}@h/ ", value(i))).collect()),
+            ("headers", &|n| (0..n).map(|i| format!("Authorization: Bearer {}\n", value(i))).collect()),
+            ("cookies", &|n| (0..n).map(|i| format!("Cookie: sid={}; b=1\n", value(i))).collect()),
+            ("cookies in one header", &|n| {
+                format!("Cookie: {}'{}", (0..n).map(|i| format!("sid={};", value(i))).collect::<String>(), "a".repeat(20 * n))
+            }),
+        ];
+        let scanner = Scanner::default();
+        for (name, shape) in shapes {
+            let work = |n: usize| {
+                let text = shape(n);
+                assert!(text.len() < crate::context::MAX_QUOTED, "{name}");
+                crate::work::of(|| assert_eq!(scanner.scan(text.as_bytes()).expect("scan").report.findings().len(), n, "{name}"))
+            };
+            let (few, many) = (work(100), work(800));
+            assert!(few > 0 && many <= few.saturating_mul(10), "{name}: {few} bytes for 100 findings, {many} for 800");
+        }
+    }
+
     #[test]
     fn the_report_never_contains_the_matched_text_or_any_part_of_it() {
         let input = [b"token=".as_slice(), SECRET, b" and again ", SECRET, b"\n"].concat();

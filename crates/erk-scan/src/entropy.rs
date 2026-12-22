@@ -62,7 +62,6 @@ use std::sync::Arc;
 
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
-use crate::literals::find_byte;
 use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
@@ -220,44 +219,12 @@ impl Detector for Entropy {
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        self.read(input, hits, short_runs_end);
-    }
-}
-
-/// Where to go on reading from `at`, just after a byte that ended a run (or at the start of the
-/// text): past every run shorter than `shortest`, the least bytes a token has, as no word of it and
-/// not the run as a whole can be a hit. So ordinary words cost one look at each byte.
-///
-/// Two short runs are not passed: one with a `\`, whose escape may take the blank after it into the
-/// run, and one that ends in `-----BEGIN`, which may start a PEM block.
-fn short_runs_end(input: &[u8], at: usize, shortest: usize) -> usize {
-    let mut start = at;
-    for (i, &b) in input.iter().enumerate().skip(at) {
-        if is_run_byte(b) {
-            // The run holds `shortest` bytes with this one.
-            if i.saturating_sub(start) >= shortest.saturating_sub(1) {
-                return start;
-            }
-        } else {
-            if b == b'\\' || input.get(start..i).is_some_and(|run| run.ends_with(b"-----BEGIN")) {
-                return start;
-            }
-            start = i.saturating_add(1);
-        }
-    }
-    start
-}
-
-impl Entropy {
-    /// Reads `input` word by word and run by run. `skip` says where to go on from a position between
-    /// runs (see [`short_runs_end`]); a test reads with one that passes nothing.
-    fn read(&self, input: &[u8], hits: &mut Hits, skip: impl Fn(&[u8], usize, usize) -> usize) {
         // No token is shorter than the smallest minimum, so a shorter word is skipped unread.
         let shortest = self.thresholds.hex.min_len.min(self.thresholds.base64.min_len).min(self.thresholds.symbols.min_len);
         let mut word: Option<usize> = None;
         // The run of printable bytes the word is in, and how many hits there were when it started.
         let mut chunk: Option<(usize, usize)> = None;
-        let mut at = skip(input, 0, shortest);
+        let mut at = 0;
         // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
         while let Some(&b) = input.get(at) {
             if word.is_none()
@@ -296,9 +263,6 @@ impl Entropy {
                 self.chunk(input, start..at, hits);
             }
             at = if b == b'\\' { escape_end(input, at) } else { at.saturating_add(1) };
-            if word.is_none() && chunk.is_none() {
-                at = skip(input, at, shortest);
-            }
         }
         if let Some(start) = word
             && input.len().saturating_sub(start) >= shortest
@@ -334,10 +298,6 @@ impl Entropy {
     /// ASCII, when quotes, brackets or `,;|` cut it into words: `x7(Kq!2@pL,9vZm4`.
     fn chunk(&self, input: &[u8], chunk: Range<usize>, hits: &mut Hits) {
         let bytes = input.get(chunk.clone()).unwrap_or_default();
-        // Most runs fail this, and a part of the run cannot pass it when the run does not.
-        if bytes.len() < self.thresholds.symbols.min_len || !mixed(bytes, Charset::Symbols) {
-            return;
-        }
         // A placeholder the scan could have written in the run would make redacting twice redact
         // more; one of another kind (`[ERK:hunter2]`) is text like any other (#112).
         if hits.placeholder_in(chunk.clone()) {
@@ -502,10 +462,6 @@ impl Entropy {
     /// `:`, the value only.
     fn symbols(&self, input: &[u8], part: Range<usize>, word: &Range<usize>, hits: &mut Hits) {
         let bytes = input.get(part.clone()).unwrap_or_default();
-        // Most parts fail this, and a value in the part cannot pass it when the part does not.
-        if bytes.len() < self.thresholds.symbols.min_len || !mixed(bytes, Charset::Symbols) {
-            return;
-        }
         let range = assignment_value(bytes).map_or(part.clone(), |at| part.start.saturating_add(at)..part.end);
         let bytes = input.get(range.clone()).unwrap_or_default();
         let trimmed = bytes.strip_suffix(b"==").or_else(|| bytes.strip_suffix(b"=")).unwrap_or(bytes);
@@ -580,48 +536,13 @@ enum Piece {
 /// Bytes that end a word: blanks, quotes, brackets, `,`, `;`, `|`, `\`, and anything that is not
 /// printable ASCII.
 fn is_word_byte(b: u8) -> bool {
-    CLASSES[usize::from(b)] & IN_WORD != 0
+    b.is_ascii_graphic()
+        && !matches!(b, b'"' | b'\'' | b'`' | b',' | b';' | b'|' | b'\\' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>')
 }
 
 fn is_base64(b: u8) -> bool {
-    CLASSES[usize::from(b)] & IN_BASE64 != 0
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')
 }
-
-/// True for a byte that neither ends a run of printable bytes nor starts an escape.
-fn is_run_byte(b: u8) -> bool {
-    CLASSES[usize::from(b)] & IN_RUN != 0
-}
-
-const IN_WORD: u8 = 1;
-const IN_BASE64: u8 = 2;
-const IN_RUN: u8 = 4;
-
-/// The classes of each byte, as bits: one look in place of a test for each range and symbol, for the
-/// questions asked of every byte.
-static CLASSES: [u8; 256] = {
-    let mut classes = [0u8; 256];
-    let mut b = 0u8;
-    loop {
-        let ends_word =
-            matches!(b, b'"' | b'\'' | b'`' | b',' | b';' | b'|' | b'\\' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>');
-        let mut class = 0;
-        if b.is_ascii_graphic() && !ends_word {
-            class |= IN_WORD;
-        }
-        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-') {
-            class |= IN_BASE64;
-        }
-        if b.is_ascii_graphic() && b != b'\\' {
-            class |= IN_RUN;
-        }
-        classes[b as usize] = class;
-        if b == u8::MAX {
-            break;
-        }
-        b = b.saturating_add(1);
-    }
-    classes
-};
 
 /// The symbols outside base64 that make a word a [`Charset::Symbols`] candidate (so does `=` that
 /// is not padding).
@@ -647,13 +568,9 @@ fn is_hex(bytes: &[u8]) -> bool {
 /// hex; a digit, a lower and an upper case letter for the others. Names (`getUserSettings`,
 /// `MAX_RETRY_COUNT`, `src/main/java`) lack one.
 fn mixed(bytes: &[u8], charset: Charset) -> bool {
-    // One pass with no early end: three short ones cost more on the words of ordinary text.
-    let (mut digit, mut lower, mut upper) = (false, false, false);
-    for b in bytes {
-        digit |= b.is_ascii_digit();
-        lower |= b.is_ascii_lowercase();
-        upper |= b.is_ascii_uppercase();
-    }
+    let digit = bytes.iter().any(u8::is_ascii_digit);
+    let lower = bytes.iter().any(u8::is_ascii_lowercase);
+    let upper = bytes.iter().any(u8::is_ascii_uppercase);
     match charset {
         Charset::Hex => digit && (lower || upper),
         Charset::Base64 | Charset::Symbols => digit && lower && upper,
@@ -662,6 +579,7 @@ fn mixed(bytes: &[u8], charset: Charset) -> bool {
 
 /// Shannon entropy of `bytes`, in bits per byte.
 fn shannon(bytes: &[u8]) -> f64 {
+    crate::work::add(bytes.len());
     let mut counts = [0u32; 256];
     for &b in bytes {
         let slot = &mut counts[usize::from(b)];
@@ -679,7 +597,9 @@ fn shannon(bytes: &[u8]) -> f64 {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let found = haystack.windows(needle.len()).position(|w| w == needle);
+    crate::work::add(found.unwrap_or(haystack.len()));
+    found
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -704,12 +624,8 @@ struct Url {
 fn next_url(input: &[u8], from: usize, end: usize) -> Option<Url> {
     let mut at = from;
     loop {
-        let colon = find_byte(input.get(..end)?, at, b':')?;
-        at = colon.saturating_add(1);
-        if input.get(at..end)?.get(..2) != Some(b"//") {
-            continue;
-        }
-        at = at.saturating_add(2);
+        let colon = at.saturating_add(find(input.get(at..end)?, b"://")?);
+        at = colon.saturating_add(3);
         let before = input.get(from..colon)?;
         let len = before
             .iter()
@@ -1170,7 +1086,7 @@ fn is_github_node_id(body: &[u8]) -> bool {
 /// A provider key prefix on its own (`pypi-AgEIcHlwaS5vcmc`), as in docs: a prefix with no body is
 /// no key.
 fn is_bare_prefix(body: &[u8]) -> bool {
-    crate::formats::is_prefix(body)
+    crate::formats::formats().iter().any(|format| format.prefixes.contains(&body))
 }
 
 /// A digest with a hash name and `-`, `:` or `=` as its prefix (`sha512-…`, `h1:…`).
@@ -1261,4 +1177,4 @@ fn is_mangled(bytes: &[u8]) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

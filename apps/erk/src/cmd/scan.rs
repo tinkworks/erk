@@ -91,19 +91,45 @@ fn run_inner(args: &Args) -> Result<u8, String> {
         out.push('\n');
         super::io::write_stdout(out.as_bytes())?;
     } else if !scan.report.is_empty() {
-        let source_label = source.as_deref().unwrap_or("-");
-        let mut out = String::new();
-        let mut lines = super::io::Lines::new(&input);
-        for finding in scan.report.findings() {
-            let (line, col) = lines.line_col(finding.range().start);
-            out.push_str(&format!("{source_label}:{line}:{col} {} {}", finding.kind(), finding.placeholder()));
-            if let Some(label) = finding.label() {
-                out.push_str(" label ");
-                out.push_str(label);
-            }
-            out.push('\n');
-        }
-        super::io::write_stdout(out.as_bytes())?;
+        super::io::write_stdout(plain_report(source.as_deref(), &input, &scan.report).as_bytes())?;
     }
     Ok(super::io::exit_code(&scan.report))
+}
+
+/// Plain report lines, one per finding: `source:line:col kind placeholder`, plus ` label <label>` for
+/// a known hit. The source is `-` for stdin. Never a secret.
+fn plain_report(source: Option<&str>, input: &[u8], report: &erk_scan::Report) -> String {
+    let source_label = source.unwrap_or("-");
+    let mut out = String::new();
+    let mut lines = super::io::Lines::new(input);
+    for finding in report.findings() {
+        let (line, col) = lines.line_col(finding.range().start);
+        out.push_str(&format!("{source_label}:{line}:{col} {} {}", finding.kind(), finding.placeholder()));
+        if let Some(label) = finding.label() {
+            out.push_str(" label ");
+            out.push_str(label);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::work;
+    use super::plain_report;
+
+    /// A line number read from the start of the text for each finding makes the bytes read grow with
+    /// the square of the findings; one that is not read through `Lines` at all counts none.
+    #[test]
+    fn issue_117_the_report_reads_the_text_once_whatever_the_number_of_findings() {
+        for (findings, ending) in [(1, "\n"), (50, "\n"), (800, "\n"), (800, " ")] {
+            let text: String = (0..findings).map(|i| format!("token ghp_{i:0>18}{}{ending}", "aB3".repeat(6))).collect();
+            let report = erk_scan::Scanner::default().scan(text.as_bytes()).expect("scan").report;
+            assert_eq!(report.findings().len(), findings);
+            let (out, read) = work::of(|| plain_report(None, text.as_bytes(), &report));
+            assert_eq!(out.lines().count(), findings);
+            assert_eq!(read, report.findings().last().expect("a finding").range().start);
+        }
+    }
 }

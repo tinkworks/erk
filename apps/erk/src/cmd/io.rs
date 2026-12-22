@@ -163,11 +163,11 @@ impl<'a> Lines<'a> {
         if offset < self.at {
             *self = Self::new(self.input);
         }
-        for (i, &b) in self.input.iter().enumerate().take(offset).skip(self.at) {
-            if b == b'\n' {
-                self.line = self.line.saturating_add(1);
-                self.start = i.saturating_add(1);
-            }
+        let unread = self.input.get(self.at..offset).unwrap_or_default();
+        super::work::add(unread.len());
+        for (i, _) in unread.iter().enumerate().filter(|&(_, &b)| b == b'\n') {
+            self.line = self.line.saturating_add(1);
+            self.start = self.at.saturating_add(i).saturating_add(1);
         }
         self.at = offset;
         (self.line, offset.saturating_sub(self.start).saturating_add(1))
@@ -196,13 +196,5 @@ mod tests {
                 assert_eq!(lines.line_col(offset), from_the_start(input, offset), "offset {offset}");
             }
         }
-    }
-    /// Reading the text from its start for each offset would read half a million bytes a million times.
-    #[test]
-    fn issue_117_every_offset_of_a_long_text_is_read_once() {
-        let input = b"a line of text\n".repeat(70_000);
-        let mut lines = Lines::new(&input);
-        let last = (0..input.len()).map(|offset| lines.line_col(offset)).last();
-        assert_eq!(last, Some((70_000, 15)));
     }
 }
