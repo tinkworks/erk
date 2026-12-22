@@ -142,19 +142,59 @@ pub(crate) fn json_summary(source: Option<&str>, report: &Report, scanner: &Scan
     ReportDoc::from_report(report, source).to_json_with(scanner)
 }
 
-/// The 1-based line and byte column of byte offset `start` in `input`.
-pub(crate) fn line_col(input: &[u8], start: usize) -> (usize, usize) {
-    let before = input.get(..start).unwrap_or_default();
-    let (mut line, mut last_newline) = (1usize, None);
-    for (i, &b) in before.iter().enumerate() {
-        if b == b'\n' {
-            line = line.saturating_add(1);
-            last_newline = Some(i);
+/// The 1-based line and byte column of byte offsets of one text, asked in rising order: each byte is
+/// read once, however many offsets there are (#117).
+pub(crate) struct Lines<'a> {
+    input: &'a [u8],
+    /// The bytes before this offset were read.
+    at: usize,
+    line: usize,
+    /// Where the line that holds `at` starts.
+    start: usize,
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn new(input: &'a [u8]) -> Self {
+        Self { input, at: 0, line: 1, start: 0 }
+    }
+
+    /// The line and column of `offset`. An offset before the last one asked is read from the start.
+    pub(crate) fn line_col(&mut self, offset: usize) -> (usize, usize) {
+        if offset < self.at {
+            *self = Self::new(self.input);
+        }
+        let unread = self.input.get(self.at..offset).unwrap_or_default();
+        super::work::add(unread.len());
+        for (i, _) in unread.iter().enumerate().filter(|&(_, &b)| b == b'\n') {
+            self.line = self.line.saturating_add(1);
+            self.start = self.at.saturating_add(i).saturating_add(1);
+        }
+        self.at = offset;
+        (self.line, offset.saturating_sub(self.start).saturating_add(1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Lines;
+
+    /// The line and column of `offset`, read from the start of the text.
+    fn from_the_start(input: &[u8], offset: usize) -> (usize, usize) {
+        let lines: Vec<&[u8]> = input[..offset].split(|&b| b == b'\n').collect();
+        (lines.len(), lines.last().map_or(0, |last| last.len()) + 1)
+    }
+
+    #[test]
+    fn lines_and_columns_are_those_read_from_the_start_in_any_order() {
+        let input = b"\nab\r\n\n\xc3\xa9 last";
+        let rising: Vec<usize> = (0..=input.len()).collect();
+        let every_third: Vec<usize> = rising.iter().copied().step_by(3).collect();
+        let falling: Vec<usize> = rising.iter().rev().copied().collect();
+        for offsets in [rising, every_third, falling, vec![4, 4, 5]] {
+            let mut lines = Lines::new(input);
+            for offset in offsets {
+                assert_eq!(lines.line_col(offset), from_the_start(input, offset), "offset {offset}");
+            }
         }
     }
-    let col = match last_newline {
-        Some(newline) => start.saturating_sub(newline),
-        None => start.saturating_add(1),
-    };
-    (line, col)
 }

@@ -153,7 +153,9 @@ fn mixed(body: &[u8]) -> bool {
 
 /// The length of the run of `class` bytes at `at`, counting at most `limit`.
 fn run_len(input: &[u8], at: usize, class: Class, limit: usize) -> usize {
-    input.get(at..).unwrap_or_default().iter().take(limit).take_while(|&&b| class.contains(b)).count()
+    let run = input.get(at..).unwrap_or_default().iter().take(limit).take_while(|&&b| class.contains(b)).count();
+    crate::work::add(run);
+    run
 }
 
 fn follows_word(input: &[u8], at: usize) -> bool {
@@ -238,6 +240,7 @@ fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
     let mut at = from;
     while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
         let start = at.saturating_add(offset);
+        crate::work::add(offset);
         if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
             return Some(start);
         }

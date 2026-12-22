@@ -88,6 +88,7 @@ mod report;
 mod report_doc;
 mod scan;
 mod stream;
+mod work;
 
 pub use classifier::{
     CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution, Verdict, classify_decision,

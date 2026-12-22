@@ -90,6 +90,7 @@ const MAX_BLANK: usize = 1024;
 const QUOTES: &[u8] = b"\"'`";
 
 fn get(input: &[u8], i: usize) -> Option<u8> {
+    crate::work::add(1);
     input.get(i).copied()
 }
 
@@ -113,6 +114,7 @@ fn is_line_end(b: u8) -> bool {
 /// The first position at or after `at` that does not satisfy `pred`.
 fn skip(input: &[u8], at: usize, pred: impl Fn(u8) -> bool) -> usize {
     let run = input.get(at..).unwrap_or_default().iter().take_while(|&&b| pred(b)).count();
+    crate::work::add(run);
     at.saturating_add(run)
 }
 
@@ -120,6 +122,7 @@ fn skip(input: &[u8], at: usize, pred: impl Fn(u8) -> bool) -> usize {
 fn skip_bounded(input: &[u8], at: usize, max: usize, pred: impl Fn(u8) -> bool) -> usize {
     let limit = at.saturating_add(max).min(input.len());
     let run = input.get(at..limit).unwrap_or_default().iter().take_while(|&&b| pred(b)).count();
+    crate::work::add(run);
     at.saturating_add(run)
 }
 
@@ -132,10 +135,9 @@ fn skip_blank(input: &[u8], at: usize) -> usize {
 fn line_end(input: &[u8], at: usize) -> usize {
     let limit = at.saturating_add(MAX_QUOTED).min(input.len());
     let Some(rest) = input.get(at..limit) else { return at };
-    match rest.iter().position(|&b| b == b'\n') {
-        Some(offset) => at.saturating_add(offset),
-        None => limit,
-    }
+    let len = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    crate::work::add(len);
+    at.saturating_add(len)
 }
 
 /// `range` without trailing blanks and `\r`.
@@ -1809,11 +1811,13 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
             continue;
         }
         let v = skip_blank(input, part.start.saturating_add(eq).saturating_add(1));
+        // Read no further than the cookie, or each of many would read those after it too (#117).
+        let cookie = input.get(..part.end).unwrap_or_default();
         let value = if get(input, v) == Some(b'"') {
             let inner = v.saturating_add(1);
-            inner..skip(input, inner, |b| b != b'"').min(part.end)
+            inner..skip(cookie, inner, |b| b != b'"').min(part.end)
         } else {
-            v..skip(input, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
+            v..skip(cookie, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
         };
         if let Some(range) = accept(input, value, Interp::Literal) {
             push_value(input, range, hits);

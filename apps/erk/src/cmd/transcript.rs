@@ -66,8 +66,8 @@ pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<O
         let text = std::str::from_utf8(content).map_err(|_| format!("erk: {source_label}: line {line}: invalid UTF-8"))?;
         let value: Value = serde_json::from_str(text).map_err(|_| format!("erk: {source_label}: line {line}: invalid JSON"))?;
         let before = hits.len();
-        let result =
-            process_value(&value, &scanner, line, "$", &mut hits).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
+        let result = process_value(&value, &scanner, line, &FieldPath::Root, &mut hits)
+            .map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
         if hits.len() > max_hits {
             return Err(format!("erk: {source_label}: line {line}: detectors reported more than {max_hits} hits, over the scan limit"));
         }
@@ -122,15 +122,49 @@ fn scan_text(text: &str, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>
     Ok((redacted, findings))
 }
 
-fn record_findings(findings: Vec<OwnedFinding>, line: usize, field: &str, hits: &mut Vec<Hit>) {
+/// Where a value is in its line. Written out only for a hit: a path per value would take time in
+/// proportion to the values times the length of the keys around them (#117).
+enum FieldPath<'a> {
+    Root,
+    Key(&'a FieldPath<'a>, &'a str),
+    Index(&'a FieldPath<'a>, usize),
+}
+
+impl std::fmt::Display for FieldPath<'_> {
+    /// Object keys joined by `.` and array indexes as `[i]`, `$` for the root alone.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Root => f.write_str("$"),
+            Self::Key(parent, key) if parent.is_dollar() => f.write_str(key),
+            Self::Key(parent, key) => write!(f, "{parent}.{key}"),
+            Self::Index(parent, index) if parent.is_dollar() => write!(f, "[{index}]"),
+            Self::Index(parent, index) => write!(f, "{parent}[{index}]"),
+        }
+    }
+}
+
+impl FieldPath<'_> {
+    /// Whether the path is written `$`, which what follows it replaces: the root, and a key `$` in it.
+    fn is_dollar(&self) -> bool {
+        match self {
+            Self::Root => true,
+            Self::Key(parent, key) => *key == "$" && parent.is_dollar(),
+            Self::Index(..) => false,
+        }
+    }
+}
+
+fn record_findings(findings: Vec<OwnedFinding>, line: usize, path: &FieldPath<'_>, hits: &mut Vec<Hit>) {
     for finding in findings {
-        hits.push(Hit { line, field: field.to_owned(), kind: finding.kind, placeholder: finding.placeholder, label: finding.label });
+        let field = path.to_string();
+        super::work::add(field.len());
+        hits.push(Hit { line, field, kind: finding.kind, placeholder: finding.placeholder, label: finding.label });
     }
 }
 
 /// Redacts one JSON value recursively: strings are scanned, object keys are scanned and made
 /// unique, arrays keep their order, and numbers, booleans and null pass through unchanged.
-fn process_value(value: &Value, scanner: &Scanner, line: usize, path: &str, hits: &mut Vec<Hit>) -> Result<Value, String> {
+fn process_value(value: &Value, scanner: &Scanner, line: usize, path: &FieldPath<'_>, hits: &mut Vec<Hit>) -> Result<Value, String> {
     Ok(match value {
         Value::String(text) => {
             let (redacted, findings) = scan_text(text, scanner)?;
@@ -140,8 +174,7 @@ fn process_value(value: &Value, scanner: &Scanner, line: usize, path: &str, hits
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                let child = array_child(path, index);
-                out.push(process_value(item, scanner, line, &child, hits)?);
+                out.push(process_value(item, scanner, line, &FieldPath::Index(path, index), hits)?);
             }
             Value::Array(out)
         }
@@ -154,27 +187,19 @@ fn process_object(
     map: &Map<String, Value>,
     scanner: &Scanner,
     line: usize,
-    path: &str,
+    path: &FieldPath<'_>,
     hits: &mut Vec<Hit>,
 ) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (key, value) in map {
         let (redacted_key, key_findings) = scan_text(key, scanner)?;
         let unique = unique_key(&out, redacted_key);
-        let field = object_child(path, &unique);
+        let field = FieldPath::Key(path, &unique);
         record_findings(key_findings, line, &field, hits);
         let redacted_value = process_value(value, scanner, line, &field, hits)?;
         out.insert(unique, redacted_value);
     }
     Ok(out)
-}
-
-fn object_child(parent: &str, key: &str) -> String {
-    if parent == "$" { key.to_owned() } else { format!("{parent}.{key}") }
-}
-
-fn array_child(parent: &str, index: usize) -> String {
-    if parent == "$" { format!("[{index}]") } else { format!("{parent}[{index}]") }
 }
 
 /// `key` unless `out` already has it: then `key#2`, `key#3`, ... so a redacted key never overwrites
@@ -235,10 +260,45 @@ mod tests {
 
     #[test]
     fn paths_join_keys_with_dots_and_indexes_with_brackets() {
-        assert_eq!(object_child("$", "message"), "message");
-        assert_eq!(object_child("message", "role"), "message.role");
-        assert_eq!(array_child("$", 0), "[0]");
-        assert_eq!(array_child("message.content", 2), "message.content[2]");
+        let message = FieldPath::Key(&FieldPath::Root, "message");
+        let content = FieldPath::Key(&message, "content");
+        assert_eq!(FieldPath::Root.to_string(), "$");
+        assert_eq!(message.to_string(), "message");
+        assert_eq!(content.to_string(), "message.content");
+        assert_eq!(FieldPath::Index(&FieldPath::Root, 0).to_string(), "[0]");
+        assert_eq!(FieldPath::Key(&FieldPath::Index(&content, 2), "text").to_string(), "message.content[2].text");
+    }
+
+    /// As when a path was made by adding to its parent's text: `$` at the start is dropped, whether it
+    /// is the root or a key.
+    #[test]
+    fn a_leading_dollar_key_is_written_only_when_nothing_follows_it() {
+        let dollar = FieldPath::Key(&FieldPath::Root, "$");
+        assert_eq!(dollar.to_string(), "$");
+        assert_eq!(FieldPath::Key(&dollar, "a").to_string(), "a");
+        assert_eq!(FieldPath::Index(&dollar, 1).to_string(), "[1]");
+        assert_eq!(FieldPath::Key(&FieldPath::Key(&dollar, "$"), "a").to_string(), "a");
+        assert_eq!(FieldPath::Key(&FieldPath::Key(&FieldPath::Root, "a"), "$").to_string(), "a.$");
+        assert_eq!(FieldPath::Key(&FieldPath::Key(&FieldPath::Index(&dollar, 1), "$"), "a").to_string(), "[1].$.a");
+    }
+
+    #[test]
+    fn issue_117_a_path_is_written_for_a_hit_and_not_for_a_value() {
+        let key = "long name ".repeat(100);
+        let pat = format!("ghp_{}", "aB3".repeat(12));
+        for secrets in [0, 3] {
+            let mut items = vec![Value::String("clean".to_owned()); 200];
+            items.extend(vec![Value::String(pat.clone()); secrets]);
+            let mut map = Map::new();
+            map.insert(key.clone(), Value::Array(items));
+            let mut hits = Vec::new();
+            let (_, written) = super::super::work::of(|| {
+                process_value(&Value::Object(map), &Scanner::default(), 1, &FieldPath::Root, &mut hits).expect("process")
+            });
+            let want: Vec<String> = (200..200 + secrets).map(|index| format!("{key}[{index}]")).collect();
+            assert_eq!(hits.iter().map(|hit| hit.field.clone()).collect::<Vec<_>>(), want);
+            assert_eq!(written, want.iter().map(String::len).sum::<usize>());
+        }
     }
 
     #[test]
@@ -270,7 +330,7 @@ mod tests {
         map.insert(placeholder.clone(), Value::String("literal".to_owned()));
         map.insert(value, Value::String("secret-value".to_owned()));
         let mut hits = Vec::new();
-        let out = process_object(&map, &scanner, 1, "$", &mut hits).expect("process object");
+        let out = process_object(&map, &scanner, 1, &FieldPath::Root, &mut hits).expect("process object");
         assert_eq!(out.len(), 2);
         assert_eq!(out.get(&placeholder), Some(&Value::String("literal".to_owned())));
         assert_eq!(out.get(&format!("{placeholder}#2")), Some(&Value::String("secret-value".to_owned())));

@@ -579,6 +579,7 @@ fn mixed(bytes: &[u8], charset: Charset) -> bool {
 
 /// Shannon entropy of `bytes`, in bits per byte.
 fn shannon(bytes: &[u8]) -> f64 {
+    crate::work::add(bytes.len());
     let mut counts = [0u32; 256];
     for &b in bytes {
         let slot = &mut counts[usize::from(b)];
@@ -596,7 +597,9 @@ fn shannon(bytes: &[u8]) -> f64 {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
+    let found = haystack.windows(needle.len()).position(|w| w == needle);
+    crate::work::add(found.unwrap_or(haystack.len()));
+    found
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
