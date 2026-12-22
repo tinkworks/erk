@@ -168,7 +168,8 @@ string is replaced by the placeholders of what was found in it, and the hit is r
 string's field path. A string that still holds an escape after 4 levels cannot be judged: like an
 invalid line, it fails the run with exit `2`, nothing on stdout and a message naming only the input
 path and line number. A string with no backslash is scanned once, as before; one with escapes is
-scanned once more for each level below it, twice when the string itself had a hit (timings: [B13-B17](docs/benchmarks.md#nested-json-in-transcripts)).
+scanned once more for each level below it, once more again for a level with `\u` escapes for ASCII
+characters, and twice as often when the string itself had a hit (timings: [B13-B17](docs/benchmarks.md#nested-json-in-transcripts)).
 
 `redact` writes clean lines and blank lines back byte-for-byte, and
 re-serializes a line with a hit as compact valid JSON with its original line ending (a trailing

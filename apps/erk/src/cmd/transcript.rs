@@ -105,6 +105,8 @@ struct OwnedFinding {
     kind: Kind,
     placeholder: String,
     label: Option<String>,
+    /// Whether the text it covers holds a backslash.
+    escaped: bool,
 }
 
 /// Scans a decoded string, then the JSON it holds (#135): each level below it ([`nested`]) is
@@ -118,6 +120,9 @@ fn scan_text(text: &str, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>
     let below = scan_below(text, scanner)?;
     let mut seen: HashSet<String> = findings.iter().map(|finding| finding.placeholder.clone()).collect();
     let mut whole = below.iter().any(|finding| !seen.contains(&finding.placeholder));
+    // A hit that covers a part of an escape changes how the text after it decodes, so a copy of a secret
+    // found below may no longer be recognized in the redacted string.
+    whole |= !below.is_empty() && findings.iter().any(|finding| finding.escaped);
     let below_redacted = if findings.is_empty() { Vec::new() } else { scan_below(&redacted, scanner)? };
     whole |= !below_redacted.is_empty();
     if !whole {
@@ -144,6 +149,10 @@ fn scan_below(text: &str, scanner: &Scanner) -> Result<Vec<OwnedFinding>, String
     let mut found = Vec::new();
     let mut level = Cow::Borrowed(text);
     for _ in 0..nested::MAX_DEPTH {
+        if let Some(quoted) = nested::next_level_quoted(&level) {
+            super::work::add(quoted.len());
+            found.extend(scan_level(&quoted, scanner)?.1);
+        }
         let Some(next) = nested::next_level(&level) else { return Ok(found) };
         super::work::add(next.len());
         found.extend(scan_level(&next, scanner)?.1);
@@ -166,6 +175,7 @@ fn scan_level(text: &str, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding
             kind: finding.kind(),
             placeholder: finding.placeholder().as_str().to_owned(),
             label: finding.label().map(str::to_owned),
+            escaped: text.as_bytes().get(finding.range()).is_none_or(|found| found.contains(&b'\\')),
         })
         .collect();
     if scan.report.is_empty() {
@@ -511,6 +521,36 @@ mod tests {
         .check();
     }
 
+    /// A secret that is in the string twice, as it is and in JSON two levels down, leaves with both: the hit
+    /// on the escaped copy covers only the escapes before it (#135).
+    #[test]
+    fn issue_135_a_second_copy_deeper_down_is_redacted() {
+        let scanner = Scanner::default();
+        let made_up = format!("Zq{}", "x7Lm".repeat(4));
+        let plain = format!("password = \"{made_up}\"\n");
+        let held = serde_json::json!({ (plain.as_str()): 1 }).to_string();
+        let text = format!("{}\n{plain}", serde_json::json!({ "output": held }));
+        let (redacted, findings) = scan_text(&text, &scanner).expect("scan");
+        assert!(!findings.is_empty());
+        assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{redacted}");
+    }
+
+    /// A name written with an escape is read next to its value, at depths 1 to 3 (#135).
+    #[test]
+    fn issue_135_a_value_after_an_escaped_name_is_found() {
+        let scanner = Scanner::default();
+        let made_up = format!("Zq{}", "x7Lm".repeat(4));
+        for (name, escaped) in [("password", "pass\\u0077ord"), ("DB_PASSWORD", "DB\\u005fPASSWORD"), ("X-Api-Key", "X-Api\\u002dKey")] {
+            let mut text = serde_json::json!({ (name): made_up }).to_string().replace(name, escaped);
+            for depth in 1..=3 {
+                let (redacted, findings) = scan_text(&text, &scanner).expect("scan");
+                assert_eq!(findings.len(), 1, "{name} at depth {depth}");
+                assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{name} at depth {depth}");
+                text = serde_json::json!({ "output": text }).to_string();
+            }
+        }
+    }
+
     /// Text escaped once more than the levels scanned is not passed as clean: its line fails.
     #[test]
     fn issue_135_a_string_escaped_too_deep_fails_its_line() {
@@ -543,7 +583,7 @@ mod tests {
             (format!("{}x", "\\".repeat(mib - 1)), false),
         ] {
             let (result, decoded) = super::super::work::of(|| scan_text(&text, &scanner).map(|(_, findings)| findings.len()));
-            assert!(decoded <= nested::MAX_DEPTH * text.len(), "{decoded} bytes decoded for {}", text.len());
+            assert!(decoded <= 2 * nested::MAX_DEPTH * text.len(), "{decoded} bytes decoded for {}", text.len());
             assert_eq!(result.is_ok(), judged, "{:?}", result.map_err(|_| ()));
         }
     }

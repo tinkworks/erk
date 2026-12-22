@@ -9,7 +9,7 @@
 //! as it is. No JSON parse is needed, so text that is not JSON, or JSON cut short, still decodes.
 //!
 //! A level is never longer than the text it is made from (a quote becomes one byte, an escape
-//! decodes to fewer bytes than it takes), so [`MAX_DEPTH`] levels cost at most that many times the
+//! decodes to fewer bytes than it takes), so [`MAX_DEPTH`] levels, each read once or twice, cost at most twice that many times the
 //! text, in time and in memory, whatever its bytes.
 
 #![deny(clippy::arithmetic_side_effects)]
@@ -23,21 +23,42 @@ pub(crate) const MAX_DEPTH: usize = 4;
 /// The next level of `text`, or `None` when it has no JSON escape, so that decoding would only
 /// turn quotes into line breaks around pieces the text's own scan has already read.
 pub(crate) fn next_level(text: &str) -> Option<String> {
+    decode(text, true).filter(|level| level.decoded).map(|level| level.text)
+}
+
+/// The next level of `text` with its quotes kept, or `None` when no `\u` escape in it stands for an
+/// ASCII character. [`next_level`] puts a name and its value on lines of their own; a name that is
+/// readable only once it is decoded (`"pass\u0077ord":"..."`) has to be read next to its value.
+pub(crate) fn next_level_quoted(text: &str) -> Option<String> {
+    decode(text, false).filter(|level| level.ascii).map(|level| level.text)
+}
+
+/// A decoded text, whether an escape in it was decoded, and whether one was `\u` for ASCII.
+struct Level {
+    text: String,
+    decoded: bool,
+    ascii: bool,
+}
+
+/// Decodes every escape of `text`, and turns each unescaped quote into a line break when `cut`.
+/// `None` when it has no backslash.
+fn decode(text: &str, cut: bool) -> Option<Level> {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'\\') {
         return None;
     }
     let mut out = String::with_capacity(text.len());
-    let mut decoded = false;
+    let (mut decoded, mut ascii) = (false, false);
     let mut at = 0;
     let mut run = 0;
     // `run..at` is text copied as it is; it is flushed before anything decoded is written.
     while let Some(&byte) = bytes.get(at) {
         let (replacement, taken): (Option<char>, usize) = match byte {
-            b'"' => (Some('\n'), 1),
+            b'"' if cut => (Some('\n'), 1),
             b'\\' => match escape(bytes, at) {
                 Some((ch, taken)) => {
                     decoded = true;
+                    ascii |= taken > 2 && ch.is_ascii();
                     (Some(ch), taken)
                 }
                 None => (None, 1),
@@ -52,7 +73,7 @@ pub(crate) fn next_level(text: &str) -> Option<String> {
         at = at.saturating_add(taken);
     }
     out.push_str(&text[run..]);
-    decoded.then_some(out)
+    Some(Level { text: out, decoded, ascii })
 }
 
 /// The character the JSON escape at `bytes[at]` (a backslash) stands for and how many bytes it
