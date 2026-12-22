@@ -414,12 +414,12 @@ mod tests {
     /// A secret made up here, the kind it is found as, and a text holding it: a YAML password, a
     /// token, a quoted env password (#135). None is a real secret; each is built at run time.
     fn planted(case: usize) -> (&'static str, String, String) {
-        let password = format!("Zq{}", "x7Lm".repeat(4));
-        let token = format!("ghp_{}", "aB3".repeat(12));
+        let made_up = format!("Zq{}", "x7Lm".repeat(4));
+        let pat = format!("ghp_{}", "aB3".repeat(12));
         match case {
-            0 => ("yaml-secret", password.clone(), format!("config:\n  db:\n    password: {password}\n")),
-            1 => ("github-pat", token.clone(), format!("token {token}\n")),
-            _ => ("env-secret", password.clone(), format!("export DB_PASSWORD=\"{password}\"\n")),
+            0 => ("yaml-secret", made_up.clone(), format!("config:\n  db:\n    password: {made_up}\n")),
+            1 => ("github-pat", pat.clone(), format!("token {pat}\n")),
+            _ => ("env-secret", made_up.clone(), format!("export DB_PASSWORD=\"{made_up}\"\n")),
         }
     }
 
