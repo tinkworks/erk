@@ -113,7 +113,8 @@ Re-exported from the crate root:
   Result<Scan, ScanError>` scans as `scan` does and also finds what the name gives away: the whole
   value, or its credentials when the name is a header's. `Field::of(key, sibling)` is the field `key`
   of an object, where `sibling` gives the string of another member, for `name`/`value` pairs;
-  `Field::named(name)` knows the name only; `field.element()` is an element of the list the value is;
+  `field.member(key, sibling)` is the same for an object that is itself the value of `field`, so the
+  `value` in `"cookie": {"value": "…"}` is read as a cookie; `Field::named(name)` knows the name only; `field.element()` is an element of the list the value is;
   `field.reads_number(text)` says whether a number is to be scanned as its text; `Field::NONE` is a
   value with no name, and `scan_field` with it is `scan`. Scanning parsed values with `scan` alone
   misses a secret that only its name gives away.

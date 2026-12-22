@@ -256,8 +256,11 @@ and a hit is a `json-secret`, or the header's kind:
   in it included. Such a list holds words as often as secrets: messages (`"password": ["is too
   short"]`), names (`"secrets": ["DB_PASSWORD"]`), pieces of text (`"tokens": ["the", "cat"]`). So a
   string counts only with at least 6 bytes, a digit and no blank; one that is a secret without a digit
-  is missed. Numbers in a list are no hit. The list of a header (`"Set-Cookie": ["…"]`) is read as the
-  header's values.
+  is missed. Numbers in a list are no hit. In text, a string that starts 64 KiB or more after the `[` is
+  not read; in parsed JSON every string is.
+- **A header whose value is a list or an object** (`"Set-Cookie": ["…"]`, `"cookie": {"value": "…"}`, a
+  list of such objects): its strings, and the `value` member of each object, are read as the header's
+  values.
 - **A `value` member beside a `name` or `key` member** (`{"name": "DB_PASSWORD", "value": "…"}`, also
   with capitals), when it is a string. In text, `value` may follow with up to 1,024 bytes of strings,
   numbers and words between, or come right before the name; in parsed JSON it may be anywhere in the
@@ -266,7 +269,8 @@ and a hit is a `json-secret`, or the header's kind:
   --transcript` and `erk hook` use it, so a secret by its name is found there as in the JSON text.
 
 A number under a secret name is a hit, but under a name that ends in `token` only from 6 digits up:
-`"token": 1234` and `"progressToken": 3` are counts. In a text scan a redacted number leaves a
+`"token": 1234` and `"progressToken": 3` are counts, and so is any number with a sign, a fraction or
+an exponent. In a text scan a redacted number leaves a
 placeholder without quotes, so the text is no longer JSON; `--transcript` and `hook` write a string.
 `--log` and `--diff` read each line alone, so a name and a value on two lines are not joined there.
 

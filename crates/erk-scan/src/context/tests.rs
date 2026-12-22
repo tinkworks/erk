@@ -1419,6 +1419,37 @@ fn a_header_with_a_list_or_a_value_member_is_read() {
     check(r#"{"X-Api-Key": 1234, "n": 1}"#, r#"{"X-Api-Key": [ERK:api-key-header], "n": 1}"#, &[API]);
 }
 
+/// Headers as `CloudFront` writes them: an object, or a list of objects, that holds the value.
+#[test]
+fn a_header_with_an_object_that_holds_its_value_is_read() {
+    let cookie = r#"{"value":"a=1; sid=abc123","n":1}"#;
+    let redacted = r#"{"value":"a=1; sid=[ERK:session-cookie]","n":1}"#;
+    check(&format!(r#"{{"cookie":{cookie},"x":1}}"#), &format!(r#"{{"cookie":{redacted},"x":1}}"#), &[COOKIE]);
+    check(
+        &format!(r#"{{"set-cookie": [{cookie}, {cookie}]}}"#),
+        &format!(r#"{{"set-cookie": [{redacted}, {redacted}]}}"#),
+        &[COOKIE, COOKIE],
+    );
+    check(
+        r#""{\"authorization\":{\"value\":\"Bearer abc123def\"}}""#,
+        r#""{\"authorization\":{\"value\":\"Bearer [ERK:authorization-header]\"}}""#,
+        &[AUTH],
+    );
+    let field = Field::named("cookie").member("value", |_| None);
+    check_field(field, "sid=abc123", "sid=[ERK:session-cookie]", &[COOKIE]);
+    assert_eq!(Field::named("cookie").member("note", |_| None), Field::NONE);
+    assert_eq!(Field::named("password").member("value", |_| None), Field::NONE);
+}
+
+/// The escaped quotes around a cookie stay, so the text is still JSON and no part of the cookie is left.
+#[test]
+fn a_quoted_cookie_in_json_text_is_redacted_whole() {
+    let r = "[ERK:session-cookie]";
+    check(r#"{"Cookie":"sid=\"abc123\"; a=b"}"#, &format!(r#"{{"Cookie":"sid=\"{r}\"; a=b"}}"#), &[COOKIE]);
+    check(r#"{"Set-Cookie":["sid=\"abc123\""]}"#, &format!(r#"{{"Set-Cookie":["sid=\"{r}\""]}}"#), &[COOKIE]);
+    check(r#""{\"Cookie\":\"sid=\\\"abc123\\\"\"}""#, &format!(r#""{{\"Cookie\":\"sid=\\\"{r}\\\"\"}}""#), &[COOKIE]);
+}
+
 /// A count or a position is no token; a one-time code of six digits is, and any number is a password.
 #[test]
 fn a_short_number_under_a_token_name_is_a_count() {
@@ -1542,6 +1573,13 @@ fn adversarial_lists_and_members_scan_in_linear_time() {
         r#""token":["token","#,
         r#""tokens":[[["#,
         r#""cookie":["cookie","#,
+        r#""cookie":{{'"#,
+        r#"\"cookie\":{{'"#,
+        r#"\"password\":{{'"#,
+        r#"\"password\":1{{'"#,
+        r#""cookie":{"#,
+        r#""cookie":[{"value":"","#,
+        r#""cookie":{"value":"sid=\\"#,
         r#""name":"token","#,
         r#"'x\',"name":"token","#,
         r#""value":"","name":"token","#,

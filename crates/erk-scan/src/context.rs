@@ -817,9 +817,8 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         let v = skip_blank(input, after);
         if input.get(v..v.saturating_add(2)) != Some(b"\\\"") {
             // Only a number: an escaped quote around the name does not make sure the rest is JSON.
-            let number = v..generic_end(input, v);
-            let hit = input.get(number.clone()).is_some_and(|value| is_number(value) && !(info.token && is_count(value)));
-            return Some(Found::one(Syntax::Json, hit.then_some(number), after));
+            let number = number_at(input, v).filter(|number| !(info.token && input.get(number.clone()).is_some_and(is_count)));
+            return Some(Found::one(Syntax::Json, number, after));
         }
         let (value, resume) = escaped_quoted_value(input, v.saturating_add(2));
         return Some(Found::one(Syntax::Json, value, resume));
@@ -1842,8 +1841,8 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             // `"Authorization": ["Bearer …"]`, `{"name": "Authorization", "value": "Bearer …"}`. What
             // follows is still read for other headers.
             // Escaped quotes are read here too, plain ones below.
-            let values = match list_after(input, end, quote) {
-                Some(open) => Some(list_strings(input, open, quote)),
+            let values = match container_after(input, end, quote) {
+                Some(open) => Some(header_values(input, open, quote)),
                 None => escaped_member(input, end, quote).or_else(|| paired_value(input, start..end, quote)).map(|value| vec![value]),
             };
             if let Some(values) = values {
@@ -1879,12 +1878,13 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             }
             // In JSON an object, a number or `null` is not the rest of the line.
             Some(b'{' | b'[') if quoted_name && !starts_template(input, v) => continue,
-            Some(_) if quoted_name && ends_member(input, generic_end(input, v)) => {
-                let end = generic_end(input, v);
-                (v..end, end, end.saturating_sub(v) >= MAX_QUOTED)
-            }
             _ => {
-                let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
+                let mut end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
+                // No further than that, though a template may go on: the scan resumes there.
+                let member = generic_end(input.get(..end).unwrap_or_default(), v);
+                if quoted_name && member > v && ends_member(input, member) {
+                    end = member;
+                }
                 let capped = end.saturating_sub(v) >= MAX_QUOTED;
                 (trim_end(input, v..end), end, capped)
             }
@@ -1964,12 +1964,18 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
         let v = skip_blank(input, part.start.saturating_add(eq).saturating_add(1));
         // Read no further than the cookie, or each of many would read those after it too (#117).
         let cookie = input.get(..part.end).unwrap_or_default();
-        let value = if get(input, v) == Some(b'"') {
-            let inner = v.saturating_add(1);
-            inner..skip(cookie, inner, |b| b != b'"').min(part.end)
-        } else {
-            v..skip(cookie, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
-        };
+        // In JSON text the quotes of a quoted cookie are escaped (`sid=\"…\"`): the backslashes before a
+        // quote belong to it, not to the value.
+        let quote = skip(cookie, v, |b| b == b'\\');
+        let quoted = get(cookie, quote) == Some(b'"');
+        let start = if quoted { quote.saturating_add(1) } else { v };
+        let mut stop = skip(cookie, start, |b| b != b'"' && (quoted || !b.is_ascii_whitespace())).min(part.end);
+        if get(cookie, stop) == Some(b'"') {
+            while stop > start && before(cookie, stop) == Some(b'\\') {
+                stop = stop.saturating_sub(1);
+            }
+        }
+        let value = start..stop;
         if let Some(range) = accept(input, value, Interp::Literal) {
             push_value(input, range, hits);
         }
@@ -1979,7 +1985,9 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
 mod field;
 
 pub use field::Field;
-use field::{Quote, escaped_member, is_count, is_listed_secret, is_number, list_after, list_strings, paired_value};
+use field::{
+    Quote, container_after, escaped_member, header_values, is_count, is_listed_secret, list_after, list_strings, number_at, paired_value,
+};
 
 #[cfg(test)]
 mod tests;

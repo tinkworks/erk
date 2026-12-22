@@ -200,15 +200,20 @@ fn redact_value(value: &Value, field: Field, scanner: &Scanner, summary: &mut Su
             }
             Value::Array(out)
         }
-        Value::Object(map) => Value::Object(redact_map(map, scanner, summary)?),
+        Value::Object(map) => Value::Object(redact_map(map, field, scanner, summary)?),
         other => other.clone(),
     })
 }
 
-fn redact_map(map: &Map<String, Value>, scanner: &Scanner, summary: &mut Summary) -> Result<Map<String, Value>, HookJsonError> {
+fn redact_map(
+    map: &Map<String, Value>,
+    parent: Field,
+    scanner: &Scanner,
+    summary: &mut Summary,
+) -> Result<Map<String, Value>, HookJsonError> {
     let mut out = Map::new();
     for (key, value) in map {
-        let field = Field::of(key, |member| map.get(member).and_then(Value::as_str));
+        let field = parent.member(key, |member| map.get(member).and_then(Value::as_str));
         let redacted_key = redact_string(key, Field::NONE, scanner, summary)?;
         let redacted_value = redact_value(value, field, scanner, summary)?;
         let unique = unique_key(&out, redacted_key);

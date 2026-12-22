@@ -285,13 +285,14 @@ fn process_value(
             }
             Value::Array(out)
         }
-        Value::Object(map) => Value::Object(process_object(map, scanner, line, path, hits)?),
+        Value::Object(map) => Value::Object(process_object(map, field, scanner, line, path, hits)?),
         other => other.clone(),
     })
 }
 
 fn process_object(
     map: &Map<String, Value>,
+    parent: Field,
     scanner: &Scanner,
     line: usize,
     path: &FieldPath<'_>,
@@ -301,7 +302,7 @@ fn process_object(
     for (key, value) in map {
         let (redacted_key, key_findings) = scan_text(key, Field::NONE, scanner)?;
         let unique = unique_key(&out, redacted_key);
-        let field = Field::of(key, |member| map.get(member).and_then(Value::as_str));
+        let field = parent.member(key, |member| map.get(member).and_then(Value::as_str));
         let below = FieldPath::Key(path, &unique);
         record_findings(key_findings, line, &below, scanner.limits().max_hits, hits)?;
         let redacted_value = process_value(value, field, scanner, line, &below, hits)?;
@@ -796,7 +797,7 @@ mod tests {
         map.insert(placeholder.clone(), Value::String("literal".to_owned()));
         map.insert(value, Value::String("secret-value".to_owned()));
         let mut hits = Vec::new();
-        let out = process_object(&map, &scanner, 1, &FieldPath::Root, &mut hits).expect("process object");
+        let out = process_object(&map, Field::NONE, &scanner, 1, &FieldPath::Root, &mut hits).expect("process object");
         assert_eq!(out.len(), 2);
         assert_eq!(out.get(&placeholder), Some(&Value::String("literal".to_owned())));
         assert_eq!(out.get(&format!("{placeholder}#2")), Some(&Value::String("secret-value".to_owned())));

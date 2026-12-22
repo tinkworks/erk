@@ -10,8 +10,8 @@
 use std::ops::Range;
 
 use super::{
-    HeaderKind, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, generic_end, get, header_kind, is_key_byte,
-    key_info, line_end, quoted, skip_bounded, trim_end,
+    HeaderKind, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, get, header_kind, is_key_byte, key_info,
+    line_end, quoted, skip_bounded, trim_end,
 };
 
 /// Members whose string names the value beside it.
@@ -64,6 +64,23 @@ impl Field {
             .map_or(own, |field| Self { beside: true, ..field })
     }
 
+    /// The field `key` of the object this field's value is: [`Self::of`], and a member `value` that no
+    /// `name` or `key` beside it names is the header's when this field is a header (`"cookie": {"value": "…"}`).
+    #[must_use]
+    pub fn member<'a>(self, key: &str, sibling: impl Fn(&str) -> Option<&'a str>) -> Self {
+        let own = Self::of(key, sibling);
+        if own == Self::NONE && VALUE_MEMBERS.contains(&key) {
+            Self { header: self.header, beside: true, ..Self::NONE }.or_none()
+        } else {
+            own
+        }
+    }
+
+    /// [`Self::NONE`] when nothing but `beside` is set.
+    fn or_none(self) -> Self {
+        if self.header.is_some() { self } else { Self::NONE }
+    }
+
     /// The field called `name`.
     pub fn named(name: &str) -> Self {
         let name = name.as_bytes();
@@ -103,9 +120,17 @@ impl Field {
 }
 
 /// A JSON number.
-pub(super) fn is_number(value: &[u8]) -> bool {
+fn is_number(value: &[u8]) -> bool {
     value.first().is_some_and(|&b| b.is_ascii_digit() || b == b'-')
         && std::str::from_utf8(value).is_ok_and(|number| number.parse::<f64>().is_ok())
+}
+
+/// The JSON number at `at`, if one is there and ends there. It reads no byte past the number, as the scan
+/// resumes before it.
+pub(super) fn number_at(input: &[u8], at: usize) -> Option<Range<usize>> {
+    let end = skip_bounded(input, at, MAX_QUOTED, |b| b.is_ascii_digit() || b"+-.eE".contains(&b));
+    let ends = get(input, end).is_none_or(|b| b.is_ascii_whitespace() || b",}]\\\"".contains(&b));
+    (ends && end.saturating_sub(at) < MAX_QUOTED && input.get(at..end).is_some_and(is_number)).then_some(at..end)
 }
 
 /// A number that counts or measures rather than being a token: any but a run of
@@ -276,7 +301,7 @@ pub(super) fn escaped_member(input: &[u8], end: usize, quote: Quote) -> Option<R
     let value = quote.past(input, end.saturating_add(quote.len()), b':')?;
     match quote.string(input, value) {
         Some((inner, _, _)) => (inner.len() < MAX_QUOTED).then_some(inner),
-        None => Some(value..generic_end(input, value)).filter(|number| input.get(number.clone()).is_some_and(is_number)),
+        None => number_at(input, value),
     }
 }
 
@@ -284,6 +309,77 @@ pub(super) fn escaped_member(input: &[u8], end: usize, quote: Quote) -> Option<R
 pub(super) fn list_after(input: &[u8], end: usize, quote: Quote) -> Option<usize> {
     let value = quote.past(input, end.saturating_add(quote.len()), b':')?;
     (get(input, value) == Some(b'[')).then_some(value)
+}
+
+/// The `[` or `{` of the list or object that is the value of the quoted header name whose word ends at `end`.
+pub(super) fn container_after(input: &[u8], end: usize, quote: Quote) -> Option<usize> {
+    let value = quote.past(input, end.saturating_add(quote.len()), b':')?;
+    (matches!(get(input, value), Some(b'[' | b'{')) && !super::starts_template(input, value)).then_some(value)
+}
+
+/// The values of a header whose list or object is at `open`: the strings of the list, and the string of
+/// the [`VALUE_MEMBERS`] member of the object or of each object in the list, unless a [`NAME_MEMBERS`]
+/// member of that object names it. Bounded as [`list_strings`] is; a list or an object in an object ends it.
+pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Range<usize>> {
+    let limit = open.saturating_add(MAX_QUOTED);
+    let mut values = Vec::new();
+    let mut lists = 0usize;
+    // In an object: its value member so far, and whether a member beside it names that.
+    let mut object: Option<(Option<Range<usize>>, bool)> = None;
+    let mut at = open;
+    loop {
+        at = quote.skip_space(input, at);
+        if at >= limit {
+            break;
+        }
+        if let Some((inner, end, closed)) = quote.string(input, at) {
+            at = quote.skip_space(input, end);
+            let Some((value, named)) = object.as_mut() else {
+                if inner.len() < MAX_QUOTED {
+                    values.push(inner);
+                }
+                if !closed || !matches!(get(input, at), Some(b',' | b']')) {
+                    break;
+                }
+                continue;
+            };
+            let Some(member) = quote.past(input, at, b':').filter(|_| closed) else { break };
+            let is_in = |names: &[&str]| names.iter().any(|name| input.get(inner.clone()) == Some(name.as_bytes()));
+            if let Some((string, end, closed)) = quote.string(input, member) {
+                if is_in(VALUE_MEMBERS) && string.len() < MAX_QUOTED {
+                    *value = Some(string);
+                } else if is_in(NAME_MEMBERS) {
+                    let name = input.get(string).and_then(|name| std::str::from_utf8(name).ok());
+                    *named |= name.is_some_and(|name| Field::named(name) != Field::NONE);
+                }
+                at = end;
+                if !closed {
+                    break;
+                }
+            } else {
+                at = skip_bounded(input, member, MAX_BETWEEN, is_key_byte);
+                if at == member {
+                    break;
+                }
+            }
+            continue;
+        }
+        match (get(input, at), object.is_some()) {
+            (Some(b'['), false) => lists = lists.saturating_add(1),
+            (Some(b']'), false) => lists = lists.saturating_sub(1),
+            (Some(b'{'), false) => object = Some((None, false)),
+            (Some(b'}'), true) => values.extend(object.take().and_then(|(value, named)| value.filter(|_| !named))),
+            (Some(b','), _) => {}
+            (Some(b), false) if is_key_byte(b) => {}
+            _ => break,
+        }
+        at = at.saturating_add(1);
+        if lists == 0 && object.is_none() {
+            break;
+        }
+    }
+    values.extend(object.and_then(|(value, named)| value.filter(|_| !named)));
+    values
 }
 
 /// The strings of the list whose `[` is at `open`, those of the lists in it included, up to an object
