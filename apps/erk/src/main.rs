@@ -45,7 +45,8 @@ enum Command {
     /// Redact FILE (or stdin) and write the redacted text to stdout.
     ///
     /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
-    /// JSON (string values and object keys), clean lines are written back byte-for-byte, hit lines
+    /// JSON (string values and object keys, and JSON a string holds, up to 4 levels below it; a
+    /// string escaped deeper fails closed), clean lines are written back byte-for-byte, hit lines
     /// are re-serialized as compact valid JSON, and the hit report (line and field path, never the
     /// secret) goes to stderr; `--json` prints the summary instead. With `--diff`, a unified diff's
     /// hunk content lines are scanned while headers, paths, prefixes and line endings stay intact,
@@ -65,7 +66,8 @@ enum Command {
     /// Scan FILE (or stdin) and report each secret found, without printing the text.
     ///
     /// With `--transcript`, FILE is JSON Lines (a Claude Code transcript): each line is scanned as
-    /// JSON (string values and object keys) and each hit is reported by line and field path;
+    /// JSON (string values and object keys, and JSON a string holds, up to 4 levels below it; a
+    /// string escaped deeper fails closed) and each hit is reported by line and field path;
     /// `--json` prints the summary with `line` and `field`. With `--diff`, a unified diff is
     /// parsed and hits are reported by file path, line and column (the new side for context and
     /// added lines, the old side for deleted lines); with `--log`, each line is scanned

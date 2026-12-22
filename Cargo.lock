@@ -101,6 +101,7 @@ dependencies = [
  "erk-testkit",
  "erk-tot",
  "serde_json",
+ "tear-pbt",
  "tokio",
 ]
 

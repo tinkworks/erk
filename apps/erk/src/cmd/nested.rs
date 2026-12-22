@@ -1,0 +1,184 @@
+//! Text escaped inside a transcript string: JSON held in a string, such as a tool's result (#135).
+//!
+//! A transcript string is scanned as decoded, but text it holds as JSON is still escaped once more
+//! for each level it is nested at: `\n` for a line break, `\"` for a quote, `\u0061` for a letter.
+//! A detector reading that text misses what it would find in the decoded form. [`next_level`] makes
+//! the next level of a text: every unescaped `"` becomes a line break, so the pieces between the
+//! quotes are lines of their own, and every JSON escape is decoded. A clipped piece (cut before its
+//! closing quote, or in an escape) is decoded as far as it goes; what is not a whole escape is kept
+//! as it is. No JSON parse is needed, so text that is not JSON, or JSON cut short, still decodes.
+//!
+//! A level is never longer than the text it is made from (a quote becomes one byte, an escape
+//! decodes to fewer bytes than it takes), so [`MAX_DEPTH`] levels cost at most that many times the
+//! text, in time and in memory, whatever its bytes.
+
+#![deny(clippy::arithmetic_side_effects)]
+
+/// How many levels below a transcript string are decoded and scanned. A text that still holds an
+/// escape at this level is too deep to be judged (see [`next_level`]). One more than the depth of
+/// JSON judged in full: the text JSON nested 3 deep holds may have backslashes of its own (a Windows
+/// path, `\n` in code), which read as one more level.
+pub(crate) const MAX_DEPTH: usize = 4;
+
+/// The next level of `text`, or `None` when it has no JSON escape, so that decoding would only
+/// turn quotes into line breaks around pieces the text's own scan has already read.
+pub(crate) fn next_level(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut decoded = false;
+    let mut at = 0;
+    let mut run = 0;
+    // `run..at` is text copied as it is; it is flushed before anything decoded is written.
+    while let Some(&byte) = bytes.get(at) {
+        let (replacement, taken): (Option<char>, usize) = match byte {
+            b'"' => (Some('\n'), 1),
+            b'\\' => match escape(bytes, at) {
+                Some((ch, taken)) => {
+                    decoded = true;
+                    (Some(ch), taken)
+                }
+                None => (None, 1),
+            },
+            _ => (None, 1),
+        };
+        if let Some(ch) = replacement {
+            out.push_str(&text[run..at]);
+            out.push(ch);
+            run = at.saturating_add(taken);
+        }
+        at = at.saturating_add(taken);
+    }
+    out.push_str(&text[run..]);
+    decoded.then_some(out)
+}
+
+/// The character the JSON escape at `bytes[at]` (a backslash) stands for and how many bytes it
+/// takes, or `None` when it is not a whole, valid escape: a stray backslash, an unknown letter, a
+/// `\u` cut short or not hex, or half of a surrogate pair.
+fn escape(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let simple = match *bytes.get(at.checked_add(1)?)? {
+        b'"' => '"',
+        b'\\' => '\\',
+        b'/' => '/',
+        b'b' => '\u{8}',
+        b'f' => '\u{c}',
+        b'n' => '\n',
+        b'r' => '\r',
+        b't' => '\t',
+        b'u' => return unicode(bytes, at),
+        _ => return None,
+    };
+    Some((simple, 2))
+}
+
+/// `\uXXXX`, or a surrogate pair `\uD8XX\uDCXX`, at `bytes[at]`.
+fn unicode(bytes: &[u8], at: usize) -> Option<(char, usize)> {
+    let unit = hex4(bytes, at.checked_add(2)?)?;
+    if let Some(ch) = char::from_u32(unit) {
+        return Some((ch, 6));
+    }
+    // A high surrogate needs a low one right after it.
+    if !(0xD800..0xDC00).contains(&unit) || bytes.get(at.checked_add(6)?..at.checked_add(8)?)? != b"\\u" {
+        return None;
+    }
+    let low = hex4(bytes, at.checked_add(8)?)?;
+    if !(0xDC00..0xE000).contains(&low) {
+        return None;
+    }
+    let code = 0x10000u32.checked_add((unit.checked_sub(0xD800)? << 10) | low.checked_sub(0xDC00)?)?;
+    Some((char::from_u32(code)?, 12))
+}
+
+/// The four hex digits at `bytes[at..]` as a number.
+fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
+    let digits = bytes.get(at..at.checked_add(4)?)?;
+    digits.iter().try_fold(0u32, |acc, &digit| Some((acc << 4) | char::from(digit).to_digit(16)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_without_an_escape_has_no_next_level() {
+        assert_eq!(next_level(""), None);
+        assert_eq!(next_level("plain text"), None);
+        assert_eq!(next_level(r#"{"quotes":"only"}"#), None);
+        assert_eq!(next_level(r"C:\Users\x and a stray \ at the end \"), None);
+        assert_eq!(next_level(r"\u12 \uzzzz \ud800 alone, \udc00 too, \ud800\uzz"), None);
+    }
+
+    #[test]
+    fn quotes_cut_the_pieces_and_escapes_are_decoded() {
+        assert_eq!(next_level(r#"{"out":"a\nb"}"#).as_deref(), Some("{\nout\n:\na\nb\n}"));
+        assert_eq!(next_level(r#"x=\"y\" \\ \/ \b\f\r\t"#).as_deref(), Some("x=\"y\" \\ / \u{8}\u{c}\r\t"));
+        assert_eq!(next_level(r"\u0061\u00e9\u20ac \ud83d\ude00").as_deref(), Some("aé€ 😀"));
+        assert_eq!(next_level(r"é\n€").as_deref(), Some("é\n€"), "text around an escape is copied whole");
+    }
+
+    /// A piece cut short keeps what it can decode; a cut escape stays as it is.
+    #[test]
+    fn a_clipped_text_decodes_as_far_as_it_goes() {
+        assert_eq!(next_level(r#"{"out":"line\nnext\u00"#).as_deref(), Some("{\nout\n:\nline\nnext\\u00"));
+        assert_eq!(next_level(r"a\nb\").as_deref(), Some("a\nb\\"));
+        assert_eq!(next_level(r"a\nb\ud83d").as_deref(), Some("a\nb\\ud83d"));
+    }
+
+    /// Each level is at most as long as its text, and a run of backslashes halves at every level.
+    #[test]
+    fn a_hostile_text_shrinks_at_every_level() {
+        let backslashes = "\\".repeat(1 << 20);
+        let one = next_level(&backslashes).expect("decodes");
+        assert_eq!(one.len(), 1 << 19);
+        assert_eq!(next_level(&"\\\"".repeat(1 << 19)).map(|level| level.len()), Some(1 << 19));
+        assert_eq!(next_level(&"\"".repeat(1 << 20)), None);
+        assert_eq!(next_level(&"\\u0041".repeat(1 << 17)).map(|level| level.len()), Some(1 << 17));
+    }
+
+    mod props {
+        use super::*;
+        use tear_pbt::prelude::*;
+        use tear_pbt::property;
+
+        /// Text made mostly of what the decoder reads: quotes, backslashes, escape letters, hex digits.
+        fn text_gen() -> Gen<String> {
+            let piece = gens::constant_from(["\"", "\\", "u", "n", "d83d", "de00", "0041", "é", "x"]);
+            gens::vec(piece, 0..=40).map(|pieces: Vec<&str>| pieces.concat())
+        }
+
+        /// Any text: no panic, and a level only when an escape was decoded, which makes it shorter
+        /// than its text.
+        #[test]
+        fn a_level_is_never_longer_than_its_text() {
+            property(text_gen(), |cx, text: String| {
+                let level = next_level(&text);
+                if let Some(level) = &level {
+                    cx.collect("decoded");
+                    prop_assert!(level.len() < text.len());
+                }
+            })
+            .cover("decoded", 10.0)
+            .check();
+        }
+
+        /// A string JSON-encoded and decoded again is itself, with no quote in it: the decoder
+        /// agrees with `serde_json` on every escape it writes, with `\u` forced.
+        #[test]
+        fn a_json_string_decodes_to_itself() {
+            property(text_gen(), |_cx, text: String| {
+                let encoded = serde_json::to_string(&text).expect("encode");
+                let inner = &encoded[1..encoded.len() - 1];
+                let ascii: String =
+                    inner.chars().map(|ch| if ch.is_ascii() { ch.to_string() } else { format!("\\u{:04x}", u32::from(ch)) }).collect();
+                for form in [inner, &ascii] {
+                    let decoded = next_level(form).unwrap_or_else(|| form.to_owned());
+                    prop_assert_eq!(&decoded, &text);
+                }
+            })
+            .check();
+        }
+    }
+}
