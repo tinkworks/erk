@@ -124,7 +124,8 @@ The store is I/O and lives outside `erk-scan` (#9). The pure computation of tags
 A JSON document with `version` and an `entries` array sorted by label holds them; timestamps are
 not stored. Loading validates the version, label, hex lengths, unique labels and that the
 unmasked `L` is in 16..=4096; a malformed row is an error that never quotes the input. The store
-is written atomically (temporary file in the same directory, mode 0600, then rename). `add` takes
+is written atomically (temporary file in the same directory, mode 0600, then rename), by one process
+at a time (a lock on `.known.json.lock`), and once for all the values of one `known add`. `add` takes
 a secret, hashes it and drops it; `remove` takes a label; `list` returns labels only, never
 secrets (and need not show lengths). The store bytes hold no secret or part of one.
 

@@ -270,15 +270,20 @@ I/O only, with no async runtime. The design and threat model are in
 [erk-store README](../crates/erk-store/README.md).
 
 - **`Store::open(store_path, key_path) -> Result<Store, StoreError>`**: loads the key file if
-  present, otherwise creates it with 32 random bytes from the OS RNG and `create_new` so an
-  existing key is never overwritten (Unix: key file mode 0600, an existing key with any group or
+  present, otherwise creates it with 32 random bytes from the OS RNG, whole or not at all, and never
+  overwrites an existing key (Unix: key file mode 0600, an existing key with any group or
   other permission bit is refused; a parent directory erk creates is mode 0700; Windows changes no
   ACL, which is a known limitation). It then loads the store JSON if present: version 1, every
   record validated, labels unique and sorted. A missing store file is an empty store, written on
   the first `add` or `remove`.
 - **`Store::add(&mut self, label, secret) -> Result<(), StoreError>`**: enrolls a secret under a
   unique label (1 to 64 printable UTF-8 bytes, no control characters) and a 16 to 4096 byte
-  secret; a duplicate label fails. It persists atomically and drops the secret bytes.
+  secret; a duplicate label fails. It replaces the file in one step and drops the secret bytes.
+- **`Store::add_all(&mut self, secrets) -> Result<(), StoreError>`**: the same for many
+  `(label, secret)` pairs with one save; if one is refused, none is added. Every change waits up to 30
+  seconds for a lock (the empty file `.<store name>.lock` beside the store, which stays there) and
+  starts from what the file holds then, so changes made at the same time are all kept.
+- **`Store::saves(&self) -> u64`**: how many times this `Store` has written its file.
 - **`Store::remove(&mut self, label) -> Result<bool, StoreError>`**: `true` if an entry was
   removed and persisted, `false` when the label was absent (file untouched).
 - **`Store::list(&self) -> Vec<&str>`**: sorted labels only, never secrets or lengths.
