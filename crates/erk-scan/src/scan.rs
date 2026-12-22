@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use crate::classifier::{Classifier, DecisionPolicy};
+use crate::context::Field;
 use crate::detect::{Detector, Hits, builtin, builtin_with_classifier};
 use crate::digest::{DigestKey, digest};
 use crate::error::{Limits, ScanError};
@@ -110,13 +111,33 @@ impl Scanner {
     /// joins the hits so far, and the scan returns the output of the first pass that finds nothing
     /// new. Each pass is linear, and there are at most [`MAX_PASSES`].
     pub fn scan(&self, input: &[u8]) -> Result<Scan, ScanError> {
+        self.scan_as(input, None)
+    }
+
+    /// Scans `value` as [`Self::scan`] does, knowing it is the whole value of `field` in a parsed
+    /// document. A text scan reads `"password": "…"` with the name next to the value; a caller that took
+    /// the document apart has them separately, and this finds what the name gives away: the whole value,
+    /// or its credentials when the name is a header's. With [`Field::NONE`] it is [`Self::scan`].
+    pub fn scan_field(&self, field: Field, value: &[u8]) -> Result<Scan, ScanError> {
+        // Most values are no secret by their name: those take the shorter way of any text. One with a hit
+        // is read again with its name, as its redacted form may be a secret by it.
+        if !field.names_secret(value) {
+            let scan = self.scan(value)?;
+            if field == Field::NONE || scan.report.is_empty() {
+                return Ok(scan);
+            }
+        }
+        self.scan_as(value, Some(field))
+    }
+
+    fn scan_as(&self, input: &[u8], field: Option<Field>) -> Result<Scan, ScanError> {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
-        if input.len() < self.shortest {
+        if input.len() < field.map_or(self.shortest, |_| 1) {
             return Ok(Scan { redacted: input.to_vec(), report: Report::default() });
         }
-        let mut hits = self.detect(input, 0)?;
+        let mut hits = self.detect(input, field, 0)?;
         let mut passes: usize = 1;
         loop {
             let merged = merge(hits.clone());
@@ -132,7 +153,7 @@ impl Scanner {
                 return Err(ScanError::Unsettled { passes });
             }
             passes = passes.saturating_add(1);
-            let found = self.detect(&redacted, hits.len())?;
+            let found = self.detect(&redacted, field, hits.len())?;
             if found.is_empty() {
                 return Ok(Scan { redacted, report: Report::new(findings) });
             }
@@ -147,14 +168,15 @@ impl Scanner {
     /// no secret; one of any other kind (`[ERK:key-<hex>]`) is read like any other text, since a key
     /// fits in its kind. The hits are ranges of `text`, widened to whole characters and to whole
     /// opaque placeholders.
-    fn detect(&self, text: &[u8], earlier: usize) -> Result<Vec<Hit>, ScanError> {
+    fn detect(&self, text: &[u8], field: Option<Field>, earlier: usize) -> Result<Vec<Hit>, ScanError> {
         let mut kinds: Vec<&[u8]> = self.detectors.iter().map(|(_, d)| d.kind().name().as_bytes()).collect();
         kinds.sort_unstable();
         let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
-        let pass = std::sync::Arc::new(crate::detect::Pass::default());
-        for (_, detector) in self.detectors.iter().filter(|(shortest, _)| text.len() >= *shortest) {
+        let pass = std::sync::Arc::new(crate::detect::Pass { field, ..Default::default() });
+        // The shortest text of a detector counts the name in, which a field's value comes without.
+        for (_, detector) in self.detectors.iter().filter(|(shortest, _)| field.is_some() || text.len() >= *shortest) {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
             let taken = earlier.saturating_add(hits.len());
             let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered))

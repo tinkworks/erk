@@ -74,6 +74,16 @@ milliseconds between runs. Peak RSS is hyperfine's median `memory_peak_resident`
 | B16 | One string of 1 MiB of quotes (2,097,162 bytes): no escape, no level below it | 104.8 ms | 99.9 ms (77.4-107.1 ms) | 10.38 MiB, 10.35 MiB | 10 runs on a shared machine (78.0-111.7 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; print(json.dumps({"t":"\""*(1<<20)}))' > target/q.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/q.jsonl'` |
 | B17 | One string of 1 MiB of escaped quotes, `\"` repeated (2,097,162 bytes): one level below it | 138.5 ms | 101.0 ms (94.8-125.6 ms) | 11.36 MiB, 10.40 MiB | 10 runs on a shared machine (127.8-155.9 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; print(json.dumps({"t":"\\\""*(1<<19)}))' > target/bsq.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/bsq.jsonl'` |
 
+## Field names in transcripts
+
+`erk scan --transcript` as a process, after each value was scanned with the name of its field and
+before, at commit 9f453a1 (the `Before` column), measured as in the section above. The input is many
+small objects with a `name`, a `key` and a `value`, so that a name is looked up for every short value.
+
+| Row | Measure | Value | Before | Peak RSS (after, before) | Runs (range) | Date | Machine | Command |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| B18 | 100,000 lines of one small object with short members, no secret (9,588,890 bytes) | 329.8 ms | 282.9 ms (279.8-284.3 ms) | 23.09 MiB, 23.03 MiB | 10 runs on a shared machine (325.9-387.3 ms) | 2026-12-22 | m3-max | `python3 -c 'import json; print("\n".join(json.dumps({"id":"a%d"%i,"name":"field","value":"text","key":"k","items":["a","b"],"count":3}) for i in range(100000)))' > target/members.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/members.jsonl'` |
+
 ## Memory
 
 Each value is the process peak RSS from macOS `/usr/bin/time -l` `maximum resident set size`, reported in bytes by the tool and shown here in MiB where 1 MiB is 1,048,576 bytes. M1 to M3 include the example harness and its buffers, not only the scanner; M4 and M5 are of the whole `erk` process.

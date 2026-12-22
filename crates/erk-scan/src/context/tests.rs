@@ -1312,6 +1312,247 @@ fn every_context_kind_has_its_own_name() {
     assert!(names.iter().all(|n| !formats.contains(n)), "a context kind reuses a format's name");
 }
 
+// --- names and values apart: lists, name and value members, fields -------------------------------
+
+#[test]
+fn each_secret_string_of_a_list_under_a_secret_name_is_redacted() {
+    let r = "[ERK:json-secret]";
+    check(r#"{"tokens": ["hunter2x", "Zq9x7Lm"], "n": 1}"#, &format!(r#"{{"tokens": ["{r}", "{r}"], "n": 1}}"#), &[JSON, JSON]);
+    check(r#"{"password":["hunter2x"]}"#, &format!(r#"{{"password":["{r}"]}}"#), &[JSON]);
+    check("{'api_keys': ['hunter2x', \"it's 1\"]}", &format!("{{'api_keys': ['{r}', \"it's 1\"]}}"), &[JSON]);
+    check(
+        "{\n  \"API_KEYS\": [\n    1,\n    \"hunter2x\"\n  ]\n}",
+        &format!("{{\n  \"API_KEYS\": [\n    1,\n    \"{r}\"\n  ]\n}}"),
+        &[JSON],
+    );
+    check(r#"{"secrets": [["hunter2x"], ["hunter3x"]]}"#, &format!(r#"{{"secrets": [["{r}"], ["{r}"]]}}"#), &[JSON, JSON]);
+    check(r#""{\"tokens\":[\n\"hunter2x\"]}""#, &format!(r#""{{\"tokens\":[\n\"{r}\"]}}""#), &[JSON]);
+    check(r#"{"tokens": ["hunter2x"#, &format!(r#"{{"tokens": ["{r}"#), &[JSON]);
+    // The strings of a list are read for what is inside them as before.
+    check(r#"{"password": ["x token=abc"]}"#, r#"{"password": ["x token=[ERK:secret-assignment]"]}"#, &[ASSIGN]);
+}
+
+/// Under a secret name a list holds messages, names and words as often as secrets.
+#[test]
+fn words_in_a_list_under_a_secret_name_are_no_hit() {
+    for text in [
+        r#"{"password": ["is too short (8 at least)", "can't be blank"]}"#,
+        r#"{"secrets": ["DB_PASSWORD", "NPM_TOKEN", "db-password"]}"#,
+        r###"{"tokens": ["the", "quick", "##ation", "\u00e9t\u00e9s"]}"###,
+        r#"{"tokens": ["line1\nline2", "a1", "[ERK:json-secret:0123abcd]", "<token-1>"]}"#,
+        r#"{"tokens": [101, 7592, 1234567, 102]}"#,
+        r#"{"max_tokens": ["hunter2x"], "special_tokens": ["hunter2x"], "stop_tokens": ["hunter2x"]}"#,
+        r#"{"tokens": [{"text": "hunter2x"}], "keys": ["hunter2x"]}"#,
+        r#"{"tokens": "hunter2x"}"#,
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_value_member_beside_a_secret_name_is_redacted() {
+    let r = "[ERK:json-secret]";
+    for (before, after) in [
+        (r#"{"name":"DB_PASSWORD","value":""#, r#""}"#),
+        (r#"{"Key": "api_key", "Value": ""#, r#""}"#),
+        (r#"{"key":"token","type":"text","n":1,"on":true,"value":""#, r#""}"#),
+        (r#"{"value": ""#, r#"", "name": "DB_PASSWORD"}"#),
+        ("{\n  \"name\": \"DB_PASSWORD\",\n  \"value\": \"", "\"\n}"),
+        ("{'name': 'DB_PASSWORD', 'value': '", "'}"),
+        (r#""{\"name\":\"DB_PASSWORD\",\"value\":\""#, r#"\"}""#),
+        (r#""{\n  \"value\": \""#, r#"\",\n  \"name\": \"DB_PASSWORD\"\n}""#),
+        (r#"{"name":"DB_PASSWORD","value":""#, ""),
+    ] {
+        check(&format!("{before}hunter2{after}"), &format!("{before}{r}{after}"), &[JSON]);
+    }
+    // An escaped quote in the value does not end it, whichever side the name is on.
+    check(r#"{"name":"token","value":"ab\"c"}"#, &format!(r#"{{"name":"token","value":"{r}"}}"#), &[JSON]);
+    check(r#"{"value":"ab\"c\\","name":"token"}"#, &format!(r#"{{"value":"{r}","name":"token"}}"#), &[JSON]);
+}
+
+#[test]
+fn members_that_name_no_secret_value_are_no_hit() {
+    for text in [
+        r#"{"name":"DB_HOST","value":"hunter2"}"#,
+        r#"{"name":"max_tokens","value":"hunter2"}"#,
+        r#"{"name":"DB_PASSWORD","value":""}"#,
+        r#"{"name":"DB_PASSWORD","value":"${DB_PASSWORD}"}"#,
+        r#"{"name":"tokens","value":12345678}"#,
+        r#"{"name":"DB_PASSWORD","value":["hunter2"]}"#,
+        r#"{"name":"token","in":"query","description":"hunter2"}"#,
+        r#"{"title":"DB_PASSWORD","value":"hunter2"}"#,
+        r#"{"name":"DB_PASSWORD"},{"value":"hunter2"}"#,
+        r#"{"name":"DB_PASSWORD","from":{"value":"hunter2"}}"#,
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn a_header_with_a_list_or_a_value_member_is_read() {
+    check(
+        r#"{"Authorization": ["Bearer abc123def"], "a": 1}"#,
+        r#"{"Authorization": ["Bearer [ERK:authorization-header]"], "a": 1}"#,
+        &[AUTH],
+    );
+    check(
+        r#"{"Set-Cookie":["theme=dark","sid=abc123; Path=/"]}"#,
+        r#"{"Set-Cookie":["theme=dark","sid=[ERK:session-cookie]; Path=/"]}"#,
+        &[COOKIE],
+    );
+    check(
+        r#"{"name":"authorization","value":"Bearer abc123def"}"#,
+        r#"{"name":"authorization","value":"Bearer [ERK:authorization-header]"}"#,
+        &[AUTH],
+    );
+    check(r#"{"name":"X-Goog-Api-Key","value":"abc123def"}"#, r#"{"name":"X-Goog-Api-Key","value":"[ERK:api-key-header]"}"#, &[API]);
+    clean(r#"{"name":"authorization","value":"the user logs in"}"#);
+    check(
+        r#""{\"Authorization\": \"Bearer abc123def\",\"a\":1}""#,
+        r#""{\"Authorization\": \"Bearer [ERK:authorization-header]\",\"a\":1}""#,
+        &[AUTH],
+    );
+    // A schema or an empty value of a header is no secret, and a hit on its bracket broke the JSON.
+    clean(r#"{"Authorization": {"type": "string"}, "X-Api-Key": {"in": "header"}, "Cookie": []}"#);
+    clean(r#"{"Authorization": null, "X-Api-Key": null,"a":{"X-Vault-Token":null}}"#);
+    check("\"Authorization\": Bearer abc123def\n", "\"Authorization\": Bearer [ERK:authorization-header]\n", &[AUTH]);
+    check(r#"{"X-Api-Key": 1234, "n": 1}"#, r#"{"X-Api-Key": [ERK:api-key-header], "n": 1}"#, &[API]);
+}
+
+/// A count or a position is no token; a one-time code of six digits is, and any number is a password.
+#[test]
+fn a_short_number_under_a_token_name_is_a_count() {
+    for text in [r#"{"token": 1234}"#, "{\n  \"progressToken\": 3,\n}", r#"{"token":0.0000025}"#, r#"{"token": -100000}"#] {
+        clean(text);
+    }
+    check(r#"{"token": 123456}"#, r#"{"token": [ERK:json-secret]}"#, &[JSON]);
+    check(r#"{"password": 1234}"#, r#"{"password": [ERK:json-secret]}"#, &[JSON]);
+    check(r#""{\"password\":1234}""#, r#""{\"password\":[ERK:json-secret]}""#, &[JSON]);
+    clean(r#""{\"token\":1234,\"password\":null,\"secret\":{}}""#);
+}
+
+#[test]
+fn the_type_string_is_a_placeholder() {
+    clean(r#"{"username": "string", "password": "string"}"#);
+    check(r#"{"password": "string1"}"#, r#"{"password": "[ERK:json-secret]"}"#, &[JSON]);
+}
+
+/// What `field` makes of `value`: the output without digests, and redacting it again changes nothing.
+#[track_caller]
+fn check_field(field: Field, value: &str, want: &str, kinds: &[&str]) {
+    let scanner = Scanner::default();
+    let scan = scanner.scan_field(field, value.as_bytes()).expect("scans");
+    assert_eq!(crate::report::without_digests(&scan.redacted), want, "{value:?}");
+    assert_eq!(scan.report.findings().iter().map(|f| f.kind().name()).collect::<Vec<_>>(), kinds, "{value:?}");
+    let again = scanner.scan_field(field, &scan.redacted).expect("scans");
+    assert!(again.report.is_empty() && again.redacted == scan.redacted, "redacting {value:?} twice changed it");
+}
+
+#[test]
+fn a_field_is_scanned_with_what_its_name_says() {
+    let json = "[ERK:json-secret]";
+    for name in ["password", "api_key", "DB_PASSWORD", "userPassWord", "x.client-secret", "password2"] {
+        for value in ["7", "hunter2", "correct horse", "a \"b\"\nc", "é"] {
+            check_field(Field::named(name), value, json, &[JSON]);
+        }
+        for value in ["", "string", "changeme", "<password>", "${DB_PASSWORD}", "****"] {
+            check_field(Field::named(name), value, value, &[]);
+        }
+    }
+    let pat = format!("ghp_{}", "aB3".repeat(12));
+    check_field(Field::named("token"), &pat, "[ERK:github-pat]", &["github-pat"]);
+    check_field(Field::named("token"), &format!("Bearer {pat}"), json, &[JSON]);
+    check_field(Field::named("Authorization"), "Bearer abc123", "Bearer [ERK:authorization-header]", &[AUTH]);
+    check_field(Field::named("Authorization"), "the user logs in", "the user logs in", &[]);
+    check_field(Field::named("cookie"), "a=1; sid=abc", "a=1; sid=[ERK:session-cookie]", &[COOKIE]);
+    check_field(Field::named("X-Api-Key"), "k", "[ERK:api-key-header]", &[API]);
+    check_field(Field::named("tokens").element(), "hunter2", json, &[JSON]);
+    // No secret by its name until the key in it is redacted; then it is, so it is replaced whole at once.
+    let letters = format!("ghp_{}", "abC".repeat(12));
+    check_field(Field::named("tokens").element(), &format!("my,{letters}"), json, &[JSON]);
+    for (field, value) in [
+        (Field::named("tokens"), "hunter2"),
+        (Field::named("tokens").element(), "the"),
+        (Field::named("password").element(), "8 characters or more"),
+    ] {
+        check_field(field, value, value, &[]);
+    }
+    for name in ["max_tokens", "password_hint", "pass word", "", "user", "pwd"] {
+        assert_eq!(Field::named(name), Field::NONE, "{name}");
+        assert_eq!(Field::named(name).element(), Field::NONE, "{name}");
+    }
+}
+
+#[test]
+fn a_value_field_takes_the_name_beside_it() {
+    let beside = |member: &'static str, name: &'static str| Field::of("value", move |asked| (asked == member).then_some(name));
+    check_field(beside("name", "DB_PASSWORD"), "hunter2", "[ERK:json-secret]", &[JSON]);
+    check_field(beside("Key", "authorization"), "Bearer abc123", "Bearer [ERK:authorization-header]", &[AUTH]);
+    assert_eq!(beside("name", "DB_PASSWORD").element(), Field::NONE);
+    assert!(Field::named("DB_PASSWORD").reads_number("1") && !beside("name", "DB_PASSWORD").reads_number("1234567"));
+    assert!(Field::named("token").reads_number("123456") && !Field::named("token").reads_number("12345"));
+    assert!(!Field::named("password").element().reads_number("1234567") && !Field::NONE.reads_number("1234567"));
+    assert_eq!(beside("title", "DB_PASSWORD"), Field::NONE);
+    assert_eq!(beside("name", "DB_HOST"), Field::NONE);
+    assert_eq!(Field::of("note", |_| Some("DB_PASSWORD")), Field::NONE);
+    assert_eq!(Field::of("password", |_| None), Field::named("password"));
+}
+
+#[test]
+fn a_value_over_the_cap_is_no_field_hit() {
+    let fits = "a".repeat(MAX_QUOTED - 1);
+    check_field(Field::named("password"), &fits, "[ERK:json-secret]", &[JSON]);
+    check_field(Field::named("X-Api-Key"), &fits, "[ERK:api-key-header]", &[API]);
+    let over = "a".repeat(MAX_QUOTED);
+    check_field(Field::named("password"), &over, &over, &[]);
+    check_field(Field::named("X-Api-Key"), &over, &over, &[]);
+}
+
+/// A list longer than the cap, and names whose value is far away, read the same in a stream, wherever its
+/// window is cut.
+#[test]
+fn lists_and_members_stream_like_a_whole_scan() {
+    let scanner = Scanner::default();
+    let item = "\"hunter2\",";
+    let list = format!("{{\"tokens\":[{}\"end\"]}}\n", item.repeat(12_000));
+    let found = scanner.scan(list.as_bytes()).expect("scans").report.findings().len();
+    assert_eq!(found, MAX_QUOTED.div_ceil(item.len()), "the strings that start within the cap");
+    let long = "a".repeat(MAX_QUOTED - 1);
+    let pair = format!("{{\"value\":\"{long}\",\"name\":\"token\"}} {{\"name\":\"token\",\"value\":\"{long}\"}}\n");
+    assert_eq!(scanner.scan(pair.as_bytes()).expect("scans").report.findings().len(), 2);
+    for shift in [0, 40_000] {
+        let text = format!("{}{}", " ".repeat(shift), format!("{list}{pair}").repeat(3));
+        let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+        for chunk in [4_097, 700_000] {
+            let mut stream = scanner.stream();
+            let mut out = Vec::new();
+            for piece in text.as_bytes().chunks(chunk) {
+                out.extend(stream.feed(piece).expect("feeds"));
+            }
+            out.extend(stream.finish().expect("finishes"));
+            assert!(out == whole, "shift {shift}, chunk {chunk}");
+        }
+    }
+}
+
+#[test]
+fn adversarial_lists_and_members_scan_in_linear_time() {
+    scans_in_linear_time(&[
+        r#""token":["#,
+        r#""token":["token","#,
+        r#""tokens":[[["#,
+        r#""cookie":["cookie","#,
+        r#""name":"token","#,
+        r#"'x\',"name":"token","#,
+        r#""value":"","name":"token","#,
+        r#"\"value\":\"\\\",\"name\":\"token\","#,
+        r#""name":"token","value":"\"#,
+        r#""name":"cookie","a":1,"#,
+    ]);
+    scans_chain_in_linear_time(&[r#""tokens":["#], r#""a","#);
+    scans_chain_in_linear_time(&[r#""tokens":["#], "[");
+}
+
 // --- one walk for every assignment syntax (#114) ---------------------------------------------------
 // The detectors of a pass share one walk of the assignments. These tests pin that the scan finds
 // what it found with one walk per syntax: the same hits, in the same order, under every limit.
@@ -1329,10 +1570,10 @@ fn reference_assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
         if let Some(found) = assignment(input, start..end, &key, &mut lines) {
             at = at.max(found.resume);
-            if found.syntax == want
-                && let Some(value) = found.value
-            {
-                push_value(input, value, hits);
+            if found.syntax == want {
+                for value in found.value.into_iter().chain(found.list) {
+                    push_value(input, value, hits);
+                }
             }
         }
     }
@@ -1592,6 +1833,10 @@ mod props {
         "hunter2",
         "[ERK:json-secret:0a1b2c3d]",
         "Bearer ",
+        "\"tokens\":[",
+        "\"name\":\"",
+        "\"value\":\"",
+        "\",",
         "export ",
         "é",
     ];

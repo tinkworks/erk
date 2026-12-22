@@ -20,8 +20,11 @@ erk hook --state-dir "$HOME/.local/share/erk" < hook-input.json
 The input must be a JSON object with a string `hook_event_name`. JSON strings are decoded before
 scanning, so a secret written with `\u` escapes is still found. Object keys are scanned too, and a
 redacted key that would collide with another key gets a numeric suffix (`#2`, `#3`) so no field is
-lost. Numbers, booleans and null pass through unchanged; arrays and nested objects keep their
-shape.
+lost. A value is scanned together with the name of its field, so one that only the name gives away
+(`password`, `api_key`, `Authorization`) is found
+([which names and values](../crates/erk-scan/README.md#names-and-values-apart)). Booleans and null
+pass through unchanged, and so do numbers, except one that is a secret by its field's name: with
+`--redact` it becomes its placeholder, a string. Arrays and nested objects keep their shape.
 
 With no finding, `erk hook` prints nothing and exits `0` (with or without `--redact`). With a
 finding, it prints one JSON object on stdout, never the secret (the reason names only the count and

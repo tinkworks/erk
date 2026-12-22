@@ -108,6 +108,16 @@ Re-exported from the crate root:
   No variant holds input bytes. `ScanError` implements `Display` and `std::error::Error`.
 - **`MAX_PASSES`**: `8`, the most detector passes a scan runs.
 
+- **`Field`**: what the name of a field says about its value, for a caller that parsed a document and
+  scans its values one by one; it holds no byte of the name. `Scanner::scan_field(field, value) ->
+  Result<Scan, ScanError>` scans as `scan` does and also finds what the name gives away: the whole
+  value, or its credentials when the name is a header's. `Field::of(key, sibling)` is the field `key`
+  of an object, where `sibling` gives the string of another member, for `name`/`value` pairs;
+  `Field::named(name)` knows the name only; `field.element()` is an element of the list the value is;
+  `field.reads_number(text)` says whether a number is to be scanned as its text; `Field::NONE` is a
+  value with no name, and `scan_field` with it is `scan`. Scanning parsed values with `scan` alone
+  misses a secret that only its name gives away.
+
 `Scanner::scan` fails closed: on any error it returns no output, never partly scanned text.
 Redaction runs to a fixed point, so redacting already-redacted output changes nothing.
 A placeholder (`[ERK:<kind>:<digest>]`, or `[ERK:<kind>]`) whose kind is one of the scanner's own
@@ -230,7 +240,8 @@ runtime.
 
 - **`HookInput`**: `HookInput::parse(input: &[u8]) -> Result<HookInput, HookJsonError>` parses one
   JSON object with a string `hook_event_name`; `process(&self, scanner: &Scanner, redact: bool) ->
-  Result<Option<Vec<u8>>, HookJsonError>` scans every string value and object key and returns the
+  Result<Option<Vec<u8>>, HookJsonError>` scans every string value, with
+  the name of its field, and every object key, and returns the
   decision JSON bytes (`Some`, one JSON object plus a newline) or `None` when no finding exists.
 - **`process_hook_json(input, scanner, redact)`**: parses and processes in one call, returning the
   same `Result<Option<Vec<u8>>, HookJsonError>`. `redact` enables in-flight rewriting where Claude

@@ -49,6 +49,8 @@ pub struct Hits {
 pub(crate) struct Pass {
     /// Every assignment of a secret-like key, sorted by syntax (`context::Walk`).
     pub(crate) assignments: OnceLock<crate::context::Walk>,
+    /// The field the text is the whole value of, for a scan of one ([`crate::Scanner::scan_field`]).
+    pub(crate) field: Option<crate::context::Field>,
 }
 
 impl Hits {
@@ -82,6 +84,11 @@ impl Hits {
     /// The work shared by the detectors of this pass.
     pub(crate) fn pass(&self) -> Arc<Pass> {
         Arc::clone(&self.pass)
+    }
+
+    /// The field the text is the whole value of, if the scan was told one.
+    pub(crate) fn field(&self) -> Option<crate::context::Field> {
+        self.pass.field
     }
 
     /// The most pushes this sink takes before [`overflowed`](Self::overflowed) is true: each push

@@ -221,6 +221,7 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"placeholder",
     b"redacted",
     b"secret",
+    b"string",
     b"token",
     b"true",
     b"undefined",
@@ -355,6 +356,12 @@ fn is_simple_expression(body: &[u8]) -> bool {
 struct KeyInfo {
     /// The key's last word is a secret word, so its value is a secret.
     secret: bool,
+    /// The key is a secret one with an `s` after it (`tokens`, `api_keys`): only the strings of a list
+    /// under it are read ([`is_listed_secret`]).
+    plural: bool,
+    /// The key's last word is `token` or ends in it: a short number under it is a count or a position
+    /// ([`is_count`]).
+    token: bool,
     /// The key is `password`, `passwd` or `pwd`: a password in a connection string.
     dsn_password: bool,
     /// The key's last part after a `.` or `-` (`password` in `spring.datasource.password`), as
@@ -454,6 +461,14 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
     if key.len() > MAX_KEY || !mentions_secret(key) {
         return None;
     }
+    singular_info(key).or_else(|| {
+        let one = key.strip_suffix(b"s").or_else(|| key.strip_suffix(b"S"))?;
+        singular_info(one).filter(|info| info.secret).map(|_| KeyInfo { plural: true, ..KeyInfo::default() })
+    })
+}
+
+/// [`key_info`] of a key as it is, a plural not read as its singular.
+fn singular_info(key: &[u8]) -> Option<KeyInfo> {
     let lower = key.to_ascii_lowercase();
     let dsn_password = DSN_PASSWORDS.contains(&lower.as_slice());
     // A number at the end counts the key, it does not name it: `password2`, `db_password_2`.
@@ -489,7 +504,8 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
         && !NOT_SECRET_TOKENS.iter().any(|p| run.strip_suffix("token") == Some(p));
     let secret = secret || mixed;
     let field = key.rsplit(|&b| b == b'.' || b == b'-').next().unwrap_or_default().to_vec();
-    (secret || dsn_password).then_some(KeyInfo { secret, dsn_password, field })
+    let token = run.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("token");
+    (secret || dsn_password).then_some(KeyInfo { secret, plural: false, token, dsn_password, field })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,6 +543,11 @@ impl Detector for Assignment {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         assignments(input, self.0, hits);
+        if self.0 == Syntax::Json
+            && let Some(range) = hits.field().and_then(|field| field.whole_value(input))
+        {
+            push_value(input, range, hits);
+        }
     }
 
     /// The key, the least [`assignment`] reads between it and the value, and a value of one byte.
@@ -546,7 +567,15 @@ impl Detector for Assignment {
 struct Found {
     syntax: Syntax,
     value: Option<Range<usize>>,
+    /// The secrets of the list the value is, if it is one.
+    list: Vec<Range<usize>>,
     resume: usize,
+}
+
+impl Found {
+    fn one(syntax: Syntax, value: Option<Range<usize>>, resume: usize) -> Self {
+        Self { syntax, value, list: Vec::new(), resume }
+    }
 }
 
 /// Pushes the value of each assignment of syntax `want`, in input order. Stops only once a hit was
@@ -659,10 +688,10 @@ fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) ->
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
         if let Some(assigned) = assignment(input, start..end, &key, &mut lines) {
             at = at.max(assigned.resume);
-            if let Some(value) = assigned.value
-                && found(assigned.syntax, value)
-            {
-                return;
+            for value in assigned.value.into_iter().chain(assigned.list) {
+                if found(assigned.syntax, value) {
+                    return;
+                }
             }
         }
     }
@@ -749,6 +778,22 @@ fn is_env_name(key: &[u8]) -> bool {
 /// The assignment whose key is at `key`, if there is one.
 fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLines) -> Option<Found> {
     let (start, end) = (key.start, key.end);
+    if let Some(quote) = Quote::around(input, key) {
+        // `"tokens": ["…"]`, `{"name": "DB_PASSWORD", "value": "…"}`: what follows `resume` is still
+        // walked, so an assignment inside one of the strings is found as before.
+        let list = list_after(input, end, quote)
+            .filter(|_| info.secret || info.plural)
+            .map(|open| list_strings(input, open, quote).into_iter().filter(|item| is_listed_secret(input, item, true)).collect());
+        if let Some(list) = list {
+            return Some(Found { syntax: Syntax::Json, value: None, list, resume: end });
+        }
+        if info.secret
+            && let Some(value) = paired_value(input, start..end, quote)
+        {
+            let value = accept(input, value, Interp::Literal);
+            return Some(Found::one(Syntax::Json, value, end));
+        }
+    }
     if before(input, start).is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q)) {
         // A quoted key: `"password": "…"`. (A quote before a key and none after it, as in
         // `"password=…"`, starts a string the assignment is inside of.)
@@ -761,7 +806,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
             Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
             _ => quoted_key_unquoted_value(input, start.saturating_sub(1), sep, after, info),
         };
-        return Some(Found { syntax: Syntax::Json, value, resume });
+        return Some(Found::one(Syntax::Json, value, resume));
     }
     if start >= 2 && input.get(start.saturating_sub(2)..start) == Some(b"\\\"") && input.get(end..end.saturating_add(2)) == Some(b"\\\"") {
         // JSON inside a JSON string: `{\"password\":\"…\"}`.
@@ -771,10 +816,13 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         let (_, after) = separator(input, skip_blank(input, end.saturating_add(2)))?;
         let v = skip_blank(input, after);
         if input.get(v..v.saturating_add(2)) != Some(b"\\\"") {
-            return Some(Found { syntax: Syntax::Json, value: None, resume: after });
+            // Only a number: an escaped quote around the name does not make sure the rest is JSON.
+            let number = v..generic_end(input, v);
+            let hit = input.get(number.clone()).is_some_and(|value| is_number(value) && !(info.token && is_count(value)));
+            return Some(Found::one(Syntax::Json, hit.then_some(number), after));
         }
         let (value, resume) = escaped_quoted_value(input, v.saturating_add(2));
-        return Some(Found { syntax: Syntax::Json, value, resume });
+        return Some(Found::one(Syntax::Json, value, resume));
     }
     let lead = lead(input, start);
     if let Lead::LineStart { column } | Lead::ListItem { column } = lead
@@ -787,7 +835,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         // A dotted key (`spring.datasource.password: …`) is a `.properties` line as often as YAML.
         let dotted = input.get(start..end).is_some_and(|k| k.contains(&b'.'));
         let (value, resume) = yaml_value(input, end.saturating_add(1), column, dotted);
-        return Some(Found { syntax: Syntax::Yaml, value, resume });
+        return Some(Found::one(Syntax::Yaml, value, resume));
     }
     let p = skip_blank(input, end);
     let (sep, after) = separator(input, p)?;
@@ -796,7 +844,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     let v = skip_blank(input, after);
     if sep == Sep::Equals && info.dsn_password && lines.is_dsn(input, start) {
         let (value, resume) = dsn_value(input, v);
-        return Some(Found { syntax: Syntax::Dsn, value, resume });
+        return Some(Found::one(Syntax::Dsn, value, resume));
     }
     if !info.secret {
         return None;
@@ -805,27 +853,28 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     if plain_equals && matches!(lead, Lead::LineStart { .. } | Lead::Export) && input.get(start..end).is_some_and(is_env_name) {
         let dotenv = input.get(start..end).is_some_and(is_env_var);
         let (value, resume) = env_value(input, after, dotenv);
-        return Some(Found { syntax: Syntax::Env, value, resume });
+        return Some(Found::one(Syntax::Env, value, resume));
     }
     // Any other key at the start of a line before a bare `=` is a `.properties` or INI line
     // (`spring.datasource.password=…`, `password = …`). A flag (`--password=…`) is none.
     let bare_equals = get(input, p) == Some(b'=') && after == p.saturating_add(1);
     if bare_equals && matches!(lead, Lead::LineStart { .. }) && get(input, start) != Some(b'-') {
         let (value, resume) = properties_value(input, v, &info.field);
-        return Some(Found { syntax: Syntax::Generic, value, resume });
+        return Some(Found::one(Syntax::Generic, value, resume));
     }
     // `key:value` with nothing between is a URL, a URN or a `user:password` pair, not this.
     if sep == Sep::Colon && !get(input, after).is_some_and(|b| is_blank(b) || QUOTES.contains(&b)) {
         return None;
     }
     let (value, resume) = generic_value(input, v, sep, &info.field);
-    Some(Found { syntax: Syntax::Generic, value, resume })
+    Some(Found::one(Syntax::Generic, value, resume))
 }
 
 /// An unquoted value after a quoted key whose opening quote is at `quote`. At the start of a line
 /// after `: ` (YAML, or pretty-printed JSON) it is a block scalar or the rest of the line before a
 /// ` #` comment and a trailing `,`; elsewhere (`{"password": x}`) it is read as a generic value.
-/// Objects, arrays and aliases are no hit; numbers are. A template is read before the test for an
+/// Objects and aliases are no hit, lists are read by [`list_strings`]; numbers are, but for a count under
+/// a `token` key ([`is_count`]). A template is read before the test for an
 /// object, so `"password": {{ x | default("hunter2") }}` is a hit ([`template_at`]).
 fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize, info: &KeyInfo) -> Value {
     let v = skip_blank(input, after);
@@ -855,11 +904,11 @@ fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize,
         if range.end > range.start && before(input, range.end) == Some(b',') {
             range = trim_end(input, range.start..range.end.saturating_sub(1));
         }
-        let code = is_code(input, range.clone(), &info.field);
+        let code = is_code(input, range.clone(), &info.field) || (info.token && input.get(range.clone()).is_some_and(is_count));
         return (if code { None } else { accept(input, range, Interp::Literal) }, end);
     }
     let end = generic_end(input, v);
-    let code = is_code(input, v..end, &info.field);
+    let code = is_code(input, v..end, &info.field) || (info.token && input.get(v..end).is_some_and(is_count));
     (if code { None } else { accept(input, v..end, Interp::Literal) }, end)
 }
 
@@ -930,12 +979,24 @@ fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, inte
 /// that no inner backslash (`\\\\`) escapes. One line; with no closing `\\"` (a log line cut off)
 /// it is the rest of the line.
 fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
+    let q = escaped_quoted(input, first);
+    if q.closed {
+        return (accept(input, q.inner, Interp::Literal), q.end);
+    }
+    if q.inner.len() >= MAX_QUOTED {
+        return (None, q.end);
+    }
+    (accept(input, trim_end(input, q.inner), Interp::Literal), q.end)
+}
+
+/// The string [`escaped_quoted_value`] reads; one with no closing `\\"` ends at its line end.
+fn escaped_quoted(input: &[u8], first: usize) -> Quoted {
     let mut at = first;
     let limit = first.saturating_add(MAX_QUOTED).min(input.len());
     while at < limit {
         let Some(b) = get(input, at) else { break };
         match (b, get(input, at.saturating_add(1))) {
-            (b'\\', Some(b'"')) => return (accept(input, first..at, Interp::Literal), at.saturating_add(2)),
+            (b'\\', Some(b'"')) => return Quoted { inner: first..at, end: at.saturating_add(2), closed: true },
             (b'\\', Some(b'\\')) => {
                 // A backslash of the inner string: the character after it is part of the value.
                 at = at.saturating_add(2);
@@ -947,10 +1008,7 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
         }
     }
     let end = at.min(limit);
-    if end.saturating_sub(first) >= MAX_QUOTED {
-        return (None, end);
-    }
-    (accept(input, trim_end(input, first..end), Interp::Literal), end)
+    Quoted { inner: first..end, end, closed: false }
 }
 
 /// A shell or `.env` value after `=` at `after`, of a key that is `dotenv` (`[A-Z_][A-Z0-9_]*`) or
@@ -1711,6 +1769,9 @@ impl Detector for Header {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         headers(input, self.0, hits);
+        if hits.field().and_then(|field| field.header) == Some(self.0) && input.len() < MAX_QUOTED {
+            header_value(input, trim_end(input, 0..input.len()), self.0, hits);
+        }
     }
 
     /// The name, a colon and a value of one byte, or a cookie with one.
@@ -1740,6 +1801,11 @@ const HEADERS: &[(&[u8], HeaderKind)] = &[
     (b"x-goog-api-key", HeaderKind::ApiKey),
     (b"x-vault-token", HeaderKind::ApiKey),
 ];
+
+/// The family of the header `name`, in any case.
+fn header_kind(name: &[u8]) -> Option<HeaderKind> {
+    HEADERS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, kind)| kind)
+}
 
 /// `Authorization` schemes, lowercase; the credentials follow the scheme.
 const AUTH_SCHEMES: &[&[u8]] = &[
@@ -1771,10 +1837,28 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         at = end;
         let start = after_escape(input, token, end);
         let name = input.get(start..end).unwrap_or_default();
-        let Some(&(_, kind)) = HEADERS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else { continue };
+        let Some(kind) = header_kind(name) else { continue };
+        if let Some(quote) = Quote::around(input, start..end) {
+            // `"Authorization": ["Bearer …"]`, `{"name": "Authorization", "value": "Bearer …"}`. What
+            // follows is still read for other headers.
+            // Escaped quotes are read here too, plain ones below.
+            let values = match list_after(input, end, quote) {
+                Some(open) => Some(list_strings(input, open, quote)),
+                None => escaped_member(input, end, quote).or_else(|| paired_value(input, start..end, quote)).map(|value| vec![value]),
+            };
+            if let Some(values) = values {
+                if kind == which {
+                    for value in values {
+                        header_value(input, trim_end(input, value), kind, hits);
+                    }
+                }
+                continue;
+            }
+        }
         let mut p = end;
         let mut lead = before(input, start);
-        if lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q)) {
+        let quoted_name = lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q));
+        if quoted_name {
             p = p.saturating_add(1);
             lead = before(input, start.saturating_sub(1));
         }
@@ -1793,6 +1877,12 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
                 let capped = !quoted.closed && quoted.inner.len() >= MAX_QUOTED;
                 (trim_end(input, quoted.inner), quoted.end, capped)
             }
+            // In JSON an object, a number or `null` is not the rest of the line.
+            Some(b'{' | b'[') if quoted_name && !starts_template(input, v) => continue,
+            Some(_) if quoted_name && ends_member(input, generic_end(input, v)) => {
+                let end = generic_end(input, v);
+                (v..end, end, end.saturating_sub(v) >= MAX_QUOTED)
+            }
             _ => {
                 let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
                 let capped = end.saturating_sub(v) >= MAX_QUOTED;
@@ -1803,20 +1893,30 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         if capped || kind != which {
             continue;
         }
-        match kind {
-            HeaderKind::Authorization => {
-                if let Some(range) = credentials(input, region) {
-                    push_value(input, range, hits);
-                }
+        header_value(input, region, kind, hits);
+    }
+}
+
+/// Whether the unquoted value of a member ends at `at`: before a `,`, a closer or a line end.
+fn ends_member(input: &[u8], at: usize) -> bool {
+    get(input, skip_blank(input, at)).is_none_or(|b| b"\r\n,}]".contains(&b))
+}
+
+/// Pushes what is secret in the value of a header of family `kind`.
+fn header_value(input: &[u8], region: Range<usize>, kind: HeaderKind, hits: &mut Hits) {
+    match kind {
+        HeaderKind::Authorization => {
+            if let Some(range) = credentials(input, region) {
+                push_value(input, range, hits);
             }
-            HeaderKind::ApiKey => {
-                let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
-                if !blank && let Some(range) = accept(input, region, Interp::Literal) {
-                    push_value(input, range, hits);
-                }
-            }
-            HeaderKind::Cookie => cookies(input, region, hits),
         }
+        HeaderKind::ApiKey => {
+            let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
+            if !blank && let Some(range) = accept(input, region, Interp::Literal) {
+                push_value(input, range, hits);
+            }
+        }
+        HeaderKind::Cookie => cookies(input, region, hits),
     }
 }
 
@@ -1875,6 +1975,11 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
         }
     }
 }
+
+mod field;
+
+pub use field::Field;
+use field::{Quote, escaped_member, is_count, is_listed_secret, is_number, list_after, list_strings, paired_value};
 
 #[cfg(test)]
 mod tests;

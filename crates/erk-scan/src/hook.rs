@@ -5,7 +5,8 @@
 //! valid, and turns any finding into one JSON decision. [`process_hook_json`] does both in one call.
 //! It does no I/O, starts no threads and needs no async runtime.
 //!
-//! Escaped JSON strings are decoded before scanning, so `\u` escapes cannot hide a secret; a
+//! A value is scanned with the name of its field ([`Field`]), so one that only the name gives away is
+//! found. Escaped JSON strings are decoded before scanning, so `\u` escapes cannot hide a secret; a
 //! redacted object key that collides with another key gets a numeric suffix (`#2`, `#3`) so no
 //! field is dropped. Block-by-default: with no finding there is no output (`Ok(None)`). With a
 //! finding the output is one JSON object followed by a newline, never the secret, only the finding
@@ -40,7 +41,7 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Report, ScanError, Scanner};
+use crate::{Field, Report, ScanError, Scanner};
 
 /// Why hook JSON processing failed. It never holds any byte of the input: messages name only the
 /// error kind, a line/column from the parser, or a scan error, and always start with `erk: `.
@@ -124,7 +125,7 @@ impl HookInput {
     /// `None` when nothing was found. `Some(bytes)` is one JSON object followed by a newline.
     pub fn process(&self, scanner: &Scanner, redact: bool) -> Result<Option<Vec<u8>>, HookJsonError> {
         let mut summary = Summary::default();
-        let redacted = redact_value(&self.value, scanner, &mut summary)?;
+        let redacted = redact_value(&self.value, Field::NONE, scanner, &mut summary)?;
         if summary.count == 0 {
             return Ok(None);
         }
@@ -181,15 +182,21 @@ impl Summary {
     }
 }
 
-/// Redacts one JSON value recursively: strings are scanned, object keys are scanned and made
-/// unique, arrays keep their order, and numbers, booleans and null pass through unchanged.
-fn redact_value(value: &Value, scanner: &Scanner, summary: &mut Summary) -> Result<Value, HookJsonError> {
+/// Redacts one JSON value recursively: strings are scanned with what the name of their `field` says,
+/// object keys are scanned and made unique, arrays keep their order. A number whose field makes it a
+/// secret becomes a string, its placeholder; other numbers, booleans and null pass through unchanged.
+fn redact_value(value: &Value, field: Field, scanner: &Scanner, summary: &mut Summary) -> Result<Value, HookJsonError> {
     Ok(match value {
-        Value::String(text) => Value::String(redact_string(text, scanner, summary)?),
+        Value::String(text) => Value::String(redact_string(text, field, scanner, summary)?),
+        Value::Number(number) if field.reads_number(&number.to_string()) => {
+            let text = number.to_string();
+            let redacted = redact_string(&text, field, scanner, summary)?;
+            if redacted == text { value.clone() } else { Value::String(redacted) }
+        }
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for item in items {
-                out.push(redact_value(item, scanner, summary)?);
+                out.push(redact_value(item, field.element(), scanner, summary)?);
             }
             Value::Array(out)
         }
@@ -201,8 +208,9 @@ fn redact_value(value: &Value, scanner: &Scanner, summary: &mut Summary) -> Resu
 fn redact_map(map: &Map<String, Value>, scanner: &Scanner, summary: &mut Summary) -> Result<Map<String, Value>, HookJsonError> {
     let mut out = Map::new();
     for (key, value) in map {
-        let redacted_key = redact_string(key, scanner, summary)?;
-        let redacted_value = redact_value(value, scanner, summary)?;
+        let field = Field::of(key, |member| map.get(member).and_then(Value::as_str));
+        let redacted_key = redact_string(key, Field::NONE, scanner, summary)?;
+        let redacted_value = redact_value(value, field, scanner, summary)?;
         let unique = unique_key(&out, redacted_key);
         out.insert(unique, redacted_value);
     }
@@ -228,8 +236,8 @@ fn unique_key(out: &Map<String, Value>, key: String) -> String {
     }
 }
 
-fn redact_string(text: &str, scanner: &Scanner, summary: &mut Summary) -> Result<String, HookJsonError> {
-    let scan = scanner.scan(text.as_bytes()).map_err(HookJsonError::Scan)?;
+fn redact_string(text: &str, field: Field, scanner: &Scanner, summary: &mut Summary) -> Result<String, HookJsonError> {
+    let scan = scanner.scan_field(field, text.as_bytes()).map_err(HookJsonError::Scan)?;
     summary.record(&scan.report);
     if scan.report.is_empty() {
         return Ok(text.to_owned());
@@ -380,6 +388,31 @@ mod tests {
             let decision = if redact { "ask" } else { "deny" };
             assert_eq!(parsed["hookSpecificOutput"]["permissionDecision"], decision);
         }
+    }
+
+    /// A value that only its field's name gives away is found, alone or in a list, and the redacted input
+    /// keeps the names, its shape and what is no secret.
+    #[test]
+    fn a_value_is_scanned_with_the_name_of_its_field() {
+        let scanner = Scanner::default();
+        let made_up = format!("Zq{}", "x7Lm".repeat(3));
+        let tool_input = json!({
+            "password": made_up, "headers": {"Authorization": [format!("Bearer {made_up}")]}, "api_keys": [made_up, "none"],
+            "env": [{"value": made_up, "on": true, "name": "DB_PASSWORD"}], "db_password": 90210, "token": 7, "max_tokens": 4096,
+        });
+        let input = json!({"hook_event_name": "PreToolUse", "tool_input": tool_input}).to_string();
+        let out = process_hook_json(input.as_bytes(), &scanner, true).expect("processes").expect("decision");
+        let text = String::from_utf8(out).expect("UTF-8");
+        assert!(!text.contains(&made_up) && !text.contains("90210"), "{text}");
+        assert!(text.contains("found 5 secret(s) (authorization-header, json-secret)"), "{text}");
+        let parsed: Value = serde_json::from_str(&text).expect("valid JSON");
+        let updated = &parsed["hookSpecificOutput"]["updatedInput"];
+        assert_eq!(updated["env"][0]["value"], updated["password"], "one secret, one placeholder");
+        assert_eq!(updated["api_keys"], json!([updated["password"], "none"]));
+        assert_eq!((&updated["token"], &updated["max_tokens"], &updated["env"][0]["on"]), (&json!(7), &json!(4096), &json!(true)));
+        assert!(updated["db_password"].is_string());
+        let again = json!({"hook_event_name": "PreToolUse", "tool_input": updated}).to_string();
+        assert_eq!(process_hook_json(again.as_bytes(), &scanner, true).expect("processes"), None, "redacting twice changes nothing");
     }
 
     #[test]
