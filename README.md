@@ -156,7 +156,22 @@ shape; no fixed schema is assumed). Every decoded string value and object key is
 same detectors as a plain `scan`/`redact`, including enrolled known secrets from `--state-dir`, so
 `\u` escapes cannot hide a secret. A redacted object key that would collide with another key gets
 a numeric suffix (`#2`, `#3`) so no field is lost. Numbers, booleans, nulls, arrays and objects
-keep their structure. `redact` writes clean lines and blank lines back byte-for-byte, and
+keep their structure.
+
+A string often holds JSON of its own, such as a tool's result, and the text in that JSON is escaped
+once more for each level it is nested at (`\n` for a line break, `\"` for a quote, `\u0061` for a
+letter), which can hide a secret from the detectors. So below each string, erk also cuts the text at
+every unescaped quote, decodes its escapes and scans the result, and repeats this for up to 4
+levels; JSON cut short (a clipped tool output) is decoded as far as it goes. A secret found below
+that the scan of the string itself did not redact cannot be placed in the string, so the whole
+string is replaced by the placeholders of what was found in it, and the hit is reported at the
+string's field path. A string that still holds an escape after 4 levels cannot be judged: like an
+invalid line, it fails the run with exit `2`, nothing on stdout and a message naming only the input
+path and line number. A string with no backslash is scanned once, as before; one with escapes is
+scanned once more for each level below it, once more again for a level with `\u` escapes for ASCII
+characters, and twice as often when the string itself had a hit (timings: [B13-B17](docs/benchmarks.md#nested-json-in-transcripts)).
+
+`redact` writes clean lines and blank lines back byte-for-byte, and
 re-serializes a line with a hit as compact valid JSON with its original line ending (a trailing
 newline is kept if the input had one).
 
@@ -178,8 +193,8 @@ path; `label` is present only for a known-secret finding. For `redact --transcri
 is only the summary (no transcript output) and stderr is empty. Exit codes match plain
 `scan`/`redact`: `0` when nothing was found, `1` when at least one secret was found, and `2` on
 error. All lines are parsed and scanned before any output is written: an invalid JSON or invalid
-UTF-8 line, an unreadable input, or a known-secret store whose key is missing or malformed exits
-`2` with nothing on stdout and a stderr message naming only the input path and line number, never
+UTF-8 line, a string escaped too deep to judge, an unreadable input, or a known-secret store whose
+key is missing or malformed exits `2` with nothing on stdout and a stderr message naming only the input path and line number, never
 the line content or a secret. erk is a best effort, not a guarantee: a secret no detector knows
 passes through unseen.
 

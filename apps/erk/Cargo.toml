@@ -37,6 +37,8 @@ tokio.workspace = true
 [dev-dependencies]
 # Scratch directories removed on drop (AGENTS.md, "Tests leave nothing behind").
 erk-testkit.workspace = true
+# Property tests (docs/development.md).
+tear-pbt.workspace = true
 
 # `cargo binstall erk`: download the release archive instead of compiling. Names and layout match
 # scripts/release/package-cli.sh (`erk-<ver>-<target>/erk`, no `v` in the archive name);

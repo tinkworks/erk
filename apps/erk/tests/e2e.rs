@@ -1335,6 +1335,40 @@ fn a_report_of_an_over_long_field_or_path_is_cut_marked_and_read_back() {
     assert!(doc.truncated);
 }
 
+/// A secret in JSON held in a transcript string, escaped as a tool's result is, is found and its
+/// string redacted whole; text escaped more than erk decodes fails closed, naming only the line
+/// (#135).
+#[test]
+fn transcript_finds_a_secret_in_json_inside_a_string_and_fails_closed_when_too_deep() {
+    let token = structured_token("aB4");
+    let held = serde_json::to_string(&serde_json::json!({"stdout": format!("token {token}\n")})).expect("encode");
+    let line = serde_json::to_string(&serde_json::json!({"toolUseResult": held.replace('a', "\\u0061")})).expect("encode");
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript"], format!("{{\"ok\":1}}\n{line}\n").as_bytes());
+        assert_eq!(code, Some(1), "{command}: {}", String::from_utf8_lossy(&err));
+        let report = String::from_utf8_lossy(if command == "scan" { &out } else { &err }).into_owned();
+        assert!(report.starts_with("-:2:toolUseResult github-pat [ERK:github-pat:"), "{command}: {report}");
+        if command == "redact" {
+            let lines: Vec<serde_json::Value> =
+                out.split(|&b| b == b'\n').filter(|l| !l.is_empty()).map(|l| serde_json::from_slice(l).expect("JSON line")).collect();
+            let redacted = lines[1]["toolUseResult"].as_str().expect("a string");
+            assert!(redacted.starts_with("[ERK:github-pat:") && !redacted.contains("stdout"), "redacted whole: {redacted}");
+        }
+    }
+
+    let too_deep = (0..5).fold("a\nb".to_owned(), |text, _| serde_json::to_string(&text).expect("encode"));
+    let input = format!("{{\"ok\":1}}\n{{\"text\":{}}}\n", serde_json::to_string(&too_deep).expect("encode"));
+    for command in ["scan", "redact"] {
+        let (code, out, err) = run_erk(&[command, "--transcript"], input.as_bytes());
+        assert_eq!(code, Some(2), "{command}");
+        assert!(out.is_empty(), "{command}: nothing on stdout");
+        assert_eq!(
+            String::from_utf8_lossy(&err),
+            "erk: -: line 2: a string holds text escaped more than 4 times over, too deep to be scanned\n"
+        );
+    }
+}
+
 /// A path too long to scan is not in the report, not even in part: a secret in it could be cut. Its
 /// finding is reported and redacted, and the JSON report says that it is not complete.
 #[test]
