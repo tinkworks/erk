@@ -49,6 +49,8 @@ pub struct Hits {
 pub(crate) struct Pass {
     /// Every assignment of a secret-like key, sorted by syntax (`context::Walk`).
     pub(crate) assignments: OnceLock<crate::context::Walk>,
+    /// Every provider key, and where the other detectors' literals are.
+    pub(crate) index: OnceLock<crate::index::Index>,
 }
 
 impl Hits {

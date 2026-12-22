@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 use crate::digest::{DIGEST_LEN, Digest};
+use crate::literals::find_byte;
 
 /// The name of a family of secrets, such as `github-token` or `password-field`.
 ///
@@ -128,8 +129,7 @@ pub(crate) fn placeholder_len(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn placeholder_spans(text: &[u8], written: impl Fn(&[u8]) -> bool) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     let mut at = 0usize;
-    while let Some(open) = text.get(at..).and_then(|rest| rest.iter().position(|&b| b == b'[')) {
-        let start = at.saturating_add(open);
+    while let Some(start) = find_byte(text, at, b'[') {
         let rest = text.get(start..).unwrap_or_default();
         match placeholder_len(rest) {
             Some(len) => {

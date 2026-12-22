@@ -1365,9 +1365,10 @@ impl Detector for ReferenceConnectionString {
     }
 }
 
-/// The builtin detectors with each walk of the assignments its own, as before #114.
+/// The builtin detectors with each walk of the assignments its own, as before #114, each provider key
+/// looked for on its own and the entropy detector reading every run, as before #122.
 fn reference_detectors() -> Vec<Box<dyn Detector>> {
-    let mut all = crate::formats::detectors();
+    let mut all = crate::formats::reference::detectors();
     all.extend(vec![
         Box::new(Header(HeaderKind::Authorization)) as Box<dyn Detector>,
         Box::new(Header(HeaderKind::ApiKey)),
@@ -1379,7 +1380,7 @@ fn reference_detectors() -> Vec<Box<dyn Detector>> {
         Box::new(ReferenceAssignment(Syntax::Env)),
         Box::new(ReferenceAssignment(Syntax::Generic)),
     ]);
-    all.extend(crate::entropy::detectors());
+    all.push(Box::new(crate::entropy::tests::EveryRun::default()));
     all
 }
 
@@ -1497,7 +1498,7 @@ fn the_shared_walk_finds_what_one_walk_per_syntax_found_in_a_mixed_text() {
 fn the_shared_walk_keeps_each_syntax_in_input_order() {
     let text = b"password=a1\nPASSWORD=b2\n{\"token\": \"c3\"}\nx token=d4\napi_key: e5\nhost=db password=f6\nPASSWORD=g7\n";
     let mut walk = Vec::new();
-    walk_assignments(text, |syntax, value| {
+    walk_assignments(text, &Index::of(text), |syntax, value| {
         walk.push((syntax, String::from_utf8_lossy(text.get(value).unwrap_or_default()).into_owned()));
         false
     });
@@ -1541,6 +1542,34 @@ fn a_walk_kept_for_a_small_sink_is_walked_again_for_a_larger_one() {
     Assignment(Syntax::Generic).detect(text.as_bytes(), &mut large);
     assert!(!large.overflowed());
     assert_eq!(large.into_ranges().len(), 12);
+}
+
+/// The words [`next_marked`] gives, asked from `from` on, are the words [`next_token`] gives that hold
+/// a mark.
+#[track_caller]
+fn same_words(input: &[u8], from: usize, index: &Index, mark: Mark) {
+    let mut at = from;
+    let want = loop {
+        let Some(start) = next_token(input, at) else { break None };
+        let end = skip(input, start, is_key_byte);
+        if mark.literals().next(&input[start..end], 0).is_some() {
+            break Some(start..end);
+        }
+        at = end;
+    };
+    assert_eq!(next_marked(input, from, index, mark), want, "{:?} from {from}", String::from_utf8_lossy(input));
+}
+
+#[test]
+fn every_header_name_and_secret_word_holds_a_mark() {
+    for (name, _) in HEADERS {
+        assert!(Mark::Header.literals().next(name, 0).is_some(), "{}", String::from_utf8_lossy(name));
+        assert!(Mark::Header.literals().next(&name.to_ascii_uppercase(), 0).is_some());
+    }
+    for word in SECRET_WORDS.iter().chain(SECRET_AFTER_A_WORD).chain(SECRET_SUFFIXES).chain(&["key"]) {
+        assert!(mentions_secret(word.as_bytes()), "{word}");
+        assert!(mentions_secret(word.to_ascii_uppercase().as_bytes()), "{word}");
+    }
 }
 
 mod props {
@@ -1602,6 +1631,21 @@ mod props {
 
     fn text(pieces: &[usize]) -> String {
         pieces.iter().map(|&i| PIECES.get(i).copied().unwrap_or_default()).collect()
+    }
+
+    /// Passing over words with no secret word or header name in them passes no other word, from any
+    /// place in the text.
+    #[test]
+    fn marked_words_are_the_words_with_a_mark() {
+        property(text_gen(), |_cx, pieces: Vec<usize>| {
+            let input = text(&pieces);
+            let index = Index::of(input.as_bytes());
+            for from in 0..=input.len() {
+                same_words(input.as_bytes(), from, &index, Mark::Secret);
+                same_words(input.as_bytes(), from, &index, Mark::Header);
+            }
+        })
+        .check();
     }
 
     /// Any mix of the syntaxes scans without panicking, and redacting the output again changes

@@ -615,7 +615,8 @@ mod tests {
 
     #[test]
     fn names_are_redacted_before_they_are_cut() {
-        let token = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        // No byte of it is a hex digit, so a placeholder's random digest never holds a part of it (#118).
+        let token = format!("{}{}", "ghp_", "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUV");
         let finding = |position| DocFinding {
             kind: "github-pat".to_owned(),
             placeholder: "[ERK:github-pat:f00dbabe]".to_owned(),

@@ -93,8 +93,9 @@ fn run_inner(args: &Args) -> Result<u8, String> {
     } else if !scan.report.is_empty() {
         let source_label = source.as_deref().unwrap_or("-");
         let mut out = String::new();
+        let mut lines = super::io::Lines::new(&input);
         for finding in scan.report.findings() {
-            let (line, col) = super::io::line_col(&input, finding.range().start);
+            let (line, col) = lines.line_col(finding.range().start);
             out.push_str(&format!("{source_label}:{line}:{col} {} {}", finding.kind(), finding.placeholder()));
             if let Some(label) = finding.label() {
                 out.push_str(" label ");

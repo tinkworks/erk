@@ -24,11 +24,14 @@
 //! [`PrivateKeyBlock`], [`GitlabPat`]). `README.md` lists every format and is checked against this
 //! file by a test.
 //!
-//! Scanning does no more than linear work per prefix found and never reads past the input.
+//! One walk of the text finds the prefixes of every format (`index.rs`). Scanning does no more than
+//! linear work per prefix found and never reads past the input.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use crate::detect::{Detector, Hits};
+use crate::index::Index;
 use crate::report::{Kind, KindName};
 
 /// The characters a key's body is made of.
@@ -137,7 +140,7 @@ fn is_distinctive(prefix: &[u8]) -> bool {
 /// The prefixes of the formats that glue ([`Format::glues`]), so a run of one format can be cut
 /// where a key of another starts.
 fn glue_prefixes() -> &'static [&'static [u8]] {
-    static PREFIXES: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
+    static PREFIXES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
     PREFIXES.get_or_init(|| formats().iter().flat_map(|f| f.prefixes.iter().copied().filter(|p| f.glues(p))).collect())
 }
 
@@ -161,101 +164,152 @@ fn follows_word(input: &[u8], at: usize) -> bool {
 }
 
 impl Format {
-    fn find(&self, input: &[u8], hits: &mut Hits) {
-        // Each prefix's next occurrence, so one that is far off is searched for once, not per hit.
-        let mut next = vec![Next::Unknown; self.prefixes.len()];
-        let mut at = 0;
-        // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
-        while at < input.len() && !hits.overflowed() {
-            let Some((start, prefix_len)) = self.next_prefix(input, at, &mut next) else { return };
-            at = start.saturating_add(1);
-            let glues = self.glues(input.get(start..start.saturating_add(prefix_len)).unwrap_or_default());
-            let after_word = follows_word(input, start);
-            if after_word && !glues {
-                continue;
-            }
-            let body_start = start.saturating_add(prefix_len);
-            let run = run_len(input, body_start, self.class, self.max_body().saturating_add(1));
-            let mut end = body_start.saturating_add(run);
-            let mut ok = self.body.contains(&run) && !input.get(end).is_some_and(|&b| is_word(b));
-            if !ok
-                && glues
-                && let Some(exact) = self.exact_body()
-                && run >= exact
-                && glue_prefix_at(input, body_start.saturating_add(exact))
-            {
-                // A full body, then another key: `ghp_<36>ghp_<36>`.
-                end = body_start.saturating_add(exact);
-                ok = true;
-            }
-            if ok && after_word {
-                ok = mixed(input.get(body_start..end).unwrap_or_default());
-            }
-            if ok {
-                hits.push(start..end);
-                at = end;
-            } else if !self.class.has_separator() && !glues {
-                // A prefix inside this run follows a word byte, so it cannot start a key either.
-                at = at.max(end);
-            }
+    /// The end of the key whose prefix, one that glues or not, is at `start`, if it is a key, and
+    /// where the search for this format's next prefix goes on.
+    fn key_at(&self, input: &[u8], start: usize, prefix_len: usize, glues: bool) -> (Option<usize>, usize) {
+        let mut at = start.saturating_add(1);
+        let after_word = follows_word(input, start);
+        if after_word && !glues {
+            return (None, at);
         }
-    }
-
-    /// The start and length of the first prefix at or after `from`. `next` holds, per prefix, where
-    /// it was last found; `from` never decreases between calls, so each prefix is searched once
-    /// over the input in all.
-    fn next_prefix(&self, input: &[u8], from: usize, next: &mut [Next]) -> Option<(usize, usize)> {
-        let mut best: Option<(usize, usize)> = None;
-        for (prefix, cached) in self.prefixes.iter().zip(next.iter_mut()) {
-            let found = match *cached {
-                Next::Absent => None,
-                Next::At(start) if start >= from => Some(start),
-                Next::At(_) | Next::Unknown => find_from(input, from, prefix),
-            };
-            *cached = found.map_or(Next::Absent, Next::At);
-            if let Some(start) = found
-                && best.is_none_or(|(b, _)| start < b)
-            {
-                best = Some((start, prefix.len()));
-            }
+        let body_start = start.saturating_add(prefix_len);
+        let run = run_len(input, body_start, self.class, self.max_body().saturating_add(1));
+        let mut end = body_start.saturating_add(run);
+        let mut ok = self.body.contains(&run) && !input.get(end).is_some_and(|&b| is_word(b));
+        if !ok
+            && glues
+            && let Some(exact) = self.exact_body()
+            && run >= exact
+            && glue_prefix_at(input, body_start.saturating_add(exact))
+        {
+            // A full body, then another key: `ghp_<36>ghp_<36>`.
+            end = body_start.saturating_add(exact);
+            ok = true;
         }
-        best
+        if ok && after_word {
+            ok = mixed(input.get(body_start..end).unwrap_or_default());
+        }
+        if ok {
+            return (Some(end), end);
+        }
+        if !self.class.has_separator() && !glues {
+            // A prefix inside this run follows a word byte, so it cannot start a key either.
+            at = at.max(end);
+        }
+        (None, at)
     }
 }
 
-/// Where a prefix was last found.
+/// A text a key starts with, and whose key it then is.
 #[derive(Clone, Copy)]
-enum Next {
-    Unknown,
-    /// There is none at or after the position it was last searched from.
-    Absent,
-    At(usize),
+struct Start {
+    /// The detector's place in [`detectors`].
+    detector: usize,
+    text: &'static [u8],
+    /// [`Format::glues`] of this prefix.
+    glues: bool,
 }
 
-/// The start of the first `prefix` at or after `from`.
-fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
-    let &first = prefix.first()?;
-    let mut at = from;
-    while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
-        let start = at.saturating_add(offset);
-        if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
-            return Some(start);
-        }
-        at = start.saturating_add(1);
+/// The places in [`detectors`] after the formats'.
+#[derive(Clone, Copy, Debug)]
+enum Special {
+    Jwt,
+    PrivateKeyBlock,
+    GitlabPat,
+}
+
+impl Special {
+    const ALL: [(Self, &'static [u8]); 3] = [(Self::Jwt, JWT_START), (Self::PrivateKeyBlock, BEGIN), (Self::GitlabPat, GITLAB_PREFIX)];
+
+    fn index(self, formats: usize) -> usize {
+        formats.saturating_add(self as usize)
     }
-    None
+}
+
+/// Every text a provider key starts with, and what reads the key there.
+pub(crate) struct KeyStarts {
+    starts: Vec<Start>,
+    formats: Vec<Format>,
+}
+
+pub(crate) fn key_starts() -> KeyStarts {
+    let formats = formats();
+    let mut starts = Vec::new();
+    for (detector, format) in formats.iter().enumerate() {
+        starts.extend(format.prefixes.iter().map(|&text| Start { detector, text, glues: format.glues(text) }));
+    }
+    let special = Special::ALL.iter().map(|&(special, text)| Start { detector: special.index(formats.len()), text, glues: false });
+    starts.extend(special);
+    KeyStarts { starts, formats }
+}
+
+impl KeyStarts {
+    /// The texts, in order; the other methods take a text's place in it.
+    pub(crate) fn texts(&self) -> impl Iterator<Item = &'static [u8]> {
+        self.starts.iter().map(|start| start.text)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// How many detectors there are.
+    pub(crate) fn detectors(&self) -> usize {
+        self.formats.len().saturating_add(Special::ALL.len())
+    }
+
+    /// The place in [`detectors`] of the detector whose key starts with the text at `which`.
+    pub(crate) fn detector(&self, which: usize) -> Option<usize> {
+        self.starts.get(which).map(|start| start.detector)
+    }
+
+    /// Reads the key whose text at `which` is at `start` of `input`: its end, if it is a key, and where
+    /// its detector looks for the next one. A detector reads its own starts in turn, as it would alone,
+    /// so one detector's key never hides another's.
+    pub(crate) fn key_at(&self, input: &[u8], start: usize, which: usize) -> (Option<usize>, usize) {
+        let Some(&Start { detector, text, glues }) = self.starts.get(which) else { return (None, start.saturating_add(1)) };
+        match self.formats.get(detector) {
+            Some(format) => format.key_at(input, start, text.len(), glues),
+            None if text == JWT_START => Jwt::key_at(input, start),
+            None if text == BEGIN => PrivateKeyBlock::key_at(input, start),
+            None => GitlabPat::key_at(input, start),
+        }
+    }
+}
+
+/// True if `text` is the prefix of a format, with no body.
+pub(crate) fn is_prefix(text: &[u8]) -> bool {
+    static PREFIXES: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    PREFIXES.get_or_init(|| formats().iter().flat_map(|f| f.prefixes.iter().copied()).collect()).contains(&text)
+}
+
+/// Pushes the keys of the detector at `detector` of [`detectors`], in input order. Stops only once a
+/// hit was refused: the scan then fails, so no secret is left unredacted.
+fn push_keys(input: &[u8], detector: usize, hits: &mut Hits) {
+    Index::with(input, hits, |index, hits| {
+        for key in index.keys(detector) {
+            if hits.overflowed() {
+                return;
+            }
+            hits.push(key.clone());
+        }
+    });
 }
 
 /// A [`Format`] as a [`Detector`].
-struct Fixed(Format);
+struct Fixed {
+    kind: Kind,
+    /// Its place in [`detectors`].
+    index: usize,
+}
 
 impl Detector for Fixed {
     fn kind(&self) -> Kind {
-        self.0.kind
+        self.kind
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        self.0.find(input, hits);
+        push_keys(input, self.index, hits);
     }
 }
 
@@ -342,40 +396,47 @@ const JWT_MIN_HEADER: usize = 8;
 const JWT_MIN_PAYLOAD: usize = 8;
 const JWT_MIN_SIGNATURE: usize = 10;
 
+/// Base64 of `{"`.
+const JWT_START: &[u8] = b"eyJ";
+
+impl Jwt {
+    /// The end of the token that starts with the `eyJ` at `start`, if it is one, and where the search
+    /// goes on.
+    fn key_at(input: &[u8], start: usize) -> (Option<usize>, usize) {
+        let at = start.saturating_add(1);
+        if start.checked_sub(1).and_then(|p| input.get(p)).is_some_and(|&b| is_url_safe(b)) {
+            return (None, at);
+        }
+        let header = run_len(input, start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+        let dot1 = start.saturating_add(header);
+        // Another `eyJ` inside this first part follows a url-safe byte, so the search skips the part.
+        let miss = (None, at.max(dot1));
+        if !(JWT_MIN_HEADER..=JWT_PART_LIMIT).contains(&header) || input.get(dot1) != Some(&b'.') {
+            return miss;
+        }
+        let payload_start = dot1.saturating_add(1);
+        if input.get(payload_start..payload_start.saturating_add(3)) != Some(JWT_START) {
+            return miss;
+        }
+        let payload = run_len(input, payload_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+        let dot2 = payload_start.saturating_add(payload);
+        if !(JWT_MIN_PAYLOAD..=JWT_PART_LIMIT).contains(&payload) || input.get(dot2) != Some(&b'.') {
+            return miss;
+        }
+        let sig_start = dot2.saturating_add(1);
+        let sig = run_len(input, sig_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
+        let end = sig_start.saturating_add(sig);
+        if (JWT_MIN_SIGNATURE..=JWT_PART_LIMIT).contains(&sig) { (Some(end), end) } else { miss }
+    }
+}
+
 impl Detector for Jwt {
     fn kind(&self) -> Kind {
         Kind::of::<Self>()
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        let mut at = 0;
-        while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, b"eyJ")) else { return };
-            let start = at.saturating_add(offset);
-            at = start.saturating_add(1);
-            if start.checked_sub(1).and_then(|p| input.get(p)).is_some_and(|&b| is_url_safe(b)) {
-                continue;
-            }
-            let header = run_len(input, start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
-            let dot1 = start.saturating_add(header);
-            let ok_header = (JWT_MIN_HEADER..=JWT_PART_LIMIT).contains(&header) && input.get(dot1) == Some(&b'.');
-            let payload_start = dot1.saturating_add(1);
-            let payload = run_len(input, payload_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
-            let dot2 = payload_start.saturating_add(payload);
-            let ok_payload = (JWT_MIN_PAYLOAD..=JWT_PART_LIMIT).contains(&payload)
-                && input.get(payload_start..payload_start.saturating_add(3)) == Some(b"eyJ")
-                && input.get(dot2) == Some(&b'.');
-            let sig_start = dot2.saturating_add(1);
-            let sig = run_len(input, sig_start, Class::UrlSafe, JWT_PART_LIMIT.saturating_add(1));
-            let end = sig_start.saturating_add(sig);
-            if ok_header && ok_payload && (JWT_MIN_SIGNATURE..=JWT_PART_LIMIT).contains(&sig) {
-                hits.push(start..end);
-                at = end;
-            } else {
-                // Another `eyJ` inside this first part follows a url-safe byte, so skip the part.
-                at = at.max(dot1);
-            }
-        }
+        push_keys(input, Special::Jwt.index(formats().len()), hits);
     }
 }
 
@@ -417,6 +478,12 @@ fn pem_body_len(body: &[u8]) -> usize {
 }
 
 impl PrivateKeyBlock {
+    /// The end of the block that starts at `start`, if it is one, and where the search goes on.
+    fn key_at(input: &[u8], start: usize) -> (Option<usize>, usize) {
+        let end = Self::block_end(input, start);
+        (end, end.unwrap_or(start.saturating_add(1)))
+    }
+
     /// The end of the block that starts at `start`, if it is one.
     pub(crate) fn block_end(input: &[u8], start: usize) -> Option<usize> {
         let label_start = start.saturating_add(BEGIN.len());
@@ -455,16 +522,7 @@ impl Detector for PrivateKeyBlock {
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        let mut at = 0;
-        while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, BEGIN)) else { return };
-            let start = at.saturating_add(offset);
-            at = start.saturating_add(1);
-            if let Some(end) = Self::block_end(input, start) {
-                hits.push(start..end);
-                at = end;
-            }
-        }
+        push_keys(input, Special::PrivateKeyBlock.index(formats().len()), hits);
     }
 }
 
@@ -493,6 +551,28 @@ fn lower_alnum_run(input: &[u8], at: usize, limit: usize) -> usize {
 }
 
 impl GitlabPat {
+    /// The end of the token whose `glpat-` is at `start`, if it is one, and where the search goes on.
+    fn key_at(input: &[u8], start: usize) -> (Option<usize>, usize) {
+        let at = start.saturating_add(1);
+        if follows_word(input, start) {
+            return (None, at);
+        }
+        let body_start = start.saturating_add(GITLAB_PREFIX.len());
+        let payload = run_len(input, body_start, Class::UrlSafe, GITLAB_PAYLOAD_MAX.saturating_add(1));
+        let after = body_start.saturating_add(payload);
+        // A dot is a non-word boundary, so a classic 20-byte token before one is still a hit. A
+        // 27-300 byte payload before a dot must have a valid routable suffix to hit; a 20-byte
+        // payload is never routable.
+        let end = if payload == GITLAB_CLASSIC_LEN && !input.get(after).is_some_and(|&b| is_word(b)) {
+            Some(after)
+        } else if input.get(after) == Some(&b'.') && (GITLAB_PAYLOAD_MIN..=GITLAB_PAYLOAD_MAX).contains(&payload) {
+            Self::routable_end(input, after)
+        } else {
+            None
+        };
+        (end, end.unwrap_or(at))
+    }
+
     /// The end of a routable suffix whose first dot is at `dot`, or `None` when the suffix is neither
     /// `.<2 lower-alnum>.<9 lower-alnum>` nor `.<9 lower-alnum>` followed by a non-word byte.
     fn routable_end(input: &[u8], dot: usize) -> Option<usize> {
@@ -513,44 +593,23 @@ impl Detector for GitlabPat {
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        let mut at = 0;
-        while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, GITLAB_PREFIX)) else { return };
-            let start = at.saturating_add(offset);
-            at = start.saturating_add(1);
-            if follows_word(input, start) {
-                continue;
-            }
-            let body_start = start.saturating_add(GITLAB_PREFIX.len());
-            let payload = run_len(input, body_start, Class::UrlSafe, GITLAB_PAYLOAD_MAX.saturating_add(1));
-            let after = body_start.saturating_add(payload);
-            // A dot is a non-word boundary, so a classic 20-byte token before one is still a hit. A
-            // 27-300 byte payload before a dot must have a valid routable suffix to hit; a 20-byte
-            // payload is never routable.
-            let end = if payload == GITLAB_CLASSIC_LEN && !input.get(after).is_some_and(|&b| is_word(b)) {
-                Some(after)
-            } else if input.get(after) == Some(&b'.') && (GITLAB_PAYLOAD_MIN..=GITLAB_PAYLOAD_MAX).contains(&payload) {
-                Self::routable_end(input, after)
-            } else {
-                None
-            };
-            if let Some(end) = end {
-                hits.push(start..end);
-                at = end;
-            }
-        }
+        push_keys(input, Special::GitlabPat.index(formats().len()), hits);
     }
 }
 
 /// Every provider-key detector, one per line of `formats!`, then the JWT, private key block and
 /// routable GitLab PAT ones.
 pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
-    let mut all: Vec<Box<dyn Detector>> = formats().into_iter().map(|f| Box::new(Fixed(f)) as Box<dyn Detector>).collect();
+    let mut all: Vec<Box<dyn Detector>> =
+        formats().into_iter().enumerate().map(|(index, f)| Box::new(Fixed { kind: f.kind, index }) as Box<dyn Detector>).collect();
     all.push(Box::new(Jwt));
     all.push(Box::new(PrivateKeyBlock));
     all.push(Box::new(GitlabPat));
     all
 }
+
+#[cfg(test)]
+pub(crate) mod reference;
 
 #[cfg(test)]
 mod tests {
@@ -1101,6 +1160,62 @@ mod tests {
         use tear_pbt::property;
 
         use super::*;
+
+        /// The shared walk gives every detector the keys it finds on its own, in the same order, and
+        /// overflows at the same push: over runs of prefixes, bodies of about the right length and
+        /// separators, which glue keys together, cut them short and put a prefix inside a body.
+        #[test]
+        fn one_walk_finds_what_each_detector_finds_alone() {
+            let all = formats();
+            let mut starts: Vec<&[u8]> = all.iter().flat_map(|f| f.prefixes.iter().copied()).collect();
+            starts.extend([JWT_START, b".eyJ", BEGIN, b"-----BEGIN PRIVATE KEY-----\n", b"\n-----END PRIVATE KEY-----", GITLAB_PREFIX]);
+            let lengths: Vec<usize> = all.iter().flat_map(|f| [f.body.start, f.max_body()]).chain([1, 2, 9, 20, 27, 300]).collect();
+            let classes = [Class::Alnum, Class::Hex, Class::UpperAlnum, Class::UrlSafe, Class::UrlSafeDot];
+            let separators: [&[u8]; 8] = [b"", b" ", b"\n", b".", b"_", b"-", b"x", b"\xc3\xa9"];
+            let last = |len: usize| len.saturating_sub(1);
+            let piece = gens::tuple((
+                gens::usize_range(0..=last(starts.len())),
+                gens::usize_range(0..=last(lengths.len())),
+                gens::usize_range(0..=5),
+                gens::usize_range(0..=last(classes.len())),
+                gens::usize_range(0..=last(separators.len())),
+            ));
+            let (shared, alone) = (detectors(), reference::detectors());
+            assert_eq!(shared.len(), alone.len());
+            property(gens::vec(piece, 0..=12), |cx, pieces: Vec<(usize, usize, usize, usize, usize)>| {
+                let mut input = Vec::new();
+                for (start, len, off, class, separator) in pieces {
+                    input.extend_from_slice(starts[start]);
+                    // Mostly a length some format wants; else none, or one byte off.
+                    let len = match off {
+                        0 => 0,
+                        1 => lengths[len].saturating_sub(1),
+                        2 => lengths[len].saturating_add(1),
+                        _ => lengths[len],
+                    };
+                    input.extend_from_slice(body(classes[class], len).as_bytes());
+                    input.extend_from_slice(separators[separator]);
+                }
+                for room in [0, 1, usize::MAX] {
+                    let pass = std::sync::Arc::new(crate::detect::Pass::default());
+                    for (one, other) in shared.iter().zip(&alone) {
+                        let mut got = Hits::new(room).in_pass(pass.clone());
+                        one.detect(&input, &mut got);
+                        let mut want = Hits::new(room);
+                        other.detect(&input, &mut want);
+                        prop_assert_eq!(one.kind(), other.kind());
+                        prop_assert_eq!(got.overflowed(), want.overflowed(), "{}", one.kind());
+                        let want = want.into_ranges();
+                        if !want.is_empty() {
+                            cx.collect("a key");
+                        }
+                        prop_assert_eq!(got.into_ranges(), want, "{}", one.kind());
+                    }
+                }
+            })
+            .cover("a key", 20.0)
+            .check();
+        }
 
         /// A key of every format, with a body made only of bytes a placeholder's kind holds (so it
         /// fits in one) or of any byte of its class, inside a placeholder the scanner did not write:

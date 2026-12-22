@@ -47,6 +47,20 @@ fn token(seed: u64, alphabet: &[u8], len: usize) -> String {
     }
 }
 
+/// [`Entropy`] as it was before #122: it reads every run, short ones too.
+#[derive(Default)]
+pub(crate) struct EveryRun(Entropy);
+
+impl Detector for EveryRun {
+    fn kind(&self) -> Kind {
+        self.0.kind()
+    }
+
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        self.0.read(input, hits, |_, at, _| at);
+    }
+}
+
 fn entropy_only() -> Scanner {
     Scanner::new(detectors())
 }
@@ -1104,6 +1118,74 @@ mod props {
             for range in hits.into_ranges() {
                 prop_assert!(range.start < range.end && range.end <= input.len());
             }
+        })
+        .check();
+    }
+
+    /// Runs of printable bytes one short of the least token, that long and one longer, with what ends a
+    /// run, hides its end or starts a block between them.
+    const RUNS: &[&str] = &[
+        "aB3$kQ9z!7Xw(2",
+        "aB3$kQ9z!7Xw(2m",
+        "aB3$kQ9z!7Xw(2mL",
+        "aB3$kQ9z!7Xw(2mLp",
+        "aB3xkQ9zT7Xwq2mLpR5v",
+        "aB3",
+        "z(9",
+        "plain words ",
+        " ",
+        "\n",
+        "\t",
+        "\\",
+        "\\n",
+        "\\u00e9",
+        "\\x4",
+        "é",
+        "\0",
+        "\"",
+        "[",
+        "[ERK:high-entropy:0123abcd]",
+        "[ERK:x]",
+        "-----BEGIN",
+        "-----BEGIN CERTIFICATE-----\n",
+        "-----BEGIN PRIVATE KEY-----\n",
+        "-----BEGIN API KEY-----\n",
+        "\n-----END CERTIFICATE-----",
+        "\n-----END PRIVATE KEY-----\n",
+        "-",
+    ];
+
+    /// Passing over short runs finds what reading every run finds, in the same order, and overflows
+    /// at the same push.
+    #[test]
+    fn passing_over_short_runs_finds_what_reading_every_run_finds() {
+        property(gens::vec(gens::usize_range(0..=RUNS.len().saturating_sub(1)), 0..=40), |cx, pieces: Vec<usize>| {
+            let input: String = pieces.iter().map(|&i| RUNS.get(i).copied().unwrap_or_default()).collect();
+            let opaque = || crate::report::placeholder_spans(input.as_bytes(), |kind| kind == b"high-entropy");
+            for room in [0, 1, usize::MAX] {
+                let mut skipping = Hits::new(room).with_opaque(opaque().into());
+                Entropy::default().detect(input.as_bytes(), &mut skipping);
+                let mut every = Hits::new(room).with_opaque(opaque().into());
+                EveryRun::default().detect(input.as_bytes(), &mut every);
+                prop_assert_eq!(skipping.overflowed(), every.overflowed());
+                let every = every.into_ranges();
+                if !every.is_empty() {
+                    cx.collect("a hit");
+                }
+                prop_assert_eq!(skipping.into_ranges(), every, "{input:?}");
+            }
+        })
+        .cover("a hit", 20.0)
+        .check();
+    }
+
+    #[test]
+    fn passing_over_short_runs_finds_the_same_in_any_bytes() {
+        property(gens::bytes_len(0..=200), |_cx, input: Vec<u8>| {
+            let (mut skipping, mut every) = (Hits::new(usize::MAX), Hits::new(usize::MAX));
+            Entropy::default().detect(&input, &mut skipping);
+            EveryRun::default().detect(&input, &mut every);
+            prop_assert_eq!(skipping.into_ranges(), every.into_ranges());
         })
         .check();
     }

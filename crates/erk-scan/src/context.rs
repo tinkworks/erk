@@ -33,6 +33,8 @@
 use std::ops::Range;
 
 use crate::detect::{Detector, Hits};
+use crate::index::{Index, Mark};
+use crate::literals::find_byte;
 use crate::report::{Kind, KindName};
 
 macro_rules! kinds {
@@ -132,10 +134,7 @@ fn skip_blank(input: &[u8], at: usize) -> usize {
 fn line_end(input: &[u8], at: usize) -> usize {
     let limit = at.saturating_add(MAX_QUOTED).min(input.len());
     let Some(rest) = input.get(at..limit) else { return at };
-    match rest.iter().position(|&b| b == b'\n') {
-        Some(offset) => at.saturating_add(offset),
-        None => limit,
-    }
+    find_byte(rest, 0, b'\n').map_or(limit, |offset| at.saturating_add(offset))
 }
 
 /// `range` without trailing blanks and `\r`.
@@ -157,6 +156,41 @@ fn next_token(input: &[u8], from: usize) -> Option<usize> {
             return Some(start);
         }
         at = skip(input, start, is_key_byte);
+    }
+}
+
+/// The literals the detectors of this file start from, in any case, and the families that do:
+///
+/// - every name in [`HEADERS`] holds one of [`Mark::Header`];
+/// - every key [`mentions_secret`] accepts holds one of [`Mark::Secret`], and no other key does;
+/// - every URL holds a `://`.
+pub(crate) const MARKS: &[(&[u8], &[Mark])] = &[
+    (b"://", &[Mark::Url]),
+    (b"authorization", &[Mark::Header]),
+    (b"cookie", &[Mark::Header]),
+    (b"key", &[Mark::Header, Mark::Secret]),
+    (b"pass", &[Mark::Secret]),
+    (b"pwd", &[Mark::Secret]),
+    (b"secret", &[Mark::Secret]),
+    (b"token", &[Mark::Header, Mark::Secret]),
+];
+
+/// The first key word starting at or after `from`, as [`next_token`] finds it, that holds a literal of
+/// `mark`: its range. The caller would drop every word passed over. `index` is of `input`.
+///
+/// Linear over a walk that goes on from the word's end or later: a word is read back from a mark once.
+fn next_marked(input: &[u8], from: usize, index: &Index, mark: Mark) -> Option<Range<usize>> {
+    let mut at = from;
+    loop {
+        let found = index.next(input, at, mark)?;
+        let back = input.get(at..found).unwrap_or_default().iter().rev().take_while(|&&b| is_key_byte(b)).count();
+        let start = found.saturating_sub(back);
+        let end = skip(input, found, is_key_byte);
+        if !before(input, start).is_some_and(is_key_byte) {
+            return Some(start..end);
+        }
+        // `from` is inside this word: it started before.
+        at = end;
     }
 }
 
@@ -432,7 +466,7 @@ fn words(key: &[u8]) -> Vec<String> {
 
 /// A cheap first filter: `key` has a secret word somewhere in it, in any case.
 fn mentions_secret(key: &[u8]) -> bool {
-    [b"pass".as_slice(), b"pwd", b"secret", b"token", b"key"].iter().any(|n| key.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+    Mark::Secret.literals().next(key, 0).is_some()
 }
 
 /// What `key` says about its value, or `None` when it is no key worth reading.
@@ -529,14 +563,19 @@ struct Found {
 /// The walk is the same for every syntax, so the detectors of one pass share it: the first to ask
 /// makes a [`Walk`] of the text, the others read it (#114).
 fn assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
+    Index::with(input, hits, |index, hits| assignments_in(input, index, want, hits));
+}
+
+/// [`assignments`] of `input`, whose index is `index`.
+fn assignments_in(input: &[u8], index: &Index, want: Syntax, hits: &mut Hits) {
     let need = hits.most_pushes();
     let pass = hits.pass();
     let local;
     let erk = |range: &Range<usize>| hits.only_placeholders(input, range.clone());
-    let walk = match pass.assignments.get_or_init(|| Walk::of(input, need, erk)) {
+    let walk = match pass.assignments.get_or_init(|| Walk::of(input, index, need, erk)) {
         shared if shared.serves(input, need) => shared,
         _ => {
-            local = Walk::of(input, need, erk);
+            local = Walk::of(input, index, need, erk);
             &local
         }
     };
@@ -568,7 +607,7 @@ impl Walk {
     /// Walks `input`, keeping at most `most` values per syntax: a detector whose sink takes at most
     /// `most` pushes has overflowed by then, and stops. A value that is only placeholders the scan
     /// could have written (`erk`) holds no secret and is not kept.
-    fn of(input: &[u8], most: usize, erk: impl Fn(&Range<usize>) -> bool) -> Self {
+    fn of(input: &[u8], index: &Index, most: usize, erk: impl Fn(&Range<usize>) -> bool) -> Self {
         let mut walk = Self {
             text: (input.as_ptr() as usize, input.len()),
             most,
@@ -578,7 +617,7 @@ impl Walk {
             env: Vec::new(),
             generic: Vec::new(),
         };
-        walk_assignments(input, |syntax, value| {
+        walk_assignments(input, index, |syntax, value| {
             let most = walk.most;
             let values = walk.values_mut(syntax);
             if values.len() < most && !erk(&value) {
@@ -622,12 +661,11 @@ impl Walk {
 
 /// Calls `found` with the syntax and value of each assignment of a secret-like key, in input order,
 /// until it returns true.
-fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
+fn walk_assignments(input: &[u8], index: &Index, mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
     let mut lines = DsnLines::default();
     let mut at = 0;
-    while at < input.len() {
-        let Some(token) = next_token(input, at) else { return };
-        let end = skip(input, token, is_key_byte);
+    // Only words that hold a secret word can be keys worth reading ([`mentions_secret`]).
+    while let Some(Range { start: token, end }) = next_marked(input, at, index, Mark::Secret) {
         at = end;
         let start = after_escape(input, token, end);
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
@@ -1596,10 +1634,14 @@ fn is_scheme_byte(b: u8) -> bool {
 /// `@` after it is no password; with one (`https://host:8443/@me`) the digits may be a password
 /// and are redacted. A URL with a user and no password is no hit.
 fn urls(input: &[u8], db: bool, hits: &mut Hits) {
+    Index::with(input, hits, |index, hits| urls_in(input, index, db, hits));
+}
+
+/// [`urls`] of `input`, whose index is `index`.
+fn urls_in(input: &[u8], index: &Index, db: bool, hits: &mut Hits) {
     let mut at = 0;
     while !hits.overflowed() {
-        let Some(offset) = input.get(at..).and_then(|rest| rest.windows(3).position(|w| w == b"://")) else { return };
-        let sep = at.saturating_add(offset);
+        let Some(sep) = index.next(input, at, Mark::Url) else { return };
         let authority = sep.saturating_add(3);
         at = authority;
         let mut scheme_start = sep;
@@ -1716,10 +1758,15 @@ const AUTH_SCHEMES: &[&[u8]] = &[
 /// (`"Authorization: Bearer …\r\n"`) ends where the string's escape starts; a quoted value is the
 /// inside of its quotes.
 fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+    Index::with(input, hits, |index, hits| headers_in(input, index, which, hits));
+}
+
+/// [`headers`] of `input`, whose index is `index`.
+fn headers_in(input: &[u8], index: &Index, which: HeaderKind, hits: &mut Hits) {
     let mut at = 0;
-    while at < input.len() && !hits.overflowed() {
-        let Some(token) = next_token(input, at) else { return };
-        let end = skip(input, token, is_key_byte);
+    while !hits.overflowed() {
+        // Only words that hold a part of a header's name can be one.
+        let Some(Range { start: token, end }) = next_marked(input, at, index, Mark::Header) else { return };
         at = end;
         let start = after_escape(input, token, end);
         let name = input.get(start..end).unwrap_or_default();
