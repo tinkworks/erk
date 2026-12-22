@@ -26,15 +26,18 @@ without the key an attacker cannot forge tags; corrupting a row causes an error 
 false match.
 
 `Store::open` loads the key file if present, otherwise creates it with 32 random bytes from
-`ring::rand::SystemRandom` and `create_new` so an existing key is never overwritten. On Unix the key
+`ring::rand::SystemRandom`, whole or not at all, and never overwrites an existing key. On Unix the key
 file is created mode `0600` and an existing key with any group or other permission bit is refused;
 a parent directory we create is mode `0700`. On Windows no ACL is changed (std exposes none); the
 key inherits the profile directory's ACL, which is a known limitation. Keep the key apart from the
 store: one stolen file must not permit offline guesses. Losing or rotating the key means
 re-enrolling the secrets from their sources.
 
-The store file is written atomically on Unix (a temporary `0600` file in the same directory, then
-rename); other platforms replace the target on a best-effort basis. The key is never exposed by the
+The store file is replaced in one step (a temporary file in the same directory, `0600` on Unix, then
+rename), so a stopped process leaves the old store or the new one, and perhaps the temporary file,
+which holds no secret either. Each change holds a lock on the empty file `.<store name>.lock` beside
+the store and starts from what the store holds then, so processes that change it at the same time
+lose nothing; one that waits longer than 30 seconds fails. The key is never exposed by the
 library API, logged, or written into the store.
 
 ## API
@@ -42,6 +45,9 @@ library API, logged, or written into the store.
 - `Store::open(store_path, key_path) -> Result<Store, StoreError>`
 - `Store::add(&mut self, label, secret) -> Result<(), StoreError>`: unique labels; a duplicate is
   `StoreError::DuplicateLabel`; validates length 16..=4096 and the label.
+- `Store::add_all(&mut self, secrets) -> Result<(), StoreError>`: many `(label, secret)` pairs with one
+  save, all of them or none.
+- `Store::saves(&self) -> u64`: how many times this `Store` has written its file.
 - `Store::remove(&mut self, label) -> Result<bool, StoreError>`: `true` if an entry was removed,
   `false` when absent.
 - `Store::list(&self) -> Vec<&str>`: sorted labels only, never secrets or lengths.

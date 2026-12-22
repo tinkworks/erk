@@ -3,9 +3,9 @@
 //!
 //! The pure keyed-hash types live in [`erk_scan`]; this crate is the I/O side. A [`Store`] owns the
 //! key and an immutable-sorted list of [`Entry`] values. [`Store::add`] enrolls a secret, drops the
-//! bytes and writes the JSON file atomically; [`Store::list`] returns labels only; [`Store::remove`]
-//! deletes an entry by label. The key lives in a separate 0600 file (see [`Store::open`]), never in
-//! the store file.
+//! bytes and replaces the JSON file in one step, and [`Store::add_all`] does so once for many
+//! secrets; [`Store::list`] returns labels only; [`Store::remove`] deletes an entry by label. The key
+//! lives in a separate 0600 file (see [`Store::open`]), never in the store file.
 //!
 //! erk is a best effort, not a guarantee: a secret transformed or not enrolled is missed, and a
 //! lost key makes the store useless. Labels are clear text, so do not put a secret in a label.
@@ -18,6 +18,7 @@ use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use erk_scan::{EnrollError, Entry, KEY_LEN, Key, Matcher, MatcherError, Record, RecordError, enroll};
 use ring::rand::SecureRandom;
@@ -31,6 +32,7 @@ pub struct Store {
     path: PathBuf,
     key: Key,
     entries: Vec<Entry>,
+    saves: u64,
 }
 
 /// A store operation failed. No variant holds a secret or quotes file content.
@@ -107,12 +109,22 @@ struct StoreFile {
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// How many names to try for a temporary file before giving up: one is taken only when a stopped
+/// process with the same id left its file behind.
+const TEMP_NAMES: usize = 100;
+
+/// How long a change waits for another process to finish its own.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+/// How long it sleeps between looks at the lock.
+const LOCK_POLL: Duration = Duration::from_millis(10);
+
 impl Store {
     /// Opens the store at `store_path` with the key at `key_path`.
     ///
     /// The key file is loaded if present (exactly 32 bytes; on Unix it must have no group or other
     /// permission bits), otherwise created with 32 random bytes from the OS RNG, mode `0600`,
-    /// without overwriting an existing file. A parent directory we create is mode `0700` on Unix.
+    /// without overwriting an existing file; of two processes that create it at once, both use the
+    /// key of the first. A parent directory we create is mode `0700` on Unix.
     /// Then the store JSON is loaded if present: version 1, every record validated, entries unique
     /// by label and sorted by label. A missing store file is an empty store; it is written on the
     /// first [`add`](Self::add) or [`remove`](Self::remove).
@@ -125,42 +137,64 @@ impl Store {
         ensure_parent_dir(&store_path)?;
         let key = load_or_create_key(key_path)?;
         let entries = load_entries(&store_path, &key)?;
-        Ok(Store { path: store_path, key, entries })
+        Ok(Store { path: store_path, key, entries, saves: 0 })
     }
 
-    /// Enrolls `secret` under `label` and persists the store atomically.
+    /// Enrolls `secret` under `label` and saves the store: [`add_all`](Self::add_all) of one secret.
     ///
     /// Labels are unique: an existing label returns [`StoreError::DuplicateLabel`]. The label is
     /// 1 to 64 printable UTF-8 bytes with no control characters; the secret is 16 to 4096 bytes.
     /// The secret is read once and dropped; only keyed values are written.
     pub fn add(&mut self, label: &str, secret: &[u8]) -> Result<(), StoreError> {
-        let entry = enroll(&self.key, label, secret).map_err(StoreError::Enroll)?;
-        let Err(at) = self.entries.binary_search_by(|entry| entry.label.as_str().cmp(label)) else {
-            return Err(StoreError::DuplicateLabel);
-        };
-        self.entries.insert(at, entry);
-        if let Err(err) = self.persist() {
-            self.entries.remove(at);
-            return Err(err);
-        }
-        Ok(())
+        self.add_all([(label, secret)])
     }
 
-    /// Removes the entry for `label` and persists the store atomically.
+    /// Enrolls every `(label, secret)` and saves the store once, or adds none of them: a label or
+    /// secret that [`add`](Self::add) would refuse, or a label given twice, refuses them all.
+    ///
+    /// The secrets join the entries the file holds now, not those it held when this `Store` was
+    /// opened, and a lock keeps other processes that change the store waiting meanwhile, so no
+    /// change is lost. The file is replaced in one step: a process stopped before that leaves the
+    /// old store. With no secrets, nothing is read or written.
+    pub fn add_all<'a>(&mut self, secrets: impl IntoIterator<Item = (&'a str, &'a [u8])>) -> Result<(), StoreError> {
+        let added = secrets
+            .into_iter()
+            .map(|(label, secret)| enroll(&self.key, label, secret).map_err(StoreError::Enroll))
+            .collect::<Result<Vec<Entry>, StoreError>>()?;
+        if added.is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock_and_reload()?;
+        let mut entries = self.entries.clone();
+        entries.extend(added);
+        entries.sort_by(|a, b| a.label.cmp(&b.label));
+        if entries.iter().zip(entries.iter().skip(1)).any(|(a, b)| a.label == b.label) {
+            return Err(StoreError::DuplicateLabel);
+        }
+        self.save(entries)
+    }
+
+    /// Removes the entry for `label` and saves the store, under the same lock as
+    /// [`add_all`](Self::add_all).
     ///
     /// Returns `true` if an entry was removed and `false` when the label was absent (the file is
     /// left untouched in that case). The removed secret's bytes cannot be recovered: re-enroll it
     /// from its source to add it again.
     pub fn remove(&mut self, label: &str) -> Result<bool, StoreError> {
+        let _lock = self.lock_and_reload()?;
         let Ok(at) = self.entries.binary_search_by(|entry| entry.label.as_str().cmp(label)) else {
             return Ok(false);
         };
-        let removed = self.entries.remove(at);
-        if let Err(err) = self.persist() {
-            self.entries.insert(at, removed);
-            return Err(err);
-        }
+        let mut entries = self.entries.clone();
+        entries.remove(at);
+        self.save(entries)?;
         Ok(true)
+    }
+
+    /// How many times this `Store` has written its file.
+    #[must_use]
+    pub fn saves(&self) -> u64 {
+        self.saves
     }
 
     /// The enrolled labels, sorted by label. Never returns secrets or lengths.
@@ -186,16 +220,63 @@ impl Store {
         Matcher::new(&self.key, &self.entries).map_err(StoreError::Matcher)
     }
 
-    fn persist(&self) -> Result<(), StoreError> {
-        let file = StoreFile { version: STORE_VERSION, entries: self.entries.iter().map(|entry| entry.to_record(&self.key)).collect() };
+    /// Waits for the store's lock, then reads the entries again: another process may have changed the
+    /// file since. The lock is held until the returned file is dropped.
+    fn lock_and_reload(&mut self) -> Result<fs::File, StoreError> {
+        let lock = lock(&self.path, pause_until(LOCK_WAIT)).map_err(StoreError::Io)?;
+        self.entries = load_entries(&self.path, &self.key)?;
+        Ok(lock)
+    }
+
+    /// Replaces the file with `entries`, which are kept only if that worked.
+    fn save(&mut self, entries: Vec<Entry>) -> Result<(), StoreError> {
+        let file = StoreFile { version: STORE_VERSION, entries: entries.iter().map(|entry| entry.to_record(&self.key)).collect() };
         let mut bytes = serde_json::to_vec_pretty(&file).map_err(|_| StoreError::Encode)?;
         bytes.push(b'\n');
-        let temp = temp_path(&self.path);
-        let written = write_temp(&temp, &bytes).and_then(|()| replace_file(&temp, &self.path));
-        if written.is_err() {
+        let temp = write_temp(&self.path, &bytes).map_err(StoreError::Io)?;
+        if let Err(err) = fs::rename(&temp, &self.path) {
             let _ = fs::remove_file(&temp);
+            return Err(StoreError::Io(err));
         }
-        written.map_err(StoreError::Io)
+        self.saves = self.saves.saturating_add(1);
+        self.entries = entries;
+        Ok(())
+    }
+}
+
+/// Sleeps [`LOCK_POLL`] at each call and returns true, or returns false once `limit` has passed since
+/// it was made.
+#[expect(clippy::disallowed_methods, reason = "another process's lock gives no event to wait on, and erk-core is not published")]
+fn pause_until(limit: Duration) -> impl FnMut() -> bool {
+    let start = Instant::now();
+    move || {
+        let left = start.elapsed() < limit;
+        if left {
+            std::thread::sleep(LOCK_POLL);
+        }
+        left
+    }
+}
+
+/// Takes the lock that every change of the store at `store_path` holds, calling `pause` while another
+/// process has it and failing once that returns false. It is a lock on an empty file beside the store,
+/// which stays there: the store itself is replaced by each save, so a lock on it would be on a file
+/// that is gone. The system releases it when the process ends, however it ends.
+fn lock(store_path: &Path, mut pause: impl FnMut() -> bool) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(sibling(store_path, "lock"))?;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(fs::TryLockError::WouldBlock) if pause() => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(io::Error::new(ErrorKind::TimedOut, "another process is still changing the store"));
+            }
+            Err(fs::TryLockError::Error(err)) => return Err(err),
+        }
     }
 }
 
@@ -223,24 +304,26 @@ fn restrict_dir(_path: &Path) -> Result<(), StoreError> {
 }
 
 fn load_or_create_key(path: &Path) -> Result<Key, StoreError> {
-    match fs::metadata(path) {
-        Ok(meta) => {
-            check_key_permissions(&meta)?;
-            let mut bytes = fs::read(path).map_err(StoreError::Io)?;
-            let len = bytes.len();
-            if len != KEY_LEN {
-                return Err(StoreError::KeyWrongLength { len });
-            }
-            let mut fixed = [0u8; KEY_LEN];
-            fixed.copy_from_slice(&bytes);
-            let key = Key::from_bytes(fixed);
-            fixed.fill(0);
-            bytes.fill(0);
-            Ok(key)
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => create_key_file(path),
-        Err(err) => Err(StoreError::Io(err)),
+    match load_key(path) {
+        Err(StoreError::Io(err)) if err.kind() == ErrorKind::NotFound => create_key_file(path),
+        loaded => loaded,
     }
+}
+
+fn load_key(path: &Path) -> Result<Key, StoreError> {
+    let meta = fs::metadata(path).map_err(StoreError::Io)?;
+    check_key_permissions(&meta)?;
+    let mut bytes = fs::read(path).map_err(StoreError::Io)?;
+    let len = bytes.len();
+    if len != KEY_LEN {
+        return Err(StoreError::KeyWrongLength { len });
+    }
+    let mut fixed = [0u8; KEY_LEN];
+    fixed.copy_from_slice(&bytes);
+    let key = Key::from_bytes(fixed);
+    fixed.fill(0);
+    bytes.fill(0);
+    Ok(key)
 }
 
 #[cfg(unix)]
@@ -260,20 +343,26 @@ fn check_key_permissions(_meta: &fs::Metadata) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Creates the key file, whole or not at all: it is written under another name and linked to `path`,
+/// which fails if anything is there. Then another process created the key first, and its key is used.
 fn create_key_file(path: &Path) -> Result<Key, StoreError> {
     let rng = ring::rand::SystemRandom::new();
     let mut bytes = [0u8; KEY_LEN];
     rng.fill(&mut bytes).map_err(|_| StoreError::RandomUnavailable)?;
-    let mut file = open_private_new(path).map_err(StoreError::Io)?;
-    let written = file.write_all(&bytes).and_then(|()| file.sync_all());
-    drop(file);
-    if let Err(err) = written {
-        let _ = fs::remove_file(path);
-        return Err(StoreError::Io(err));
-    }
+    let temp = write_temp(path, &bytes).map_err(StoreError::Io)?;
+    let linked = fs::hard_link(&temp, path);
+    let _ = fs::remove_file(&temp);
+    let created = match linked {
+        Err(err) if err.kind() != ErrorKind::AlreadyExists => write_new(path, &bytes),
+        linked => linked,
+    };
     let key = Key::from_bytes(bytes);
     bytes.fill(0);
-    Ok(key)
+    match created {
+        Ok(()) => Ok(key),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => load_key(path),
+        Err(err) => Err(StoreError::Io(err)),
+    }
 }
 
 #[cfg(unix)]
@@ -316,40 +405,35 @@ fn load_entries(path: &Path, key: &Key) -> Result<Vec<Entry>, StoreError> {
     Ok(by_label.into_values().collect())
 }
 
-fn temp_path(store_path: &Path) -> PathBuf {
-    let dir = store_path.parent().unwrap_or_else(|| Path::new("."));
-    let name = store_path.file_name().map_or_else(|| "store".to_owned(), |name| name.to_string_lossy().into_owned());
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()))
+/// `.<name>.<suffix>` beside `path`.
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let name = path.file_name().map_or_else(|| "store".to_owned(), |name| name.to_string_lossy().into_owned());
+    path.with_file_name(format!(".{name}.{suffix}"))
 }
 
-fn write_temp(temp: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut file = open_private_new(temp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
-    Ok(())
-}
-
-#[cfg(unix)]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    fs::rename(from, to)
-}
-
-#[cfg(not(unix))]
-fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
-    match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(err) if matches!(err.kind(), ErrorKind::AlreadyExists | ErrorKind::PermissionDenied) => {
-            match fs::remove_file(to) {
-                Ok(()) => {}
-                Err(remove_err) if remove_err.kind() == ErrorKind::NotFound => {}
-                Err(remove_err) => return Err(remove_err),
-            }
-            fs::rename(from, to)
+/// Writes `bytes` to a new private file beside `path`, flushed to the disk, and returns its name.
+fn write_temp(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let mut tries = TEMP_NAMES;
+    loop {
+        let temp = sibling(path, &format!("tmp-{}-{}", std::process::id(), TEMP_SEQ.fetch_add(1, Ordering::Relaxed)));
+        tries = tries.saturating_sub(1);
+        match write_new(&temp, bytes) {
+            Ok(()) => return Ok(temp),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists && tries > 0 => {}
+            Err(err) => return Err(err),
         }
-        Err(err) => Err(err),
     }
+}
+
+/// Writes `bytes` to `path`, which must not exist; on an error after that, removes it again.
+fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut file = open_private_new(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    if written.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    written
 }
 
 #[cfg(test)]
