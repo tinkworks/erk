@@ -23,7 +23,8 @@
 //! `max_tokens` and `eos_token` are not secret keys); placeholders, references and empty values are
 //! no hit, each only as the whole value and only in a form that holds no secret, provably or by a
 //! strong convention ([`is_placeholder`]); an unquoted value made only of names, dots and brackets that is a call, an
-//! index or a field of the key's own name is code, no hit ([`is_code`]); an unquoted value after
+//! index or a field of the key's own name is code, no hit ([`is_code`]), and so is the type of a field
+//! or a parameter in a one-line Rust declaration ([`rust_type::is_declared`]); an unquoted value after
 //! `key:` with more words after it on the line is prose, no hit.
 //!
 //! Scanning is linear: every engine moves forward only, resumes after each value it read, and the
@@ -228,6 +229,10 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"~",
 ];
 
+/// Commands that print a secret kept elsewhere, each with nothing in it that could be one. Only these
+/// exact bytes are a reference: any other command substitution may hold the secret.
+const SECRET_COMMANDS: &[&[u8]] = &[b"$(gh auth token)", b"`gh auth token`"];
+
 /// True for a whole value that is a placeholder, a reference to a secret kept elsewhere, or a mask,
 /// not a secret. A value is skipped only when it holds no secret, provably or by a strong
 /// convention (references and simple templates); anything else is redacted. Each form must be the
@@ -240,7 +245,8 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
 /// - in `.env` values of an environment-style key only ([`Interp::Shell`]): `$NAME`, by convention.
 ///   `password=$HUNTER2X` may be a `.properties` line, which reads it literally; `$ecretP4ss` and
 ///   `$hunter` are no variable names; a command substitution (`$(…)`, a backtick command) may hold
-///   the secret literally (`$(echo -n 'hunter2' | base64)`): all are hits;
+///   the secret literally (`$(echo -n 'hunter2' | base64)`): all are hits, but for the next;
+/// - one of [`SECRET_COMMANDS`], byte for byte: `$(gh auth token)`;
 /// - a template in its simplest form ([`is_template`]), by convention: `{{ x }}`,
 ///   `{{- .Values.pw | b64enc -}}`, `<%= x %>`, `%(x)s`, `%s`, and `#{x}` except in shell and
 ///   `.env` values, which read it literally;
@@ -253,6 +259,7 @@ fn is_placeholder(value: &[u8], interp: Interp) -> bool {
     let inner = lower.get(1..lower.len().saturating_sub(1)).unwrap_or_default();
     PLACEHOLDER_WORDS.contains(&lower.as_slice())
         || lower.is_empty()
+        || SECRET_COMMANDS.contains(&value)
         || is_braced_reference(value)
         || (interp == Interp::Shell && value.strip_prefix(b"$").is_some_and(is_env_var))
         || (is_template(value) && !(interp != Interp::Literal && value.starts_with(b"#{")))
@@ -697,6 +704,23 @@ fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) ->
     }
 }
 
+/// The key of the GitHub Actions permission to ask for an OIDC token, and what it may be set to
+/// (`none` is one of [`PLACEHOLDER_WORDS`]).
+const ID_TOKEN: &[u8] = b"id-token";
+const ID_TOKEN_ACCESS: &[&[u8]] = &[b"read", b"write"];
+
+/// Whether `value` is the access a workflow gives itself under `key` (`id-token: write`), not a token.
+fn is_id_token_access(key: &[u8], value: &[u8]) -> bool {
+    key == ID_TOKEN && ID_TOKEN_ACCESS.contains(&value)
+}
+
+/// Whether the key at `key` makes `value` something else than a secret: the access of
+/// [`is_id_token_access`], or a type ([`rust_type::is_declared`]).
+fn is_named_otherwise(input: &[u8], key: Range<usize>, syntax: Syntax, value: &Range<usize>) -> bool {
+    let bytes = |range: Range<usize>| input.get(range).unwrap_or_default();
+    is_id_token_access(bytes(key.clone()), bytes(value.clone())) || (syntax == Syntax::Generic && rust_type::is_declared(input, key, value))
+}
+
 /// What separates a key from its value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sep {
@@ -775,8 +799,15 @@ fn is_env_name(key: &[u8]) -> bool {
     key.first().is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_') && key.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The assignment whose key is at `key`, if there is one.
+/// The assignment whose key is at `key`, if there is one, with no value if [`is_named_otherwise`].
 fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLines) -> Option<Found> {
+    let mut found = read_assignment(input, key.clone(), info, lines)?;
+    found.value = found.value.filter(|value| !is_named_otherwise(input, key, found.syntax, value));
+    Some(found)
+}
+
+/// The assignment whose key is at `key`, if there is one, its value read by its syntax alone.
+fn read_assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLines) -> Option<Found> {
     let (start, end) = (key.start, key.end);
     if let Some(quote) = Quote::around(input, key) {
         // `"tokens": ["…"]`, `{"name": "DB_PASSWORD", "value": "…"}`: what follows `resume` is still
@@ -1023,7 +1054,7 @@ fn escaped_quoted(input: &[u8], first: usize) -> Quoted {
 /// and reads `$` literally: its value runs to the line end, `$NAME` is a hit, and a quoted value
 /// with more after its closing quote runs to the line end too ([`quoted_line_value`]). A comment
 /// never starts the value: python-dotenv and Java both read `KEY= #x` as `#x`. `$(…)` and backticks
-/// may hold the secret, so they are hits.
+/// may hold the secret, so they are hits, but for [`SECRET_COMMANDS`].
 fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
     let v = skip_blank(input, after);
     let interp = if dotenv { Interp::Shell } else { Interp::Verbatim };
@@ -2068,6 +2099,7 @@ fn cookies(input: &[u8], region: Range<usize>, json: bool, hits: &mut Hits) {
 }
 
 mod field;
+mod rust_type;
 
 pub use field::Field;
 use field::{

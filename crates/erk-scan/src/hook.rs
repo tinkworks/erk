@@ -420,6 +420,37 @@ mod tests {
         assert_eq!(process_hook_json(again.as_bytes(), &scanner, true).expect("processes"), None, "redacting twice changes nothing");
     }
 
+    /// #151: ordinary code and config is allowed, and a literal token in each of the same places is denied.
+    #[test]
+    fn a_write_with_no_secret_is_allowed_and_a_literal_in_its_place_is_denied() {
+        let scanner = Scanner::default();
+        let decide = |content: &str| {
+            let input =
+                json!({"hook_event_name": "PreToolUse", "tool_name": "Write", "tool_input": {"file_path": "x", "content": content}});
+            process_hook_json(input.to_string().as_bytes(), &scanner, false).expect("processes")
+        };
+        for (before, value, after) in [
+            ("permissions:\n  id-token: ", "write", "\n"),
+            ("pub struct Frame { node: u32, token: ", "TokenIndex", " }"),
+            ("pub fn new(token: ", "Option<Secret>", ") -> Self {"),
+            ("export GH_TOKEN=\"", "$(gh auth token)", "\""),
+        ] {
+            assert_eq!(decide(&format!("{before}{value}{after}")), None, "{before}{value}{after}");
+            for literal in [github_token(), "hunter2x".to_owned()] {
+                let out = decide(&format!("{before}{literal}{after}")).expect("a decision");
+                let out = String::from_utf8(out).expect("UTF-8");
+                assert!(out.contains("\"permissionDecision\":\"deny\"") && !out.contains(&literal), "{before}: {out}");
+            }
+        }
+        // A permission in parsed JSON, where only the field's name gives a value away.
+        let field = |name: &str, value: &str| {
+            let input = json!({"hook_event_name": "PreToolUse", "tool_input": {"permissions": {name: value}}});
+            process_hook_json(input.to_string().as_bytes(), &scanner, false).expect("processes")
+        };
+        assert_eq!(field("id-token", "write"), None);
+        assert!(field("id-token", "hunter2x").is_some() && field("token", "write").is_some());
+    }
+
     #[test]
     fn errors_are_safe_and_do_not_quote_the_input() {
         let scanner = Scanner::default();

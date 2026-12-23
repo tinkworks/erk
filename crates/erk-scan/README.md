@@ -216,7 +216,8 @@ enough that it cannot hide a real secret:
   Anywhere else `$NAME` is a secret: `password=$HUNTER2X` may be a `.properties` or INI line, which
   reads `$` literally, and in JSON, YAML, a header or a generic `key=value`, `$PASSWORD` is a
   secret. `$ecretP4ss`, `$Ecret99` and `$hunter` are always secrets. A command substitution (`$(…)`,
-  a backtick command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). A template
+  a backtick command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). The one
+  exception is `gh auth token` with nothing added, as the whole value: `GH_TOKEN="$(gh auth token)"`. A template
   only in its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with
   filters that take no arguments (`{{ .Values.pw | b64enc }}`), whitespace control and raw output
   markers (`{{- x -}}`, `<%= x -%>`, `<%== x %>`), the same in `<%= x %>`, `#{x}` (except in shell
@@ -238,6 +239,15 @@ enough that it cannot hide a real secret:
   (`password = args.password`, `"password": process.env.PASSWORD`). Anything else is redacted:
   `hunter(2)`, `p@ss[w0rd]`, `password = new_password`, `secret=top_secret`,
   `password=My.Password`. A comparison (`password == x`) is no assignment.
+- **A type in a one-line Rust declaration is no hit** (`struct Frame { node: u32, token: TokenIndex }`,
+  `fn new(token: Option<Secret>)`). By convention, not by proof. The line must start with the `struct` or
+  `fn` (after `pub`, `const` or `async`), at most 256 bytes before the key, and the type must be a primitive, `String`, `Arc`, `Box`, `Option`, `Rc`, `Vec`, or a
+  name in camel case of up to four words, letters only, with `key` or a secret word among them. Any other value there
+  is a hit (`token: hunter2`, `token: Hunter`), so a type whose name says nothing about a secret
+  (`token: Uuid`) is one too, and so is a type in a declaration written over several lines. A literal
+  that is itself such a name (`token: SecretHunter`) is missed there.
+- **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions permission. Any other
+  value under `id-token`, and `write` under any other secret name, is a hit.
 - **Prose is no hit.** An unquoted value after `key:` with more words after it on its line (`Enter
   your password: it is on the card`); a YAML plain scalar with a blank inside; an `Authorization`
   value of two words or more whose first is no known scheme; an API key header value with a blank.
