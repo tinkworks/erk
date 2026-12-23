@@ -2037,7 +2037,7 @@ fn a_secret_in_or_near_a_quoted_header_is_found() {
 /// The walk before #114, one per syntax: pushes the value of each assignment of syntax `want`
 /// (unless it is only the scan's placeholders, #112). Stops only once a hit was refused.
 fn reference_assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
-    let mut lines = DsnLines::default();
+    let mut lines = Lines::default();
     let mut at = 0;
     while at < input.len() && !hits.overflowed() {
         let Some(token) = next_token(input, at) else { return };
@@ -2588,4 +2588,242 @@ fn issue_151_a_command_that_prints_a_token_kept_elsewhere_is_no_hit() {
 #[test]
 fn adversarial_rust_declarations_scan_in_linear_time() {
     scans_in_linear_time(&["token: Token, ", "struct A { token: Token, ", "fn f(token: Option<Token>, "]);
+}
+
+// --- #154: what the hook still denied after #151, and a literal in each of the same places ----------
+
+#[test]
+fn issue_154_a_type_in_a_struct_over_several_lines_is_no_hit() {
+    for text in [
+        "pub struct Frame {\n    node: u32,\n    token: TokenIndex,\n}\n",
+        "pub struct Frame {\r\n    pub token: TokenIndex,\r\n    pub(crate) api_key: ApiKey\r\n}\r\n",
+        "    struct Frame<'a, T> {\n        name: &'a [T; 32],\n\n        /// The secret: \"x\"\n        #[serde(rename = \"t\")]\n        token: Option<Secret>,\n    }\n",
+        "struct A {\n    f: Box<dyn Fn(u8) + Send>, // why: x\n    m: std::sync::Arc<u8>,\n    pub token: Secret, // of the node\n    password: String,\n",
+        "struct A {\n    token: Uuid,\n    pub secret: auth::Token,\n    api_key: Option<crate::auth_keys::ApiKey>\n}",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn issue_154_a_literal_in_a_struct_over_several_lines_is_a_hit() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    let head = "pub struct Frame {\n    node: u32,\n";
+    for value in [
+        "hunter2x",
+        "Hunter",
+        "TokenHunter2",
+        "token_index",
+        "Option<Hunter2>",
+        "auth::Hunter",
+        "auth::Token::hunter2x",
+        "hunter2x::Token",
+        "Auth::Token",
+        "a::b::c::d::Token",
+        "::Token",
+        "auth:Token",
+        "auth::",
+    ] {
+        check(&format!("{head}    token: {value}\n}}\n"), &format!("{head}    token: [ERK:yaml-secret]\n}}\n"), &[YAML]);
+        check(&format!("{head}    pub token: {value},\n}}\n"), &format!("{head}    pub token: [ERK:secret-assignment],\n}}\n"), &[ASSIGN]);
+    }
+    check(&format!("{head}    token: {key}\n}}\n"), &format!("{head}    token: [ERK:github-pat]\n}}\n"), &["github-pat"]);
+    check(&format!("{head}    token: \"SecretToken\"\n"), &format!("{head}    token: \"[ERK:yaml-secret]\"\n"), &[YAML]);
+    // More on the line than the field.
+    check(&format!("{head}    token: SecretToken,hunter2x\n"), &format!("{head}    token: [ERK:yaml-secret]\n"), &[YAML]);
+    check(
+        &format!("{head}    pub token: SecretToken, hunter\n"),
+        &format!("{head}    pub token: [ERK:secret-assignment], hunter\n"),
+        &[ASSIGN],
+    );
+}
+
+#[test]
+fn issue_154_a_type_name_on_a_line_in_no_struct_is_a_hit() {
+    for head in [
+        "",
+        "Frame {\n",
+        "enum Frame {\n",
+        "let a = Frame {\n",
+        "x struct Frame {\n",
+        "struct Frame { // x\n",
+        "struct Frame { a: B {\n",
+        "struct Frame(u8) {\n",
+        "fn f(\n",
+        "struct Frame {\n}\n",
+        "struct Frame { a: u8,\n",
+        "struct Frame {\n    user: bob,\n",
+        "struct Frame {\n    user: \"Bob\",\n",
+        "struct Frame {\n    user: Bob\n",
+        "struct Frame {\n    user = Bob,\n",
+        "struct Frame {\n    login\n",
+        "struct Frame {\n# x\n",
+    ] {
+        check(&format!("{head}token: SecretToken"), &format!("{head}token: [ERK:yaml-secret]"), &[YAML]);
+    }
+    let head = "struct Frame {\n";
+    check(&format!("{head}- token: SecretToken"), &format!("{head}- token: [ERK:yaml-secret]"), &[YAML]);
+    check(&format!("{head}let token: SecretToken"), &format!("{head}let token: [ERK:secret-assignment]"), &[ASSIGN]);
+    for bare in ["Uuid", "auth::Token"] {
+        check(&format!("token: {bare}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+    }
+}
+
+#[test]
+fn issue_154_a_struct_that_starts_too_far_above_is_not_read() {
+    // The `struct` starts `far` bytes above the line; 8 KiB and more is too far. A field asked about
+    // before, nearer to it, changes nothing.
+    for first in ["", "    token: Token,\n"] {
+        for (far, near) in [(8191, true), (8192, false), (8193, false)] {
+            let start = format!("{}struct A {{\n{first}", "x\n".repeat(9000));
+            let pad = far - (start.len() - 18_000) - 3;
+            let text = format!("{start}//{}\n    token: SecretToken,\n", "a".repeat(pad));
+            assert_eq!(scan(&text).1.is_empty(), near, "{far} {first:?}");
+        }
+    }
+}
+
+#[test]
+fn issue_154_a_known_type_or_a_path_in_a_one_line_declaration_is_no_hit() {
+    let r = "[ERK:secret-assignment]";
+    for (head, tail) in [("pub struct Frame { node: u32, token: ", " }"), ("pub fn new(token: ", ") -> Self {")] {
+        for of in ["Uuid", "auth::Token", "uuid::Uuid", "Option<crate::auth::Token>", "std::string::String"] {
+            clean(&format!("{head}{of}{tail}"));
+        }
+        for value in ["uuid", "Uuid2", "auth::Hunter", "hunter2x::Token", "a::b::c::d::Token"] {
+            check(&format!("{head}{value}{tail}"), &format!("{head}{r}{tail}"), &[ASSIGN]);
+        }
+    }
+    // A default value is none in Rust: the text is something else.
+    check("fn f(a: u8 = 1, token: SecretToken", &format!("fn f(a: u8 = 1, token: {r}"), &[ASSIGN]);
+    check("struct A { a: u8; token: SecretToken", &format!("struct A {{ a: u8; token: {r}"), &[ASSIGN]);
+}
+
+#[test]
+fn issue_154_a_token_command_before_a_command_is_no_hit() {
+    for text in [
+        "GH_TOKEN=$(gh auth token) cmd",
+        "GH_TOKEN=$(gh auth token) gh pr view 154 --json body,title --repo owner/repo\n",
+        "export GH_TOKEN=$(gh auth token) && gh pr list | wc -l\n",
+        "GH_TOKEN=`gh auth token` gh pr create --title 'a b' --body \"c d\"\n",
+        "cd x && GH_TOKEN=$(gh auth token) cmd",
+    ] {
+        clean(text);
+    }
+    let r = "[ERK:env-secret]";
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    check("GH_TOKEN=hunter2x cmd\n", &format!("GH_TOKEN={r}\n"), &[ENV]);
+    // The whole line, as it starts at the variable's value.
+    check(&format!("GH_TOKEN={key} cmd\n"), &format!("GH_TOKEN={r}\n"), &[ENV]);
+    for rest in [
+        "hunter2x",
+        "cmd hunter2x",
+        "curl -u bob:hunter",
+        "cmd --password hunter",
+        "cmd --pwd=hunter",
+        "DB_PASSWORD=hunter cmd",
+        "cmd p@ss!word",
+        "cmd $(echo hunter)",
+        "cmd \\\nhunter2x",
+        "|| echo hunter",
+    ] {
+        check(&format!("GH_TOKEN=$(gh auth token) {rest}\n"), &format!("GH_TOKEN={r}\n"), &[ENV]);
+    }
+    check(&format!("GH_TOKEN=$(gh auth token) cmd {key}\n"), &format!("GH_TOKEN={r}\n"), &[ENV]);
+    // Any other name may be that of a `.properties` line.
+    check("token=$(gh auth token) cmd\n", &format!("token={r}\n"), &[ENV]);
+}
+
+#[test]
+fn issue_154_a_token_command_as_a_flag_is_no_hit() {
+    for text in [
+        "--token=$(gh auth token)",
+        "gh api --token=$(gh auth token) user\n",
+        "gh api --token=\"$(gh auth token)\" user\n",
+        "(gh api --token=$(gh auth token))",
+        "gh api --token=`gh auth token`; ls",
+        "run: 'gh api --token=$(gh auth token)'\n",
+        "gh api \"--token=$(gh auth token)\" user",
+        "{\"run\": \"gh api --token=$(gh auth token)\", \"a\": \"b\"}",
+        "[\"--token=$(gh auth token)\"]",
+    ] {
+        clean(text);
+    }
+    let r = "[ERK:secret-assignment]";
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    check("gh api --token=hunter2x user", &format!("gh api --token={r} user"), &[ASSIGN]);
+    check(&format!("gh api --token={key} user"), "gh api --token=[ERK:github-pat] user", &["github-pat"]);
+    for joined in [
+        "$(gh auth token)hunter2x",
+        "$(gh auth token),hunter2x",
+        "$(gh auth token)\"hunter2x\"",
+        "$(gh auth token)\" hunter2x\"",
+        "$(gh auth token)'hunter 2x'",
+        "\"$(gh auth token)\"hunter2x",
+        "\"$(gh auth token)\"'hunter 2x'",
+        "`gh auth token`hunter2x",
+        "$(gh auth token)\"hunter2x",
+        "\"$(gh auth token)\"'hunter2x",
+    ] {
+        check(&format!("gh api --token={joined} user"), &format!("gh api --token={r} user"), &[ASSIGN]);
+        check(&format!("gh api --token={joined}"), &format!("gh api --token={r}"), &[ASSIGN]);
+    }
+    check("gh api --token=$(gh auth token)\\\nhunter2x", &format!("gh api --token={r}\\\nhunter2x"), &[ASSIGN]);
+    check("gh api \"--token=$(gh auth token)\"hunter2x", &format!("gh api \"--token={r}"), &[ASSIGN]);
+    for command in ["$(echo hunter2x)", "$(gh auth token hunter2x)", "\"$(gh auth token; echo hunter2x)\""] {
+        assert_eq!(scan(&format!("gh api --token={command}")).1, [ASSIGN], "{command}");
+    }
+    // Too far into its line to tell whether the quote closes one.
+    let long = "a ".repeat(600);
+    assert_eq!(scan(&format!("\"{long}--token=$(gh auth token)\"")).1, [ASSIGN]);
+    clean(&format!("{long}\n\"--token=$(gh auth token)\""));
+    // What looks joined may hold the next assignment, which is read as before.
+    let text = "x --token=`gh auth token`\", \"a\": \"b\"}GH_TOKEN=\"hunter 2x";
+    assert!(!scan(text).0.contains("2x"), "{text}");
+    // The next assignment on the line is read as before.
+    check("gh --token=$(gh auth token) --password=hunter2x", &format!("gh --token=$(gh auth token) --password={r}"), &[ASSIGN]);
+}
+
+#[test]
+fn issue_154_what_the_shell_joins_to_a_quoted_env_value_is_part_of_it() {
+    let r = "[ERK:env-secret]";
+    for value in ["\"$(gh auth token)\"hunter2x", "\"${X}\"hunter2x", "\"$X\"'hunter 2x'", "'abc'hunter2x", "\"${X}\",hunter2x"] {
+        check(&format!("GH_TOKEN={value}\n"), &format!("GH_TOKEN={r}\n"), &[ENV]);
+        // Its placeholder has no quotes, so the value then runs to the line end.
+        check(&format!("export GH_TOKEN={value} cmd\n"), &format!("export GH_TOKEN={r}\n"), &[ENV]);
+    }
+    for text in
+        ["GH_TOKEN=\"${X}\"; cmd", "GH_TOKEN=\"${X}\" cmd", "GH_TOKEN=\"${X}\",\n", "(\nGH_TOKEN=\"${X}\")", "GH_TOKEN=\"${X}\"\r\n"]
+    {
+        clean(text);
+    }
+}
+
+#[test]
+fn issue_154_an_oidc_permission_is_set_after_a_colon() {
+    check("- id-token=write;hunter2x", "- id-token=[ERK:secret-assignment];hunter2x", &[ASSIGN]);
+    check("id-token=write\n", "id-token=[ERK:secret-assignment]\n", &[ASSIGN]);
+}
+
+#[test]
+fn adversarial_struct_bodies_and_token_commands_scan_in_linear_time() {
+    scans_in_linear_time(&[
+        "token: Token,\n",
+        "pub token: Token,\n",
+        "pub token: Token, ",
+        "struct A {\n token: Token,\n",
+        "GH_TOKEN=$(gh auth token) a\n",
+        "GH_TOKEN=$(gh auth token) ",
+        "--token=$(gh auth token)\" ",
+        "--token=$(gh auth token)'a",
+        "--token=$(gh auth token)x",
+        "GH_TOKEN=\"a\"'\n",
+    ]);
+    // One `struct` far above many fields: each line is read back over once.
+    let read = |lines: usize| {
+        let text = format!("struct A {{\n{}", "token: Token,\n".repeat(lines));
+        crate::work::of(|| drop(Walk::of(text.as_bytes(), usize::MAX, |_| false)))
+    };
+    let (few, many) = (read(100), read(500));
+    assert!(many < few.saturating_mul(6), "{few} bytes read for 100 lines, {many} for 500");
 }

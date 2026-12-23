@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(process_hook_json(again.as_bytes(), &scanner, true).expect("processes"), None, "redacting twice changes nothing");
     }
 
-    /// #151: ordinary code and config is allowed, and a literal token in each of the same places is denied.
+    /// #151, #154: ordinary code and config is allowed, and a literal token in each of the same places is denied.
     #[test]
     fn a_write_with_no_secret_is_allowed_and_a_literal_in_its_place_is_denied() {
         let scanner = Scanner::default();
@@ -434,6 +434,13 @@ mod tests {
             ("pub struct Frame { node: u32, token: ", "TokenIndex", " }"),
             ("pub fn new(token: ", "Option<Secret>", ") -> Self {"),
             ("export GH_TOKEN=\"", "$(gh auth token)", "\""),
+            // #154
+            ("pub struct Frame {\n    node: u32,\n    token: ", "TokenIndex", ",\n}\n"),
+            ("pub struct Frame {\n    pub token: ", "Uuid", ",\n}\n"),
+            ("struct Frame { token: ", "Uuid", " }"),
+            ("fn new(token: ", "auth::Token", ") {}"),
+            ("GH_TOKEN=", "$(gh auth token)", " cmd"),
+            ("cmd --token=", "$(gh auth token)", ""),
         ] {
             assert_eq!(decide(&format!("{before}{value}{after}")), None, "{before}{value}{after}");
             for literal in [github_token(), "hunter2x".to_owned()] {
