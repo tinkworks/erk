@@ -1993,6 +1993,30 @@ fn json_after_an_unquoted_header_value_stays() {
     check(r#"{"X-Api-Key": [abc123]}"#, r#"{"X-Api-Key": [[ERK:api-key-header]]}"#, &[API]);
 }
 
+/// Brackets that an unquoted value opens itself are part of the secret; only the JSON's own stay.
+#[test]
+fn brackets_opened_in_an_unquoted_header_value_are_redacted_with_it() {
+    for value in ["abc[123]", "abc{123}"] {
+        check(&format!(r#"{{"X-Api-Key": [{value}]}}"#), r#"{"X-Api-Key": [[ERK:api-key-header]]}"#, &[API]);
+        check(&format!(r#"{{"Authorization": Bearer {value}}}"#), r#"{"Authorization": Bearer [ERK:authorization-header]}"#, &[AUTH]);
+        check(&format!(r#"{{"Cookie": a=1; sid={value}}}"#), r#"{"Cookie": a=1; sid=[ERK:session-cookie]}"#, &[COOKIE]);
+    }
+}
+
+/// The braces of a template are not JSON's.
+#[test]
+fn a_header_value_that_starts_with_a_template_is_redacted_whole() {
+    check(r#""Authorization": Bearer {{ a }}-{{ b }}"#, r#""Authorization": Bearer [ERK:authorization-header]"#, &[AUTH]);
+}
+
+/// A quote ends the cookie, so a comma or bracket in front of it is the cookie's and not JSON's.
+#[test]
+fn a_quoted_cookie_after_a_quoted_header_name_is_redacted_to_its_quote() {
+    for value in ["abc123,", "abc123]", "abc123}"] {
+        check(&format!(r#"{{"Cookie": sid="{value}"}}"#), r#"{"Cookie": sid="[ERK:session-cookie]"}"#, &[COOKIE]);
+    }
+}
+
 #[test]
 fn a_secret_in_or_near_a_quoted_header_is_found() {
     let mut wrong = Vec::new();

@@ -1,5 +1,5 @@
 //! [`Detector::shortest_text`] of every detector: nothing shorter has a hit, and something of that
-//! length has.
+//! length has. And what [`Hits`] keeps of a second reading.
 
 use super::*;
 use crate::known::{Key, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, enroll};
@@ -244,4 +244,18 @@ fn a_text_too_short_for_every_detector_is_not_read_and_still_meets_the_limit() {
     assert!(crate::work::of(|| drop(scanner.scan(b"aPwd=y"))) > 0);
     let limited = Scanner::default().with_limits(Limits { max_input_bytes: 0, ..Limits::default() });
     assert!(limited.scan(b"x").is_err());
+}
+
+/// Only what lies wholly inside a hit of the first reading is a repeat: a hit that runs on past one is
+/// kept, or the end of a secret would stay in the output.
+#[test]
+fn a_hit_that_runs_on_past_one_of_the_first_reading_is_kept() {
+    let mut hits = Hits::new(10);
+    hits.push(0..4);
+    hits.push(10..14);
+    hits.read_again();
+    for range in [1..3, 10..14, 2..8, 8..12] {
+        hits.push(range);
+    }
+    assert_eq!(hits.into_ranges(), [0..4, 10..14, 2..8, 8..12]);
 }
