@@ -175,7 +175,7 @@ pub(super) fn is_listed_secret(input: &[u8], range: &Range<usize>, raw: bool) ->
 }
 
 /// How the quotes of the JSON a name is in are written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Quote {
     /// `"`, or `'` in a Python or JS literal.
     Plain,
@@ -403,11 +403,14 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
 
 /// Every string of the list or object at `open`, those nested in it included, but no name of a member; and
 /// where the last one read ends. A string that does not end within [`MAX_QUOTED`] bytes of `open` ends the
-/// look, as does anything that is not JSON.
+/// look, as does anything that is not JSON, a JavaScript name or a comment of plain words. A list or object
+/// under a cookie header's name in it counts its own [`MAX_QUOTED`] bytes: a stream may see only that one.
 pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<usize>>, usize) {
-    let limit = open.saturating_add(MAX_QUOTED);
     let mut strings = Vec::new();
     let mut depth = 0usize;
+    let mut limit = open.saturating_add(MAX_QUOTED);
+    // The cookie headers' lists and objects around the one `limit` is for: how deep that is, and their limit.
+    let mut outer: Vec<(usize, usize)> = Vec::new();
     let (mut at, mut resume) = (open, open);
     loop {
         at = quote.skip_space(input, at);
@@ -420,6 +423,11 @@ pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<
             }
             resume = end;
             if let Some(member) = quote.past(input, end, b':').filter(|_| closed) {
+                let is_cookie = input.get(inner.clone()).and_then(header_kind) == Some(HeaderKind::Cookie);
+                if let Some(open) = container_after(input, inner.end, quote).filter(|_| is_cookie) {
+                    outer.push((depth, limit));
+                    limit = open.saturating_add(MAX_QUOTED);
+                }
                 at = member;
                 continue;
             }
@@ -432,8 +440,13 @@ pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<
         }
         match get(input, at) {
             Some(b'[' | b'{') => depth = depth.saturating_add(1),
-            Some(b']' | b'}') => depth = depth.saturating_sub(1),
-            Some(b) if is_key_byte(b) || b",+".contains(&b) => {}
+            Some(b']' | b'}') => {
+                depth = depth.saturating_sub(1);
+                if let Some((_, around)) = outer.pop_if(|(outside, _)| *outside >= depth) {
+                    limit = around;
+                }
+            }
+            Some(b) if is_key_byte(b) || b",:+/*".contains(&b) => {}
             _ => break,
         }
         at = at.saturating_add(1);

@@ -1472,6 +1472,59 @@ fn a_cookie_anywhere_under_its_header_is_read() {
     assert!(!raw.reads_number("123456"));
 }
 
+/// A string under a cookie header may hold headers itself: a dump, a command, JSON.
+#[test]
+fn a_header_in_a_string_under_a_cookie_header_is_read() {
+    for (before, after) in [
+        (r#"{"cookie":{"raw":"HTTP/1.1 200 OK\r\nSet-Cookie: theme=1\r\nSet-Cookie: "#, r#"\r\n"}}"#),
+        (r#"{"set-cookie":["theme=1; Path=/\r\nSet-Cookie: "#, r#""]}"#),
+        (r#"{"cookie":{"cmd":"curl 'https://h/?a=1' -H 'Cookie: "#, r#"'"}}"#),
+        (r#"{"cookie":{"raw":"{\"set-cookie\":[\"theme=1\",\""#, r#"\"]}"}}"#),
+        (r#"{"cookie":{"raw":"{'set-cookie': ['theme=1', '"#, r#"']}"}}"#),
+    ] {
+        check(&format!("{before}sid=abc123{after}"), &format!("{before}sid=[ERK:session-cookie]{after}"), &[COOKIE]);
+    }
+}
+
+/// JavaScript names its members without quotes and has comments.
+#[test]
+fn a_cookie_in_a_javascript_object_under_its_header_is_read() {
+    for (before, after) in [
+        (r#"{"cookie":{raw:""#, r#"",n:1}}"#),
+        ("{'cookie': {/* a jar */ list: ['a=1', '", "']}}"),
+        ("{\"cookie\":[ // of the user\n \"", "\"]}"),
+    ] {
+        check(&format!("{before}sid=abc123{after}"), &format!("{before}sid=[ERK:session-cookie]{after}"), &[COOKIE]);
+    }
+}
+
+/// A cookie header in the list or object of another one has its own 64 KiB, as when a scan starts
+/// between the two; a stream finds the same.
+#[test]
+fn a_cookie_header_far_into_another_one_streams_like_a_whole_scan() {
+    let scanner = Scanner::default();
+    let far = "\"a\",".repeat(14_000);
+    let long = "a=1; ".repeat(9_000);
+    for (text, hits) in [
+        (format!("\"cookie\":[{far}{{\"set-cookie\":[\"b=1\",\"{long}sid=abc123\"]}}]\n"), 1),
+        // The inner list ends before the cookie, which is then too far from the outer one.
+        (format!("\"cookie\":[{far}{{\"set-cookie\":[\"b=1\"]}},\"{long}sid=abc123\"]\n"), 0),
+    ] {
+        assert_eq!(scanner.scan(text.as_bytes()).expect("scans").report.findings().len(), hits);
+        for shift in [0, 131_072, 147_456] {
+            let text = format!("{}{text}{}", "x\n".repeat(shift / 2), "y\n".repeat(200_000));
+            let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+            let mut stream = scanner.stream();
+            let mut out = Vec::new();
+            for piece in text.as_bytes().chunks(65_536) {
+                out.extend(stream.feed(piece).expect("feeds"));
+            }
+            out.extend(stream.finish().expect("finishes"));
+            assert!(out == whole, "{hits} hits, shift {shift}");
+        }
+    }
+}
+
 /// Which strings in a header's list or object are its values, and which nested ones are passed over.
 #[test]
 fn the_values_of_a_header_are_those_no_name_beside_them_claims() {

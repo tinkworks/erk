@@ -1830,6 +1830,8 @@ const AUTH_SCHEMES: &[&[u8]] = &[
 /// inside of its quotes.
 fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
     let mut at = 0;
+    // How far the strings under cookie headers are read, by the quotes of the header's name.
+    let mut read: std::collections::BTreeMap<(Quote, Option<u8>), usize> = std::collections::BTreeMap::new();
     while at < input.len() && !hits.overflowed() {
         let Some(token) = next_token(input, at) else { return };
         let end = skip(input, token, is_key_byte);
@@ -1844,13 +1846,15 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             let container = container_after(input, end, quote);
             if let Some(open) = container.filter(|_| kind == HeaderKind::Cookie) {
                 // Only the names of session cookies count, so every string in it can be read. The scan goes
-                // on after them: a header name among them does not read the rest again.
-                if kind == which {
-                    let (strings, resume) = strings_in(input, open, quote);
+                // on in them, as one may hold headers itself (`"a=1\r\nSet-Cookie: sid=…"`), but a
+                // list or object under a name in the same quotes does not read the same strings again.
+                let read = read.entry((quote, before(input, start))).or_insert(0);
+                if kind == which && open >= *read {
+                    let (strings, end) = strings_in(input, open, quote);
                     for string in strings {
                         header_value(input, trim_end(input, string), kind, hits);
                     }
-                    at = at.max(resume);
+                    *read = end;
                 }
                 continue;
             }
