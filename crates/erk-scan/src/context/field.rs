@@ -20,6 +20,8 @@ const NAME_MEMBERS: &[&str] = &["Key", "Name", "key", "name"];
 const VALUE_MEMBERS: &[&str] = &["Value", "value"];
 /// In text, the most bytes between a name and the member that holds its value.
 const MAX_BETWEEN: usize = 1024;
+/// In text, the most levels of a list or object that is passed over before a header's value.
+const MAX_NESTED: usize = 4;
 /// The shortest string of a list that is a secret.
 const MIN_LISTED: usize = 6;
 /// The fewest digits of a number under a `token` key that is a secret: a one-time code has six.
@@ -129,7 +131,7 @@ fn is_number(value: &[u8]) -> bool {
 /// resumes before it.
 pub(super) fn number_at(input: &[u8], at: usize) -> Option<Range<usize>> {
     let end = skip_bounded(input, at, MAX_QUOTED, |b| b.is_ascii_digit() || b"+-.eE".contains(&b));
-    let ends = get(input, end).is_none_or(|b| b.is_ascii_whitespace() || b",}]\\\"".contains(&b));
+    let ends = get(input, end).is_none_or(|b| b.is_ascii_whitespace() || b",;&}]\\\"'`".contains(&b));
     (ends && end.saturating_sub(at) < MAX_QUOTED && input.get(at..end).is_some_and(is_number)).then_some(at..end)
 }
 
@@ -317,15 +319,17 @@ pub(super) fn container_after(input: &[u8], end: usize, quote: Quote) -> Option<
     (matches!(get(input, value), Some(b'[' | b'{')) && !super::starts_template(input, value)).then_some(value)
 }
 
-/// The values of a header whose list or object is at `open`: the strings of the list, and the string of
-/// the [`VALUE_MEMBERS`] member of the object or of each object in the list, unless a [`NAME_MEMBERS`]
-/// member of that object names it. Bounded as [`list_strings`] is; a list or an object in an object ends it.
+/// The values of a header whose list or object is at `open`: the strings of the list, and the strings of
+/// the [`VALUE_MEMBERS`] members of the object or of each object in the list, unless a [`NAME_MEMBERS`]
+/// member of that object names them. A list or an object in an object is passed over if it has at most
+/// [`MAX_BETWEEN`] bytes, and ends the look otherwise. A string that does not end within [`MAX_QUOTED`]
+/// bytes of `open` is not read: a cookie may be at its end, and a stream keeps no more than that before it.
 pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Range<usize>> {
     let limit = open.saturating_add(MAX_QUOTED);
-    let mut values = Vec::new();
+    let mut values: Vec<Range<usize>> = Vec::new();
     let mut lists = 0usize;
-    // In an object: its value member so far, and whether a member beside it names that.
-    let mut object: Option<(Option<Range<usize>>, bool)> = None;
+    // In an object: how many values were found before it, and whether a member of it names its values.
+    let mut object: Option<(usize, bool)> = None;
     let mut at = open;
     loop {
         at = quote.skip_space(input, at);
@@ -334,8 +338,8 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
         }
         if let Some((inner, end, closed)) = quote.string(input, at) {
             at = quote.skip_space(input, end);
-            let Some((value, named)) = object.as_mut() else {
-                if inner.len() < MAX_QUOTED {
+            let Some((_, named)) = object.as_mut() else {
+                if inner.end < limit {
                     values.push(inner);
                 }
                 if !closed || !matches!(get(input, at), Some(b',' | b']')) {
@@ -346,8 +350,8 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
             let Some(member) = quote.past(input, at, b':').filter(|_| closed) else { break };
             let is_in = |names: &[&str]| names.iter().any(|name| input.get(inner.clone()) == Some(name.as_bytes()));
             if let Some((string, end, closed)) = quote.string(input, member) {
-                if is_in(VALUE_MEMBERS) && string.len() < MAX_QUOTED {
-                    *value = Some(string);
+                if is_in(VALUE_MEMBERS) && string.end < limit {
+                    values.push(string);
                 } else if is_in(NAME_MEMBERS) {
                     let name = input.get(string).and_then(|name| std::str::from_utf8(name).ok());
                     *named |= name.is_some_and(|name| Field::named(name) != Field::NONE);
@@ -356,21 +360,28 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
                 if !closed {
                     break;
                 }
+            } else if let Some(end) = past_container(input, member, quote) {
+                at = end;
             } else {
-                at = skip_bounded(input, member, MAX_BETWEEN, is_key_byte);
+                at = skip_bounded(input, member, MAX_BETWEEN, |b| is_key_byte(b) || b == b'+');
                 if at == member {
                     break;
                 }
             }
             continue;
         }
-        match (get(input, at), object.is_some()) {
-            (Some(b'['), false) => lists = lists.saturating_add(1),
-            (Some(b']'), false) => lists = lists.saturating_sub(1),
-            (Some(b'{'), false) => object = Some((None, false)),
-            (Some(b'}'), true) => values.extend(object.take().and_then(|(value, named)| value.filter(|_| !named))),
+        match (get(input, at), object) {
+            (Some(b'['), None) => lists = lists.saturating_add(1),
+            (Some(b']'), None) => lists = lists.saturating_sub(1),
+            (Some(b'{'), None) => object = Some((values.len(), false)),
+            (Some(b'}'), Some((before, named))) => {
+                if named {
+                    values.truncate(before);
+                }
+                object = None;
+            }
             (Some(b','), _) => {}
-            (Some(b), false) if is_key_byte(b) => {}
+            (Some(b), None) if is_key_byte(b) || b == b'+' => {}
             _ => break,
         }
         at = at.saturating_add(1);
@@ -378,8 +389,42 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
             break;
         }
     }
-    values.extend(object.and_then(|(value, named)| value.filter(|_| !named)));
+    if let Some((before, true)) = object {
+        values.truncate(before);
+    }
     values
+}
+
+/// Past the list or object at `at`, if it has at most [`MAX_BETWEEN`] bytes and [`MAX_NESTED`] levels.
+fn past_container(input: &[u8], at: usize, quote: Quote) -> Option<usize> {
+    let near = input.get(..at.saturating_add(MAX_BETWEEN).min(input.len()))?;
+    let mut closers = Vec::new();
+    let mut at = at;
+    loop {
+        at = quote.skip_space(near, at);
+        if let Some((_, end, closed)) = quote.string(near, at).filter(|_| !closers.is_empty()) {
+            if !closed {
+                return None;
+            }
+            at = end;
+            continue;
+        }
+        match get(near, at)? {
+            // Deeper, each header in a chain of them would read those in it again.
+            b'[' | b'{' if closers.len() >= MAX_NESTED => return None,
+            b'[' => closers.push(b']'),
+            b'{' => closers.push(b'}'),
+            b if closers.last() == Some(&b) => {
+                closers.pop();
+            }
+            b if !closers.is_empty() && (is_key_byte(b) || b",:+".contains(&b)) => {}
+            _ => return None,
+        }
+        at = at.saturating_add(1);
+        if closers.is_empty() {
+            return Some(at);
+        }
+    }
 }
 
 /// The strings of the list whose `[` is at `open`, those of the lists in it included, up to an object

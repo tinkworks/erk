@@ -1879,12 +1879,12 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             // In JSON an object, a number or `null` is not the rest of the line.
             Some(b'{' | b'[') if quoted_name && !starts_template(input, v) => continue,
             _ => {
-                let mut end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
-                // No further than that, though a template may go on: the scan resumes there.
-                let member = generic_end(input.get(..end).unwrap_or_default(), v);
-                if quoted_name && member > v && ends_member(input, member) {
-                    end = member;
-                }
+                // The look for a member's end stops at the next quote, where the next quoted name may start:
+                // the scan resumes at that end, so each of many names would read what follows it again.
+                let near = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !b"\"'`\\".contains(&b));
+                let member = Some(generic_end(input.get(..near).unwrap_or_default(), v))
+                    .filter(|&end| quoted_name && end > v && ends_member(input, end));
+                let end = member.unwrap_or_else(|| skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b)));
                 let capped = end.saturating_sub(v) >= MAX_QUOTED;
                 (trim_end(input, v..end), end, capped)
             }

@@ -259,8 +259,10 @@ and a hit is a `json-secret`, or the header's kind:
   is missed. Numbers in a list are no hit. In text, a string that starts 64 KiB or more after the `[` is
   not read; in parsed JSON every string is.
 - **A header whose value is a list or an object** (`"Set-Cookie": ["…"]`, `"cookie": {"value": "…"}`, a
-  list of such objects): its strings, and the `value` member of each object, are read as the header's
-  values.
+  list of such objects): its strings, and the `value` member of each object when it is a string, are
+  read as the header's values. In text such a string must end within 64 KiB of the first bracket, and a
+  list or object of more than 1,024 bytes or 4 levels before `value` ends the look. Other members are
+  not read: a cookie in `"cookie": {"raw": "sid=…"}` or `"cookie": {"value": ["sid=…"]}` is missed.
 - **A `value` member beside a `name` or `key` member** (`{"name": "DB_PASSWORD", "value": "…"}`, also
   with capitals), when it is a string. In text, `value` may follow with up to 1,024 bytes of strings,
   numbers and words between, or come right before the name; in parsed JSON it may be anywhere in the

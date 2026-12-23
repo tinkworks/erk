@@ -1435,10 +1435,44 @@ fn a_header_with_an_object_that_holds_its_value_is_read() {
         r#""{\"authorization\":{\"value\":\"Bearer [ERK:authorization-header]\"}}""#,
         &[AUTH],
     );
+    // Members that are no string in front of the value, and two members that hold one.
+    for first in [r#""a":{"b":["/",{}]}"#, r#""a":[]"#, r#""a":-1.5e+3"#, r#""Value":"b=2""#] {
+        let object = |value: &str| format!(r#"{{"cookie":{{{first},"value":"sid={value}"}}}}"#);
+        check(&object("abc123"), &object("[ERK:session-cookie]"), &[COOKIE]);
+    }
+    let two = |value: &str| format!(r#"{{"cookie":{{"value":"sid={value}","value":"x"}}}}"#);
+    check(&two("abc123"), &two("[ERK:session-cookie]"), &[COOKIE]);
     let field = Field::named("cookie").member("value", |_| None);
     check_field(field, "sid=abc123", "sid=[ERK:session-cookie]", &[COOKIE]);
     assert_eq!(Field::named("cookie").member("note", |_| None), Field::NONE);
     assert_eq!(Field::named("password").member("value", |_| None), Field::NONE);
+}
+
+/// A cookie at the end of a long string, far into a header's list or object, is read by a stream as by a
+/// whole scan wherever its window is cut: only when it is near enough to the name to be in one window.
+#[test]
+fn a_cookie_far_from_its_header_streams_like_a_whole_scan() {
+    let scanner = Scanner::default();
+    let cookie = |len: usize| format!("{}sid=abc123", "a=1; ".repeat(len / 5));
+    for (items, len, hits) in [(2_500, 40_000, 1), (12_000, 60_000, 0)] {
+        for text in [
+            format!("\"cookie\":[{}\"{}\"]\n", "\"a\",".repeat(items), cookie(len)),
+            format!("\"cookie\":[{}{{\"value\":\"{}\"}}]\n", "null,".repeat(items), cookie(len)),
+        ] {
+            assert_eq!(scanner.scan(text.as_bytes()).expect("scans").report.findings().len(), hits);
+            for shift in [0, 131_072, 147_456] {
+                let text = format!("{}{text}{}", "x\n".repeat(shift / 2), "y\n".repeat(400_000));
+                let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+                let mut stream = scanner.stream();
+                let mut out = Vec::new();
+                for piece in text.as_bytes().chunks(65_536) {
+                    out.extend(stream.feed(piece).expect("feeds"));
+                }
+                out.extend(stream.finish().expect("finishes"));
+                assert!(out == whole, "{items} items, shift {shift}");
+            }
+        }
+    }
 }
 
 /// The escaped quotes around a cookie stay, so the text is still JSON and no part of the cookie is left.
@@ -1459,6 +1493,9 @@ fn a_short_number_under_a_token_name_is_a_count() {
     check(r#"{"token": 123456}"#, r#"{"token": [ERK:json-secret]}"#, &[JSON]);
     check(r#"{"password": 1234}"#, r#"{"password": [ERK:json-secret]}"#, &[JSON]);
     check(r#""{\"password\":1234}""#, r#""{\"password\":[ERK:json-secret]}""#, &[JSON]);
+    for after in [";", "&x", "'", "`"] {
+        check(&format!(r#"\"password\":1234{after}"#), &format!(r#"\"password\":[ERK:json-secret]{after}"#), &[JSON]);
+    }
     clean(r#""{\"token\":1234,\"password\":null,\"secret\":{}}""#);
 }
 
@@ -1578,6 +1615,10 @@ fn adversarial_lists_and_members_scan_in_linear_time() {
         r#"\"password\":{{'"#,
         r#"\"password\":1{{'"#,
         r#""cookie":{"#,
+        r#""cookie":1,"#,
+        r#"{"cookie":null},"#,
+        r#""cookie":{"a":{"#,
+        r#""cookie":{"a":{},"#,
         r#""cookie":[{"value":"","#,
         r#""cookie":{"value":"sid=\\"#,
         r#""name":"token","#,
@@ -1589,6 +1630,30 @@ fn adversarial_lists_and_members_scan_in_linear_time() {
     ]);
     scans_chain_in_linear_time(&[r#""tokens":["#], r#""a","#);
     scans_chain_in_linear_time(&[r#""tokens":["#], "[");
+}
+
+/// Many quoted header names in one line: what one of them reads is not read again for each of the next.
+/// Counted in bytes, not seconds, within the 64 KiB one look may read.
+#[test]
+fn repeated_header_members_read_each_byte_a_few_times() {
+    let scanner = Scanner::default();
+    for unit in [
+        r#""cookie":1,"#,
+        r#"{"cookie":null},"#,
+        r#""cookie":x,"#,
+        r#"\"cookie\":1,"#,
+        r#""cookie":{"a":{"#,
+        r#""cookie":{"a":{},"#,
+        r#""cookie":{"a":[[[["#,
+        r#""cookie":[{"value":"","#,
+    ] {
+        let work = |size: usize| {
+            let text = unit.repeat(size.div_ceil(unit.len()));
+            crate::work::of(|| drop(scanner.scan(text.as_bytes()).expect("scans")))
+        };
+        let (few, many) = (work(8 * 1024), work(64 * 1024));
+        assert!(few > 0 && many <= few.saturating_mul(10), "{unit}: {few} bytes read of 8 KiB, {many} of 64 KiB");
+    }
 }
 
 // --- one walk for every assignment syntax (#114) ---------------------------------------------------
