@@ -616,7 +616,9 @@ mod tests {
 
     #[test]
     fn names_are_redacted_before_they_are_cut() {
-        let token = format!("{}{}", "ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
+        // No hex digit in the body: a placeholder's digest is 8 random ones, and would hold a window
+        // like `abcd` or `0123` by chance.
+        let token = format!("{}{}", "ghp_", "ghijklmnopqrstuvwxyzGHIJKLMNOPQRSTUV");
         let finding = |position| DocFinding {
             kind: "github-pat".to_owned(),
             placeholder: "[ERK:github-pat:f00dbabe]".to_owned(),
@@ -636,6 +638,7 @@ mod tests {
         };
         let json = doc.to_json();
         for window in token.as_bytes().windows(4) {
+            assert!(!window.iter().all(u8::is_ascii_hexdigit), "a digest can hold {}", String::from_utf8_lossy(window));
             assert!(!json.as_bytes().windows(4).any(|w| w == window), "{}", String::from_utf8_lossy(window));
         }
         assert!(json.contains("[ERK:github-pat:"), "{json}");

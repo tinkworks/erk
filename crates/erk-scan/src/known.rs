@@ -683,8 +683,9 @@ mod tests {
     }
 
     /// A low-entropy runtime-built secret no built-in detector finds: only a known matcher does.
+    /// No four bytes of it are all hex digits, so a placeholder's random digest can't hold a window of it.
     fn phrase_secret() -> Vec<u8> {
-        format!("{} phrase {} for matching", "ab".repeat(3), "cd".repeat(2)).into_bytes()
+        format!("{} phrase {} for matching", "gh".repeat(3), "jk".repeat(2)).into_bytes()
     }
 
     fn matcher_scanner(key: &Key, labels_and_secrets: &[(&str, &[u8])], matcher_first: bool) -> crate::Scanner {
@@ -731,6 +732,7 @@ mod tests {
         let mut rendered = format!("{:?}", scan.report);
         rendered.push_str(&format!("{:?} {} {:?} {:?}", finding, finding.kind(), finding.placeholder(), finding.range()));
         for window in secret.windows(4) {
+            assert!(!window.iter().all(u8::is_ascii_hexdigit), "a digest can hold {}", String::from_utf8_lossy(window));
             assert!(!rendered.as_bytes().windows(window.len()).any(|w| w == window), "report holds part of the secret: {rendered}");
         }
 
