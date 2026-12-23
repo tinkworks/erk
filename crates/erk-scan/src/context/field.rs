@@ -43,13 +43,16 @@ pub struct Field {
     listed: bool,
     /// The name is a member beside the value: only a string is read then, as in text.
     beside: bool,
+    /// The value is somewhere under a cookie header, so a session cookie in it is one of that header's.
+    in_cookie: bool,
     /// The name is that of an HTTP header.
     pub(super) header: Option<HeaderKind>,
 }
 
 impl Field {
     /// A value with no name, or with one that says nothing.
-    pub const NONE: Self = Self { secret: false, plural: false, token: false, listed: false, beside: false, header: None };
+    pub const NONE: Self =
+        Self { secret: false, plural: false, token: false, listed: false, beside: false, in_cookie: false, header: None };
 
     /// The field `key` of an object. `sibling` gives the string another member of the object holds: a
     /// member `value` is named by the member `name` or `key` beside it.
@@ -68,19 +71,22 @@ impl Field {
 
     /// The field `key` of the object this field's value is: [`Self::of`], and a member `value` that no
     /// `name` or `key` beside it names is the header's when this field is a header (`"cookie": {"value": "…"}`).
+    /// Under a cookie header every member is (`"cookie": {"raw": "sid=…"}`).
     #[must_use]
     pub fn member<'a>(self, key: &str, sibling: impl Fn(&str) -> Option<&'a str>) -> Self {
         let own = Self::of(key, sibling);
-        if own == Self::NONE && VALUE_MEMBERS.contains(&key) {
-            Self { header: self.header, beside: true, ..Self::NONE }.or_none()
+        if self.holds(HeaderKind::Cookie) {
+            Self { in_cookie: true, ..own }
+        } else if own == Self::NONE && self.header.is_some() && VALUE_MEMBERS.contains(&key) {
+            Self { header: self.header, beside: true, ..Self::NONE }
         } else {
             own
         }
     }
 
-    /// [`Self::NONE`] when nothing but `beside` is set.
-    fn or_none(self) -> Self {
-        if self.header.is_some() { self } else { Self::NONE }
+    /// Whether the value is read as that of a header of family `kind`.
+    pub(super) fn holds(self, kind: HeaderKind) -> bool {
+        self.header == Some(kind) || (self.in_cookie && kind == HeaderKind::Cookie)
     }
 
     /// The field called `name`.
@@ -90,14 +96,14 @@ impl Field {
             return Self::NONE;
         }
         let KeyInfo { secret, plural, token, .. } = key_info(name).unwrap_or_default();
-        Self { secret, plural, token, listed: false, beside: false, header: header_kind(name) }
+        Self { secret, plural, token, listed: false, beside: false, in_cookie: false, header: header_kind(name) }
     }
 
     /// What the name says about each element of the list the value is: nothing when the name is a member
     /// beside it.
     #[must_use]
     pub fn element(self) -> Self {
-        if self.beside { Self::NONE } else { Self { listed: self != Self::NONE, ..self } }
+        if self.beside { Self { in_cookie: self.in_cookie, ..Self::NONE } } else { Self { listed: self != Self::NONE, ..self } }
     }
 
     /// Whether a number under this field, written `number`, is to be scanned as its text: every one under
@@ -110,7 +116,7 @@ impl Field {
 
     /// Whether the name may make `value`, or a part of it, a secret.
     pub(crate) fn names_secret(self, value: &[u8]) -> bool {
-        self.header.is_some() || self.whole_value(value).is_some()
+        self.header.is_some() || self.in_cookie || self.whole_value(value).is_some()
     }
 
     /// The whole of `input` if it is a secret by this field's name.
@@ -393,6 +399,49 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
         values.truncate(before);
     }
     values
+}
+
+/// Every string of the list or object at `open`, those nested in it included, but no name of a member; and
+/// where the last one read ends. A string that does not end within [`MAX_QUOTED`] bytes of `open` ends the
+/// look, as does anything that is not JSON.
+pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<usize>>, usize) {
+    let limit = open.saturating_add(MAX_QUOTED);
+    let mut strings = Vec::new();
+    let mut depth = 0usize;
+    let (mut at, mut resume) = (open, open);
+    loop {
+        at = quote.skip_space(input, at);
+        if at >= limit {
+            break;
+        }
+        if let Some((inner, end, closed)) = quote.string(input, at) {
+            if inner.end >= limit {
+                break;
+            }
+            resume = end;
+            if let Some(member) = quote.past(input, end, b':').filter(|_| closed) {
+                at = member;
+                continue;
+            }
+            strings.push(inner);
+            if !closed {
+                break;
+            }
+            at = end;
+            continue;
+        }
+        match get(input, at) {
+            Some(b'[' | b'{') => depth = depth.saturating_add(1),
+            Some(b']' | b'}') => depth = depth.saturating_sub(1),
+            Some(b) if is_key_byte(b) || b",+".contains(&b) => {}
+            _ => break,
+        }
+        at = at.saturating_add(1);
+        if depth == 0 {
+            break;
+        }
+    }
+    (strings, resume)
 }
 
 /// Past the list or object at `at`, if it has at most [`MAX_BETWEEN`] bytes and [`MAX_NESTED`] levels.

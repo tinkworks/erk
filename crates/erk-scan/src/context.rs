@@ -1768,7 +1768,7 @@ impl Detector for Header {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         headers(input, self.0, hits);
-        if hits.field().and_then(|field| field.header) == Some(self.0) && input.len() < MAX_QUOTED {
+        if hits.field().is_some_and(|field| field.holds(self.0)) && input.len() < MAX_QUOTED {
             header_value(input, trim_end(input, 0..input.len()), self.0, hits);
         }
     }
@@ -1841,7 +1841,20 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
             // `"Authorization": ["Bearer …"]`, `{"name": "Authorization", "value": "Bearer …"}`. What
             // follows is still read for other headers.
             // Escaped quotes are read here too, plain ones below.
-            let values = match container_after(input, end, quote) {
+            let container = container_after(input, end, quote);
+            if let Some(open) = container.filter(|_| kind == HeaderKind::Cookie) {
+                // Only the names of session cookies count, so every string in it can be read. The scan goes
+                // on after them: a header name among them does not read the rest again.
+                if kind == which {
+                    let (strings, resume) = strings_in(input, open, quote);
+                    for string in strings {
+                        header_value(input, trim_end(input, string), kind, hits);
+                    }
+                    at = at.max(resume);
+                }
+                continue;
+            }
+            let values = match container {
                 Some(open) => Some(header_values(input, open, quote)),
                 None => escaped_member(input, end, quote).or_else(|| paired_value(input, start..end, quote)).map(|value| vec![value]),
             };
@@ -1987,6 +2000,7 @@ mod field;
 pub use field::Field;
 use field::{
     Quote, container_after, escaped_member, header_values, is_count, is_listed_secret, list_after, list_strings, number_at, paired_value,
+    strings_in,
 };
 
 #[cfg(test)]
