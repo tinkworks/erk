@@ -221,12 +221,15 @@ enough that it cannot hide a real secret:
   (`GH_TOKEN="$(gh auth token)"`), as a word after `=` (`--token=$(gh auth token)`), and as the value
   of an environment-style key at the start of a line before a command of plain words
   (`GH_TOKEN=$(gh auth token) gh pr list`). Plain words are letters or digits joined by `-_./,=` and
-  quotes, `&&` and `|`; with a word that mixes letters and digits (`hunter2x`) or names a secret
-  (`--password`), or any other symbol, the whole line is a hit. A literal of letters only
-  (`$(gh auth token) hunter`) reads as a command and is missed. What the shell joins to the command
-  is a hit (`$(gh auth token)hunter2x`), and so is the command before a quote more than 1 KiB into its
+  quotes, `&&` and `|`; with letters and digits side by side (`hunter2x`), a word that names a secret
+  (`--password`), or any other symbol, the whole line is a hit. A literal of letters only, of digits
+  only, or of both kept apart by one of those joiners (`hunter`, `12345678`, `hunter-2024`) reads as
+  part of a command and is missed. What the shell joins to the command is a hit
+  (`$(gh auth token)hunter2x`), but not after a `,`, `]` or `}` that a quote or another of these
+  follows (`$(gh auth token),"hunter2x"`), nor in a quote that closes on a later line. Also a hit is the command before a quote more than 1 KiB into its
   line, which can't be told from one that opens there, and what the shell joins to any quoted one-line value of an
-  environment-style key (`GH_TOKEN="${X}"hunter2x`). A template
+  environment-style key (`GH_TOKEN="${X}"hunter2x`), even when the joined text is only a reference
+  or a suffix (`TOKEN="$A""$B"`, `SECRET="${APP}"-secret`). A template
   only in its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with
   filters that take no arguments (`{{ .Values.pw | b64enc }}`), whitespace control and raw output
   markers (`{{- x -}}`, `<%= x -%>`, `<%== x %>`), the same in `<%= x %>`, `#{x}` (except in shell
