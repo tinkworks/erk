@@ -1462,7 +1462,6 @@ fn a_cookie_anywhere_under_its_header_is_read() {
         check(&format!("{before}sid=abc123{after}"), &format!("{before}sid=[ERK:session-cookie]{after}"), &[COOKIE]);
     }
     clean(r#"{"cookie":{"originalMaxAge":null,"httpOnly":true,"path":"/"}}"#);
-    clean(r#"{"cookie":{"sid=abc123":1}}"#);
     let raw = Field::named("cookie").member("raw", |_| None);
     check_field(raw, "sid=abc123", "sid=[ERK:session-cookie]", &[COOKIE]);
     let nested = raw.element().member("tokens", |_| None).element().member("S", |_| None);
@@ -1493,6 +1492,19 @@ fn a_cookie_in_a_javascript_object_under_its_header_is_read() {
         (r#"{"cookie":{raw:""#, r#"",n:1}}"#),
         ("{'cookie': {/* a jar */ list: ['a=1', '", "']}}"),
         ("{\"cookie\":[ // of the user\n \"", "\"]}"),
+    ] {
+        check(&format!("{before}sid=abc123{after}"), &format!("{before}sid=[ERK:session-cookie]{after}"), &[COOKIE]);
+    }
+}
+
+/// Go writes a header map with the type of each list, and code may hold more than JSON.
+#[test]
+fn a_cookie_in_code_under_its_header_is_read() {
+    for (before, after) in [
+        (r#"http.Header{"Cookie":[]string{""#, r#""}, "Host":[]string{"h"}}"#),
+        (r#"http.Header{"Set-Cookie":[]string{"a=1; Path=/", ""#, r#"; Path=/"}}"#),
+        (r#"{"cookie": {expires: new Date(0), raw: ""#, r#""}}"#),
+        (r#"{"cookie": [String(""#, r#"")]}"#),
     ] {
         check(&format!("{before}sid=abc123{after}"), &format!("{before}sid=[ERK:session-cookie]{after}"), &[COOKIE]);
     }
@@ -1555,7 +1567,7 @@ fn a_cookie_far_from_its_header_streams_like_a_whole_scan() {
         ] {
             assert_eq!(scanner.scan(text.as_bytes()).expect("scans").report.findings().len(), hits);
             for shift in [0, 131_072, 147_456] {
-                let text = format!("{}{text}{}", "x\n".repeat(shift / 2), "y\n".repeat(400_000));
+                let text = format!("{}{text}{}", "x\n".repeat(shift / 2), "y\n".repeat(200_000));
                 let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
                 let mut stream = scanner.stream();
                 let mut out = Vec::new();
@@ -1746,6 +1758,252 @@ fn repeated_header_members_read_each_byte_a_few_times() {
         let (few, many) = (work(8 * 1024), work(64 * 1024));
         assert!(few > 0 && many <= few.saturating_mul(10), "{unit}: {few} bytes read of 8 KiB, {many} of 64 KiB");
     }
+}
+
+// --- the reading of the line stays ------------------------------------------------------------------
+// The reading of lists and objects under a header's name adds hits to the reading of the rest of the line
+// and takes none away. These tests hold the scan to the line's reading as it was before there was another.
+
+/// [`headers`] as it was before lists and objects were read.
+fn reference_headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+    let mut at = 0;
+    while at < input.len() && !hits.overflowed() {
+        let Some(token) = next_token(input, at) else { return };
+        let end = skip(input, token, is_key_byte);
+        at = end;
+        let start = after_escape(input, token, end);
+        let name = input.get(start..end).unwrap_or_default();
+        let Some(kind) = header_kind(name) else { continue };
+        let mut p = end;
+        let mut lead = before(input, start);
+        if lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q)) {
+            p = p.saturating_add(1);
+            lead = before(input, start.saturating_sub(1));
+        }
+        // Not part of a URL (`https://x-access-token:…@`) or of a longer name. Blanks may come before
+        // the colon: Jackson pretty-prints `"Authorization" : "…"`.
+        p = skip_blank(input, p);
+        if lead.is_some_and(|b| b"/:@=?&%".contains(&b)) || get(input, p) != Some(b':') {
+            continue;
+        }
+        let v = skip_blank(input, p.saturating_add(1));
+        // A cookie value may be quoted, so a cookie header runs on past a `"`.
+        let stops: &[u8] = if kind == HeaderKind::Cookie { b"'`\\" } else { b"\"'`\\" };
+        let (region, resume, capped) = match get(input, v) {
+            Some(q) if QUOTES.contains(&q) => {
+                let quoted = quoted(input, v, Escape::Backslash, false);
+                let capped = !quoted.closed && quoted.inner.len() >= MAX_QUOTED;
+                (trim_end(input, quoted.inner), quoted.end, capped)
+            }
+            _ => {
+                let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
+                let capped = end.saturating_sub(v) >= MAX_QUOTED;
+                (trim_end(input, v..end), end, capped)
+            }
+        };
+        at = at.max(resume);
+        if capped || kind != which {
+            continue;
+        }
+        match kind {
+            HeaderKind::Authorization => {
+                if let Some(range) = credentials(input, region) {
+                    push_value(input, range, hits);
+                }
+            }
+            HeaderKind::ApiKey => {
+                let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
+                if !blank && let Some(range) = accept(input, region, Interp::Literal) {
+                    push_value(input, range, hits);
+                }
+            }
+            HeaderKind::Cookie => reference_cookies(input, region, hits),
+        }
+    }
+}
+
+/// [`cookies`] as it was before lists and objects were read.
+fn reference_cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
+    let mut at = region.start;
+    while at < region.end && !hits.overflowed() {
+        let part_end =
+            input.get(at..region.end).and_then(|p| p.iter().position(|&b| b == b';')).map_or(region.end, |p| at.saturating_add(p));
+        let part = skip_blank(input, at)..part_end;
+        at = part_end.saturating_add(1);
+        let Some(eq) = input.get(part.clone()).and_then(|p| p.iter().position(|&b| b == b'=')) else { continue };
+        let name = trim_end(input, part.start..part.start.saturating_add(eq));
+        if !input.get(name).is_some_and(is_session_cookie) {
+            continue;
+        }
+        let v = skip_blank(input, part.start.saturating_add(eq).saturating_add(1));
+        // Read no further than the cookie, or each of many would read those after it too (#117).
+        let cookie = input.get(..part.end).unwrap_or_default();
+        let value = if get(input, v) == Some(b'"') {
+            let inner = v.saturating_add(1);
+            inner..skip(cookie, inner, |b| b != b'"').min(part.end)
+        } else {
+            v..skip(cookie, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
+        };
+        if let Some(range) = accept(input, value, Interp::Literal) {
+            push_value(input, range, hits);
+        }
+    }
+}
+
+/// The secret of every text in [`HEADER_TEXTS`].
+const SEC: &str = "abcd1234";
+
+/// Texts with a secret in or near a header in quotes, and whether it must be found. Many were missed at some
+/// time by a reading of lists and objects that took the place of the reading of the line.
+const HEADER_TEXTS: &[(bool, &str)] = &[
+    (true, r#"{"cookie":{"path":"/","opts":{"a":1},"value":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"flags":[],"value":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"expires":-1.5e+3,"value":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"value":"sid=abcd1234","value":"x"}}"#),
+    (true, r#"{"cookie":{"Value":"sid=abcd1234","value":"theme=dark"}}"#),
+    (true, r#"{"cookie":{"value":["sid=abcd1234"]}}"#),
+    (true, r#"{"cookie":{"raw":"sid=abcd1234"}}"#),
+    (false, r#"{"cookie":{"sid":"abcd1234"}}"#),
+    (true, r#"{"headers":{"cookie":[{"opts":{"a":1},"value":"sid=abcd1234"}]}}"#),
+    (true, r#"{"authorization":{"meta":{"a":1},"value":"Bearer abcd1234efgh"}}"#),
+    (true, r#"{"cookie":1,"a":"sid=abcd1234"}"#),
+    (true, r#""Cookie": sid=abcd1234, theme=dark"#),
+    (true, r#""Cookie": sid=abcd1234; b=x"#),
+    (true, r#""Cookie": sid="abcd1234"; a=b"#),
+    (false, r#""Cookie": a=1, sid="abcd1234""#),
+    (true, r#""Authorization": Bearer abcd1234efgh, x"#),
+    (false, r#""Cookie": {{sid=abcd1234 'x'}}; sid=abcd1234"#),
+    (true, r#""X-Api-Key": abcd1234,efgh5678"#),
+    (true, r#"{"cookie":{"name":"password","value":"sid=abcd1234"}}"#),
+    (false, r#"{"cookie":{"name":"sid","value":"abcd1234"}}"#),
+    (true, r#"{"cookie":{"name":"theme","value":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"S":"theme=x; sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"string":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"stringValue":"sid=abcd1234"}}"#),
+    (true, r#"{"set-cookie":{"L":[{"S":"sid=abcd1234; Path=/"}]}}"#),
+    (true, r#"{"headers":{"cookie":{"raw":"sid=abcd1234","parsed":{"a":"b"}}}}"#),
+    (true, r#"{"cookie":{"0":"sid=abcd1234","1":"b=c"}}"#),
+    (false, r#"{"authorization":{"S":"Bearer abcd1234efgh"}}"#),
+    (false, r#"{"authorization":{"string":"Bearer abcd1234efgh"}}"#),
+    (false, r#"{"x-api-key":{"S":"abcd1234efgh"}}"#),
+    (true, r#"{"cookie":{"cookie":{"a":"sid=abcd1234"}}}"#),
+    (true, r#"{"cookie":{"a":"{\"cookie\":\"sid=abcd1234\"}"}}"#),
+    (true, r#"{"cookie":{"dump":"HTTP/1.1 200 OK\r\nSet-Cookie: theme=1\r\nSet-Cookie: sid=abcd1234\r\n"}}"#),
+    (true, r#"{"set-cookie":["theme=1; Path=/\r\nSet-Cookie: sid=abcd1234"]}"#),
+    (false, r#"{"set-cookie":["theme=1\nsid=abcd1234; Path=/"]}"#),
+    (true, r#"{"set-cookie":["theme=1\nSet-Cookie: sid=abcd1234; Path=/"]}"#),
+    (false, r#"{"set-cookie":"theme=1\nSet-Cookie: sid=abcd1234; Path=/"}"#),
+    (true, r#"{"cookie":{"raw":"theme=1\r\nCookie: sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"raw":"GET /?a=1 HTTP/1.1\r\nHost: h\r\nCookie: theme=x; sid=abcd1234\r\n"}}"#),
+    (true, r#"{"cookie":{"raw":"GET /?a=1 HTTP/1.1\r\nHost: h\r\nCookie: sid=abcd1234\r\n"}}"#),
+    (true, r#"{"cookie":{"raw":"{\"set-cookie\":[\"theme=1\",\"sid=abcd1234\"]}"}}"#),
+    (true, r#"{"cookie":{"raw":"{\"set-cookie\":[\"theme=1; Path=/\",\"sid=abcd1234; Path=/\"]}"}}"#),
+    (true, r#"{"cookie":{"raw":"{\"theme\":\"a=1\",\"cookie\":\"sid=abcd1234\"}"}}"#),
+    (true, r#"{"cookie":{"cmd":"curl 'https://h/?a=1' -H 'Cookie: sid=abcd1234'"}}"#),
+    (true, r#"{"cookie":{"cmd":"curl -H \"Cookie: sid=abcd1234\" https://h/?a=1"}}"#),
+    (true, r#"{"cookie":{"cmd":"curl https://h/?a=1 -H \"Cookie: sid=abcd1234\""}}"#),
+    (true, r#""cookie": {"Set-Cookie": sid=abcd1234; Path=/}"#),
+    (true, r#"{"cookie":{"cookie": sid=abcd1234}}"#),
+    (true, r#"{"cookie":{"a":"b"},"set-cookie":"sid=abcd1234"}"#),
+    (true, r#"{"cookie":["a=1","sid=abcd1234","x=\"sid=efgh5678\""]}"#),
+    (true, "{'cookie': {'raw': 'sid=abcd1234'}}"),
+    (true, r#"{'cookie': {'raw': "sid=abcd1234"}, 'x': "it's"}"#),
+    (true, r#"{"cookie":{"note":"it's","raw":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{"a":1.5e3,"b":-2,"c":true,"raw":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{/* c */"raw":"sid=abcd1234"}}"#),
+    (true, r#"{cookie: {raw: "sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{raw:"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":{a:1,raw:"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":["sid=abcd1234",{"name":"password","value":"hunter2xyz"}]}"#),
+    (true, r#"{"cookie":{"raw":"sid=abcd1234"}} {"cookie":{"raw":"sid=efgh5678"}}"#),
+    (true, r#"{"cookie":{"raw":"sid=\"abcd1234\"; a=2"}}"#),
+    (true, r#"{"cookie":{"repr":"{'set-cookie': ['a=1','sid=abcd1234']}"}}"#),
+    (true, r#"http.Header{"Cookie":[]string{"sid=abcd1234"}, "Host":[]string{"h"}}"#),
+    (true, r#"http.Header{"Set-Cookie":[]string{"a=1; Path=/", "sid=abcd1234; Path=/"}}"#),
+    (true, r#"map[string]interface {}{"cookie":map[string]string{"raw":"sid=abcd1234"}}"#),
+    (true, r#"{"cookie":[]string{"theme=x; sid=abcd1234"}}"#),
+    (true, r#"{"cookie": { expires: new Date(0), raw: "sid=abcd1234" }}"#),
+    (true, r#"{"cookie": [String("sid=abcd1234")]}"#),
+    (true, r#"{"cookie": [("Set-Cookie", "sid=abcd1234")]}"#),
+    (false, r#"{"cookie": {raw: `sid=abcd1234`}}"#),
+    (false, r#"{"cookie": {"raw": "sid=" + "abcd1234"}}"#),
+    (true, r#"{"cookie": {"max": x > 1, "raw": "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {"x": <omitted>, "raw": "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {"x": undefined, $raw: "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {/* user's jar */ raw: "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {/* the "best" jar */ raw: "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {/* see (1) */ raw: "sid=abcd1234"}}"#),
+    (true, r#"{"cookie": {raw: sid=abcd1234; Path=/}}"#),
+    (true, r#"{"cookie": {raw: sid=abcd1234}}"#),
+    (true, r#"{"cookie": [sid=abcd1234]}"#),
+    (true, r#"{"cookie": [theme=x; sid=abcd1234; Path=/]}"#),
+    (true, r#"{"Set-Cookie": [sid=abcd1234; Path=/, theme=x]}"#),
+    (true, r#""cookie": {sid=abcd1234}"#),
+    (false, r#"{"cookie":{"cookies":[{"name":"sid","value":"abcd1234"}]}}"#),
+    (true, r#"{"cookie":[["sid=abcd1234"]]}"#),
+    (true, r#"{"cookie":[],"note":"sid=abcd1234"}"#),
+    (true, r#"{"cookie":{"a":[]},"x":"Cookie: sid=abcd1234"}"#),
+    (true, r#"{"cookie": [theme=x; sid=abcd1234]}"#),
+    (true, r#""X-Api-Key": [abcd1234]"#),
+    (true, r#"{"X-Api-Key": abcd1234}"#),
+    (false, r#""Authorization": [Bearer abcd1234]"#),
+    (true, r#"{"Authorization": "Bearer abcd1234"}"#),
+    (true, r#"{"cookie":{"sid=abcd1234":1}}"#),
+    (true, r#"{"cookie":null,"note":"a=b","set-cookie":"sid=abcd1234"}"#),
+    (true, r#"{"cookie":{"a":"b=c"},"set-cookie":"sid=abcd1234"}"#),
+    (true, r#"{"cookie":null,"note":"a=b","set-cookie": sid=abcd1234}"#),
+    (true, r#"{"cookie": [String("a=1"), String("sid=abcd1234")]}"#),
+];
+
+/// Every byte of a hit of the reading of the line before lists and objects were read is in a hit now, but
+/// for JSON's brackets and commas, blanks, and the backslashes of escaped quotes at its ends.
+#[track_caller]
+fn check_line_reading(text: &str) {
+    let input = text.as_bytes();
+    for kind in [HeaderKind::ApiKey, HeaderKind::Authorization, HeaderKind::Cookie] {
+        let (mut old, mut new) = (Hits::new(10_000), Hits::new(10_000));
+        reference_headers(input, kind, &mut old);
+        headers(input, kind, &mut new);
+        let new = new.into_ranges();
+        for hit in old.into_ranges() {
+            let around = |at: &usize| input.get(*at).is_none_or(|b| b"{}[],\\ \t".contains(b));
+            let start = hit.clone().find(|at| !around(at)).unwrap_or(hit.end);
+            let end = hit.clone().rfind(|at| !around(at)).map_or(start, |at| at.saturating_add(1));
+            // Only brackets, or `null,`.
+            if accept(input, start..end, Interp::Literal).is_none() {
+                continue;
+            }
+            let left = (start..end).find(|at| !new.iter().any(|range| range.contains(at)));
+            assert_eq!(left, None, "{kind:?}: a byte of {hit:?} is left in {text:?}");
+        }
+    }
+}
+
+/// A secret that both readings of a header find takes one slot of the scan's limit.
+#[test]
+fn a_header_read_twice_counts_once() {
+    let text = r#"{"cookie":"sid=abcd1234","X-Api-Key":"abcd1234"}"#;
+    let scanner = Scanner::default().with_limits(Limits { max_hits: 2, ..Limits::default() });
+    assert_eq!(scanner.scan(text.as_bytes()).expect("two hits fit").report.findings().len(), 2);
+}
+
+#[test]
+fn json_after_an_unquoted_header_value_stays() {
+    check(r#"{"Cookie": sid=abc123, "a": 1}"#, r#"{"Cookie": sid=[ERK:session-cookie], "a": 1}"#, &[COOKIE]);
+    check(r#"{"X-Api-Key": [abc123]}"#, r#"{"X-Api-Key": [[ERK:api-key-header]]}"#, &[API]);
+}
+
+#[test]
+fn a_secret_in_or_near_a_quoted_header_is_found() {
+    let mut wrong = Vec::new();
+    for &(found, text) in HEADER_TEXTS {
+        check_line_reading(text);
+        let (redacted, _) = scan(text);
+        if redacted.contains(SEC) == found {
+            wrong.push(redacted);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 // --- one walk for every assignment syntax (#114) ---------------------------------------------------
@@ -2036,6 +2294,60 @@ mod props {
         "é",
     ];
 
+    /// Pieces around headers, so random sequences make JSON, code and near misses of both.
+    const HEADER_PIECES: &[&str] = &[
+        "{",
+        "}",
+        "[",
+        "]",
+        ",",
+        ":",
+        "\"",
+        "'",
+        "`",
+        "\\\"",
+        "\\",
+        "\\r\\n",
+        "\n",
+        " ",
+        "; ",
+        "(",
+        "<",
+        "$",
+        "{{",
+        "}}",
+        "\"cookie\":",
+        "\"cookie\":{",
+        "\"set-cookie\":[",
+        "'cookie':{",
+        "`cookie`:[",
+        "\\\"cookie\\\":[",
+        "cookie: ",
+        "[]string{",
+        "\"raw\":",
+        "raw: ",
+        "\"value\":\"",
+        "\"name\":\"password\",",
+        "\"name\":\"cookie\",",
+        "Set-Cookie: ",
+        "Cookie: theme=1",
+        "\"theme=1; Path=/\"",
+        "null",
+        "12",
+        "sid=abcd1234",
+        "sid=abcd1234;",
+        "\"sid=abcd1234\"",
+        "'sid=abcd1234'",
+        "\\\"sid=abcd1234\\\"",
+        "\"Authorization\":",
+        "\"Authorization\":{",
+        "Bearer abcd1234",
+        "\"Bearer abcd1234\"",
+        "\"X-Api-Key\":",
+        "abcd1234",
+        "é",
+    ];
+
     fn text_gen() -> Gen<Vec<usize>> {
         gens::vec(gens::usize_range(0..=PIECES.len().saturating_sub(1)), 0..=40)
     }
@@ -2053,6 +2365,17 @@ mod props {
             let once = Scanner::default().scan(input.as_bytes()).expect("scans");
             let twice = Scanner::default().scan(&once.redacted).expect("scans");
             prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+        })
+        .check();
+    }
+
+    /// Whatever stands around a header, the scan covers all that the reading of the line alone covered.
+    #[test]
+    fn no_header_the_line_gives_is_lost() {
+        let last = HEADER_PIECES.len().saturating_sub(1);
+        property(gens::vec(gens::usize_range(0..=last), 0..=16), |_cx, pieces: Vec<usize>| {
+            let text: String = pieces.iter().filter_map(|&i| HEADER_PIECES.get(i).copied()).collect();
+            check_line_reading(&text);
         })
         .check();
     }

@@ -1769,7 +1769,7 @@ impl Detector for Header {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         headers(input, self.0, hits);
         if hits.field().is_some_and(|field| field.holds(self.0)) && input.len() < MAX_QUOTED {
-            header_value(input, trim_end(input, 0..input.len()), self.0, hits);
+            header_value(input, trim_end(input, 0..input.len()), self.0, false, hits);
         }
     }
 
@@ -1824,53 +1824,32 @@ const AUTH_SCHEMES: &[&[u8]] = &[
     b"token",
 ];
 
+/// Pushes what is secret in each header of family `which`: by [`line_headers`], and what only
+/// [`quoted_headers`] reads. Neither skips what the other found: overlapping hits become one finding.
+fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+    if let Some(first) = line_headers(input, which, hits) {
+        hits.read_again();
+        quoted_headers(input, first, which, hits);
+    }
+}
+
 /// Pushes the credentials of each header of family `which`. A header value is the rest of its line
 /// (headers do not span lines), up to a quote or a backslash so a header inside a quoted string
 /// (`"Authorization: Bearer …\r\n"`) ends where the string's escape starts; a quoted value is the
-/// inside of its quotes.
-fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+/// inside of its quotes. After a name in quotes, the brackets and commas of JSON at the ends of a hit are
+/// left out of it ([`without_json`]), and nothing else is. Gives where the first name of a header of any
+/// family is.
+fn line_headers(input: &[u8], which: HeaderKind, hits: &mut Hits) -> Option<usize> {
     let mut at = 0;
-    // How far the strings under cookie headers are read, by the quotes of the header's name.
-    let mut read: std::collections::BTreeMap<(Quote, Option<u8>), usize> = std::collections::BTreeMap::new();
+    let mut first = None;
     while at < input.len() && !hits.overflowed() {
-        let Some(token) = next_token(input, at) else { return };
+        let Some(token) = next_token(input, at) else { break };
         let end = skip(input, token, is_key_byte);
         at = end;
         let start = after_escape(input, token, end);
         let name = input.get(start..end).unwrap_or_default();
         let Some(kind) = header_kind(name) else { continue };
-        if let Some(quote) = Quote::around(input, start..end) {
-            // `"Authorization": ["Bearer …"]`, `{"name": "Authorization", "value": "Bearer …"}`. What
-            // follows is still read for other headers.
-            // Escaped quotes are read here too, plain ones below.
-            let container = container_after(input, end, quote);
-            if let Some(open) = container.filter(|_| kind == HeaderKind::Cookie) {
-                // Only the names of session cookies count, so every string in it can be read. The scan goes
-                // on in them, as one may hold headers itself (`"a=1\r\nSet-Cookie: sid=…"`), but a
-                // list or object under a name in the same quotes does not read the same strings again.
-                let read = read.entry((quote, before(input, start))).or_insert(0);
-                if kind == which && open >= *read {
-                    let (strings, end) = strings_in(input, open, quote);
-                    for string in strings {
-                        header_value(input, trim_end(input, string), kind, hits);
-                    }
-                    *read = end;
-                }
-                continue;
-            }
-            let values = match container {
-                Some(open) => Some(header_values(input, open, quote)),
-                None => escaped_member(input, end, quote).or_else(|| paired_value(input, start..end, quote)).map(|value| vec![value]),
-            };
-            if let Some(values) = values {
-                if kind == which {
-                    for value in values {
-                        header_value(input, trim_end(input, value), kind, hits);
-                    }
-                }
-                continue;
-            }
-        }
+        first = first.or(Some(token));
         let mut p = end;
         let mut lead = before(input, start);
         let quoted_name = lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q));
@@ -1887,53 +1866,138 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         let v = skip_blank(input, p.saturating_add(1));
         // A cookie value may be quoted, so a cookie header runs on past a `"`.
         let stops: &[u8] = if kind == HeaderKind::Cookie { b"'`\\" } else { b"\"'`\\" };
-        let (region, resume, capped) = match get(input, v) {
+        let (region, resume, capped, json) = match get(input, v) {
             Some(q) if QUOTES.contains(&q) => {
                 let quoted = quoted(input, v, Escape::Backslash, false);
                 let capped = !quoted.closed && quoted.inner.len() >= MAX_QUOTED;
-                (trim_end(input, quoted.inner), quoted.end, capped)
+                (trim_end(input, quoted.inner), quoted.end, capped, false)
             }
-            // In JSON an object, a number or `null` is not the rest of the line.
-            Some(b'{' | b'[') if quoted_name && !starts_template(input, v) => continue,
             _ => {
-                // The look for a member's end stops at the next quote, where the next quoted name may start:
-                // the scan resumes at that end, so each of many names would read what follows it again.
-                let near = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !b"\"'`\\".contains(&b));
-                let member = Some(generic_end(input.get(..near).unwrap_or_default(), v))
-                    .filter(|&end| quoted_name && end > v && ends_member(input, end));
-                let end = member.unwrap_or_else(|| skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b)));
+                let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
                 let capped = end.saturating_sub(v) >= MAX_QUOTED;
-                (trim_end(input, v..end), end, capped)
+                (trim_end(input, v..end), end, capped, quoted_name)
             }
         };
         at = at.max(resume);
-        if capped || kind != which {
+        if !capped && kind == which {
+            header_value(input, region, kind, json, hits);
+        }
+    }
+    first
+}
+
+/// Pushes the credentials of each header of family `which` whose name is in quotes, in JSON or in JSON in a
+/// string (`\"Authorization\": \"Bearer …\"`): also `"Authorization": ["Bearer …"]` and
+/// `{"name": "Authorization", "value": "Bearer …"}`. It goes on in each value, so it also reads a header
+/// that [`line_headers`] took for a part of the one before it in the line. No header's name is before `first`.
+fn quoted_headers(input: &[u8], first: usize, which: HeaderKind, hits: &mut Hits) {
+    let mut at = first;
+    // How far the strings under cookie headers are read, by the quotes of the header's name.
+    let mut read: std::collections::BTreeMap<(Quote, Option<u8>), usize> = std::collections::BTreeMap::new();
+    while at < input.len() && !hits.overflowed() {
+        let Some(token) = next_token(input, at) else { return };
+        let end = skip(input, token, is_key_byte);
+        at = end;
+        let start = after_escape(input, token, end);
+        if !before(input, start).is_some_and(|b| QUOTES.contains(&b)) || input.get(start..end).and_then(header_kind) != Some(which) {
             continue;
         }
-        header_value(input, region, kind, hits);
+        let Some(quote) = Quote::around(input, start..end) else { continue };
+        let container = container_after(input, end, quote);
+        if let Some(open) = container.filter(|_| which == HeaderKind::Cookie) {
+            // Only the names of session cookies count, so every string in it can be read, but not again for
+            // a list or object under a name in the same quotes in it.
+            let read = read.entry((quote, before(input, start))).or_insert(0);
+            if open >= *read {
+                *read = strings_in(input, open, quote, |string| header_value(input, trim_end(input, string), which, false, hits));
+            }
+            continue;
+        }
+        let values = match container {
+            Some(open) => header_values(input, open, quote),
+            None => member_value(input, end, quote).or_else(|| paired_value(input, start..end, quote)).into_iter().collect(),
+        };
+        for value in values {
+            header_value(input, trim_end(input, value), which, false, hits);
+        }
     }
 }
 
-/// Whether the unquoted value of a member ends at `at`: before a `,`, a closer or a line end.
-fn ends_member(input: &[u8], at: usize) -> bool {
-    get(input, skip_blank(input, at)).is_none_or(|b| b"\r\n,}]".contains(&b))
+/// `range`, the unquoted value of a JSON member, without the JSON around it: commas and closing brackets
+/// opened before it at its end, and with `openers` also the brackets it starts with and their closers.
+fn without_json(input: &[u8], range: Range<usize>, openers: bool) -> Range<usize> {
+    let Range { mut start, mut end } = range;
+    if starts_template(input, start) {
+        return start..end;
+    }
+    // Per kind of bracket: how many the rest opens and closes.
+    let (mut square, mut curly) = ((0usize, 0usize), (0usize, 0usize));
+    for at in start..end {
+        let count = match get(input, at) {
+            Some(b'[') => &mut square.0,
+            Some(b']') => &mut square.1,
+            Some(b'{') => &mut curly.0,
+            Some(b'}') => &mut curly.1,
+            _ => continue,
+        };
+        *count = count.saturating_add(1);
+    }
+    while start < end {
+        let last = before(input, end);
+        let closed = match last {
+            Some(b']') => Some(&mut square),
+            Some(b'}') => Some(&mut curly),
+            _ => None,
+        };
+        if last.is_some_and(|b| b == b',' || is_blank(b)) {
+            end = end.saturating_sub(1);
+            continue;
+        }
+        if let Some((_, closers)) = closed.filter(|(opened, closers)| closers > opened) {
+            *closers = closers.saturating_sub(1);
+            end = end.saturating_sub(1);
+            continue;
+        }
+        let (first, closer) = match get(input, start) {
+            Some(b'[') if openers => (&mut square, b']'),
+            Some(b'{') if openers => (&mut curly, b'}'),
+            Some(b' ' | b'\t') if openers => {
+                start = start.saturating_add(1);
+                continue;
+            }
+            _ => break,
+        };
+        if first.0 <= first.1 && last != Some(closer) {
+            break;
+        }
+        first.0 = first.0.saturating_sub(1);
+        start = start.saturating_add(1);
+    }
+    start..end
 }
 
 /// Pushes what is secret in the value of a header of family `kind`.
-fn header_value(input: &[u8], region: Range<usize>, kind: HeaderKind, hits: &mut Hits) {
+/// `json` says it is the unquoted value of a JSON member, so a hit may end in the JSON around it.
+fn header_value(input: &[u8], region: Range<usize>, kind: HeaderKind, json: bool, hits: &mut Hits) {
+    let mut push = |range: Range<usize>| {
+        let range = if json { accept(input, without_json(input, range, true), Interp::Literal) } else { Some(range) };
+        if let Some(range) = range {
+            push_value(input, range, hits);
+        }
+    };
     match kind {
         HeaderKind::Authorization => {
             if let Some(range) = credentials(input, region) {
-                push_value(input, range, hits);
+                push(range);
             }
         }
         HeaderKind::ApiKey => {
             let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
             if !blank && let Some(range) = accept(input, region, Interp::Literal) {
-                push_value(input, range, hits);
+                push(range);
             }
         }
-        HeaderKind::Cookie => cookies(input, region, hits),
+        HeaderKind::Cookie => cookies(input, region, json, hits),
     }
 }
 
@@ -1966,7 +2030,8 @@ fn is_session_cookie(name: &[u8]) -> bool {
 }
 
 /// Pushes the value of each session cookie in a `Cookie` or `Set-Cookie` value (`a=1; sid=…`).
-fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
+/// With `json`, a value that no quote ends may end in the JSON around it.
+fn cookies(input: &[u8], region: Range<usize>, json: bool, hits: &mut Hits) {
     let mut at = region.start;
     while at < region.end && !hits.overflowed() {
         let part_end =
@@ -1992,7 +2057,10 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
                 stop = stop.saturating_sub(1);
             }
         }
-        let value = start..stop;
+        let mut value = start..stop;
+        if json && get(input, stop) != Some(b'"') {
+            value = without_json(input, value, false);
+        }
         if let Some(range) = accept(input, value, Interp::Literal) {
             push_value(input, range, hits);
         }
@@ -2003,7 +2071,7 @@ mod field;
 
 pub use field::Field;
 use field::{
-    Quote, container_after, escaped_member, header_values, is_count, is_listed_secret, list_after, list_strings, number_at, paired_value,
+    Quote, container_after, header_values, is_count, is_listed_secret, list_after, list_strings, member_value, number_at, paired_value,
     strings_in,
 };
 

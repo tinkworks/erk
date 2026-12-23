@@ -10,8 +10,8 @@
 use std::ops::Range;
 
 use super::{
-    HeaderKind, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, get, header_kind, is_key_byte, key_info,
-    line_end, quoted, skip_bounded, trim_end,
+    HeaderKind, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, generic_end, get, header_kind, is_key_byte,
+    key_info, line_end, quoted, skip_blank, skip_bounded, trim_end,
 };
 
 /// Members whose string names the value beside it.
@@ -301,16 +301,21 @@ impl Quote {
     }
 }
 
-/// The string or number that is the value of the key whose word ends at `end`, in escaped quotes.
-pub(super) fn escaped_member(input: &[u8], end: usize, quote: Quote) -> Option<Range<usize>> {
-    if quote == Quote::Plain {
-        return None;
-    }
+/// The value of the quoted header name whose word ends at `end`, but for a list or an object: a string, a
+/// number, or without escaped quotes any run that ends where a member of JSON does.
+pub(super) fn member_value(input: &[u8], end: usize, quote: Quote) -> Option<Range<usize>> {
     let value = quote.past(input, end.saturating_add(quote.len()), b':')?;
-    match quote.string(input, value) {
-        Some((inner, _, _)) => (inner.len() < MAX_QUOTED).then_some(inner),
-        None => number_at(input, value),
+    if let Some((inner, _, _)) = quote.string(input, value) {
+        return (inner.len() < MAX_QUOTED).then_some(inner);
     }
+    if quote == Quote::Escaped {
+        return number_at(input, value);
+    }
+    // Up to the next quote only, where the next quoted name may start: each of many would read on again.
+    let near = skip_bounded(input, value, MAX_QUOTED, |b| !b"\r\n\"'`\\".contains(&b));
+    let end = generic_end(input.get(..near).unwrap_or_default(), value);
+    let ends = get(input, skip_blank(input, end)).is_none_or(|b| b"\r\n,}]".contains(&b));
+    (end > value && ends).then_some(value..end)
 }
 
 /// The `[` of the list that is the value of the quoted key whose word ends at `end`.
@@ -401,12 +406,11 @@ pub(super) fn header_values(input: &[u8], open: usize, quote: Quote) -> Vec<Rang
     values
 }
 
-/// Every string of the list or object at `open`, those nested in it included, but no name of a member; and
-/// where the last one read ends. A string that does not end within [`MAX_QUOTED`] bytes of `open` ends the
-/// look, as does anything that is not JSON, a JavaScript name or a comment of plain words. A list or object
+/// Calls `found` with every string of the list or object at `open`, those nested in it included, but no name
+/// of a member, and gives where the last one read ends. A string that does not end within [`MAX_QUOTED`] bytes of `open` ends the
+/// look, as does another quote or a backslash outside a string; code between the strings is passed over. A list or object
 /// under a cookie header's name in it counts its own [`MAX_QUOTED`] bytes: a stream may see only that one.
-pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<usize>>, usize) {
-    let mut strings = Vec::new();
+pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote, mut found: impl FnMut(Range<usize>)) -> usize {
     let mut depth = 0usize;
     let mut limit = open.saturating_add(MAX_QUOTED);
     // The cookie headers' lists and objects around the one `limit` is for: how deep that is, and their limit.
@@ -431,7 +435,7 @@ pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<
                 at = member;
                 continue;
             }
-            strings.push(inner);
+            found(inner);
             if !closed {
                 break;
             }
@@ -446,15 +450,18 @@ pub(super) fn strings_in(input: &[u8], open: usize, quote: Quote) -> (Vec<Range<
                     limit = around;
                 }
             }
-            Some(b) if is_key_byte(b) || b",:+/*".contains(&b) => {}
-            _ => break,
+            // The end of the string the JSON is in, one that is escaped once more, or a header's name in
+            // quotes that are not read here, which would read what follows again.
+            None | Some(b'"' | b'`' | b'\\') => break,
+            Some(_) => {}
         }
         at = at.saturating_add(1);
-        if depth == 0 {
+        // Go writes the type of a list before it: `[]string{"…"}`.
+        if depth == 0 && get(input, skip_bounded(input, at, MAX_BLANK, is_key_byte)) != Some(b'{') {
             break;
         }
     }
-    (strings, resume)
+    resume
 }
 
 /// Past the list or object at `at`, if it has at most [`MAX_BETWEEN`] bytes and [`MAX_NESTED`] levels.

@@ -264,6 +264,8 @@ and a hit is a `json-secret`, or the header's kind:
   list or object of more than 1,024 bytes or 4 levels before `value` ends the look. Under a cookie header
   every string is read, nested ones too (`"cookie": {"raw": "sid=…"}`), as only a session cookie's name
   makes one a hit. Under the other headers only `value` is: `"authorization": {"raw": "Bearer …"}` is missed.
+  This adds to the reading of the rest of the line, which is the same as for a header without quotes. So in
+  one line of text a cookie in another field after `"cookie": null` or `"cookie": []` is a hit too.
 - **A `value` member beside a `name` or `key` member** (`{"name": "DB_PASSWORD", "value": "…"}`, also
   with capitals), when it is a string. In text, `value` may follow with up to 1,024 bytes of strings,
   numbers and words between, or come right before the name; in parsed JSON it may be anywhere in the
