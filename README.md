@@ -154,9 +154,13 @@ erk redact --transcript --state-dir "$HOME/.local/share/erk" transcript.jsonl > 
 With `--transcript`, each non-blank line must be one valid JSON value (any object, array or scalar
 shape; no fixed schema is assumed). Every decoded string value and object key is scanned with the
 same detectors as a plain `scan`/`redact`, including enrolled known secrets from `--state-dir`, so
-`\u` escapes cannot hide a secret. A redacted object key that would collide with another key gets
-a numeric suffix (`#2`, `#3`) so no field is lost. Numbers, booleans, nulls, arrays and objects
-keep their structure.
+`\u` escapes cannot hide a secret. A value is scanned together with the name of its field, so one that
+only the name gives away (`password`, `api_key`, `Authorization`) is found as in plain text; lists
+and `name`/`value` members count too
+([which names and values](crates/erk-scan/README.md#names-and-values-apart)). A redacted
+object key that would collide with another key gets a numeric suffix (`#2`, `#3`) so no field is
+lost. Arrays and objects keep their structure, and booleans and nulls stay; so do numbers, except one
+that is a secret by its field's name, which becomes its placeholder, a string.
 
 A string often holds JSON of its own, such as a tool's result, and the text in that JSON is escaped
 once more for each level it is nested at (`\n` for a line break, `\"` for a quote, `\u0061` for a

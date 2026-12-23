@@ -30,7 +30,10 @@ pub struct Hits {
     /// What earlier detectors reported, less any range inside another: non-empty ranges whose starts
     /// and ends both rise.
     covered: Vec<Range<usize>>,
-    /// How many ranges inside `covered` or `opaque` were pushed.
+    /// How many of `ranges` a first reading of this detector pushed, sorted and disjoint: what a second
+    /// one finds inside one of them takes no slot either ([`read_again`](Self::read_again)).
+    first_read: usize,
+    /// How many ranges inside `covered`, `opaque` or those of a first reading were pushed.
     repeats: usize,
     /// The placeholders in the text of a kind the scan's detectors have, so ones it could have
     /// written, holding only a kind name and a digest; sorted and disjoint. An unlabeled hit inside
@@ -49,6 +52,8 @@ pub struct Hits {
 pub(crate) struct Pass {
     /// Every assignment of a secret-like key, sorted by syntax (`context::Walk`).
     pub(crate) assignments: OnceLock<crate::context::Walk>,
+    /// The field the text is the whole value of, for a scan of one ([`crate::Scanner::scan_field`]).
+    pub(crate) field: Option<crate::context::Field>,
 }
 
 impl Hits {
@@ -67,6 +72,7 @@ impl Hits {
             limit,
             overflowed: false,
             covered,
+            first_read: 0,
             repeats: 0,
             opaque: Arc::from([]),
             pass: Arc::default(),
@@ -82,6 +88,11 @@ impl Hits {
     /// The work shared by the detectors of this pass.
     pub(crate) fn pass(&self) -> Arc<Pass> {
         Arc::clone(&self.pass)
+    }
+
+    /// The field the text is the whole value of, if the scan was told one.
+    pub(crate) fn field(&self) -> Option<crate::context::Field> {
+        self.pass.field
     }
 
     /// The most pushes this sink takes before [`overflowed`](Self::overflowed) is true: each push
@@ -113,7 +124,7 @@ impl Hits {
     }
 
     fn record(&mut self, range: Range<usize>, label: Option<String>) {
-        if self.is_covered(&range) || (label.is_none() && self.in_placeholder(&range)) {
+        if self.is_covered(&range) || self.is_read(&range) || (label.is_none() && self.in_placeholder(&range)) {
             if self.repeats < self.limit {
                 self.repeats = self.repeats.saturating_add(1);
             } else {
@@ -132,6 +143,19 @@ impl Hits {
     fn is_covered(&self, range: &Range<usize>) -> bool {
         let after = self.covered.partition_point(|c| c.start <= range.start);
         range.start < range.end && after.checked_sub(1).and_then(|i| self.covered.get(i)).is_some_and(|c| range.end <= c.end)
+    }
+
+    /// Says that the detector reads the text a second time, after a reading that pushed sorted, disjoint
+    /// ranges: a secret both find counts once.
+    pub(crate) fn read_again(&mut self) {
+        self.first_read = self.ranges.len();
+    }
+
+    /// True if a non-empty `range` lies inside one that the detector's first reading pushed.
+    fn is_read(&self, range: &Range<usize>) -> bool {
+        let read = self.ranges.get(..self.first_read).unwrap_or_default();
+        let after = read.partition_point(|r| r.start <= range.start);
+        range.start < range.end && after.checked_sub(1).and_then(|i| read.get(i)).is_some_and(|r| range.end <= r.end)
     }
 
     /// The length of the placeholder of one of the scan's kinds that starts at `at` of the text, if

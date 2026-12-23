@@ -224,7 +224,8 @@ enough that it cannot hide a real secret:
   (quotes, commas, `=`, parentheses, a literal: `{{ x | default('hunter2') }}`), a statement, and a
   long or unclosed one are hits. A value in angle brackets (`<password>`); `YOUR_API_KEY`-style values; masks
   (`****`, `xxxx`, `...`); `null`, `none`, `true`, `false`, `~`; and well-known defaults such as
-  `changeme`, `password` and `secret`. On a `key = value` line they stay placeholders before a `;`
+  `changeme`, `password` and `secret`, and the type `string` (`"password": "string"` in an API
+  example, `token: string` in code). On a `key = value` line they stay placeholders before a `;`
   and blanks that end it (`this.token = null;`, `this.password = password;`); any other value before
   that `;` (`hunter2;`, `accessToken;`, `1234;`) and a quoted string are hits. A known default
   reveals nothing, and redacting every example in the docs would hide what they teach. erk's own
@@ -246,8 +247,40 @@ enough that it cannot hide a real secret:
   no password (`https://host:8443/x`); with one (`https://host:8443/@me`), the digits may be a
   password (`app:2024/abc@db`) and are redacted.
 
+### Names and values apart
+
+In JSON a value is not always next to the name that gives it away. The same names decide in each case,
+and a hit is a `json-secret`, or the header's kind:
+
+- **The strings of a list** under a secret name or its plural (`"tokens": ["…"]`, `"api_keys"`), lists
+  in it included. Such a list holds words as often as secrets: messages (`"password": ["is too
+  short"]`), names (`"secrets": ["DB_PASSWORD"]`), pieces of text (`"tokens": ["the", "cat"]`). So a
+  string counts only with at least 6 bytes, a digit and no blank; one that is a secret without a digit
+  is missed. Numbers in a list are no hit. In text, a string that starts 64 KiB or more after the `[` is
+  not read; in parsed JSON every string is.
+- **A header whose value is a list or an object** (`"Set-Cookie": ["…"]`, `"cookie": {"value": "…"}`, a
+  list of such objects): its strings, and the `value` member of each object when it is a string, are
+  read as the header's values. In text such a string must end within 64 KiB of the first bracket, and a
+  list or object of more than 1,024 bytes or 4 levels before `value` ends the look. Under a cookie header
+  every string is read, nested ones too (`"cookie": {"raw": "sid=…"}`), as only a session cookie's name
+  makes one a hit. Under the other headers only `value` is: `"authorization": {"raw": "Bearer …"}` is missed.
+  This adds to the reading of the rest of the line, which is the same as for a header without quotes. So in
+  one line of text a cookie in another field after `"cookie": null` or `"cookie": []` is a hit too.
+- **A `value` member beside a `name` or `key` member** (`{"name": "DB_PASSWORD", "value": "…"}`, also
+  with capitals), when it is a string. In text, `value` may follow with up to 1,024 bytes of strings,
+  numbers and words between, or come right before the name; in parsed JSON it may be anywhere in the
+  object.
+- **Fields of a parsed document**: `Scanner::scan_field` takes the name as a `Field`. `erk scan
+  --transcript` and `erk hook` use it, so a secret by its name is found there as in the JSON text.
+
+A number under a secret name is a hit, but under a name that ends in `token` only from 6 digits up:
+`"token": 1234` and `"progressToken": 3` are counts, and so is any number with a sign, a fraction or
+an exponent. In a text scan a redacted number leaves a
+placeholder without quotes, so the text is no longer JSON; `--transcript` and `hook` write a string.
+`--log` and `--diff` read each line alone, so a name and a value on two lines are not joined there.
+
 Not read yet: a password given as a separate argument (`-p hunter2`, `--password hunter2`), a
-Kubernetes `name:`/`value:` pair, a YAML plain scalar continued on the next line, a YAML flow
+Kubernetes `name:`/`value:` pair in YAML, a YAML plain scalar continued on the next line, a YAML flow
 collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
 scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
 (`password: correct horse battery staple`). Values over the 64 KiB cap (`MAX_QUOTED`) are no hit,

@@ -1369,6 +1369,36 @@ fn transcript_finds_a_secret_in_json_inside_a_string_and_fails_closed_when_too_d
     }
 }
 
+/// A line of JSON whose secrets only the names give away has the same hits in every mode, and none leaves
+/// `redact`.
+#[test]
+fn a_secret_that_only_its_name_gives_away_is_found_in_every_mode() {
+    let made_up = format!("Zq{}", "x7Lm".repeat(3));
+    let [password, header] = ["password", "Authorization"];
+    let line = serde_json::json!({"tool_input": {
+        (password): made_up, (header): [format!("Bearer {made_up}")], "tokens": [made_up, "the"],
+        "env": [{"name": "DB_PASSWORD", "value": made_up}], "token": 1234, "max_tokens": 4096,
+    }})
+    .to_string();
+    let diff = format!("--- a/x.json\n+++ b/x.json\n@@ -0,0 +1 @@\n+{line}\n");
+    let line = format!("{line}\n");
+    for (mode, input) in [("-", &line), ("--log", &line), ("--diff", &diff), ("--transcript", &line)] {
+        let (code, out, err) = run_erk(&["scan", mode], input.as_bytes());
+        assert_eq!(code, Some(1), "{mode}: {}", String::from_utf8_lossy(&err));
+        let report = String::from_utf8_lossy(&out).into_owned();
+        let of = |kind: &str| report.lines().filter(|line| line.contains(&format!(" {kind} [ERK:{kind}:"))).count();
+        assert_eq!((of("json-secret"), of("authorization-header"), report.lines().count()), (3, 1, 4), "{mode}: {report}");
+        let (code, out, _) = run_erk(&["redact", mode], input.as_bytes());
+        assert_eq!(code, Some(1), "{mode}");
+        let redacted = String::from_utf8(out).expect("UTF-8");
+        assert!(!redacted.contains(&made_up) && redacted.contains("DB_PASSWORD"), "{mode}: {redacted}");
+        let json = redacted.lines().last().expect("a line").trim_start_matches('+');
+        serde_json::from_str::<serde_json::Value>(json).expect("still JSON");
+        let (code, again, _) = run_erk(&["redact", mode], redacted.as_bytes());
+        assert_eq!((code, String::from_utf8_lossy(&again).into_owned()), (Some(0), redacted), "{mode}: twice");
+    }
+}
+
 /// A path too long to scan is not in the report, not even in part: a secret in it could be cut. Its
 /// finding is reported and redacted, and the JSON report says that it is not complete.
 #[test]

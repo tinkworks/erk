@@ -221,6 +221,7 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"placeholder",
     b"redacted",
     b"secret",
+    b"string",
     b"token",
     b"true",
     b"undefined",
@@ -355,6 +356,12 @@ fn is_simple_expression(body: &[u8]) -> bool {
 struct KeyInfo {
     /// The key's last word is a secret word, so its value is a secret.
     secret: bool,
+    /// The key is a secret one with an `s` after it (`tokens`, `api_keys`): only the strings of a list
+    /// under it are read ([`is_listed_secret`]).
+    plural: bool,
+    /// The key's last word is `token` or ends in it: a short number under it is a count or a position
+    /// ([`is_count`]).
+    token: bool,
     /// The key is `password`, `passwd` or `pwd`: a password in a connection string.
     dsn_password: bool,
     /// The key's last part after a `.` or `-` (`password` in `spring.datasource.password`), as
@@ -454,6 +461,14 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
     if key.len() > MAX_KEY || !mentions_secret(key) {
         return None;
     }
+    singular_info(key).or_else(|| {
+        let one = key.strip_suffix(b"s").or_else(|| key.strip_suffix(b"S"))?;
+        singular_info(one).filter(|info| info.secret).map(|_| KeyInfo { plural: true, ..KeyInfo::default() })
+    })
+}
+
+/// [`key_info`] of a key as it is, a plural not read as its singular.
+fn singular_info(key: &[u8]) -> Option<KeyInfo> {
     let lower = key.to_ascii_lowercase();
     let dsn_password = DSN_PASSWORDS.contains(&lower.as_slice());
     // A number at the end counts the key, it does not name it: `password2`, `db_password_2`.
@@ -489,7 +504,8 @@ fn key_info(key: &[u8]) -> Option<KeyInfo> {
         && !NOT_SECRET_TOKENS.iter().any(|p| run.strip_suffix("token") == Some(p));
     let secret = secret || mixed;
     let field = key.rsplit(|&b| b == b'.' || b == b'-').next().unwrap_or_default().to_vec();
-    (secret || dsn_password).then_some(KeyInfo { secret, dsn_password, field })
+    let token = run.trim_end_matches(|c: char| c.is_ascii_digit()).ends_with("token");
+    (secret || dsn_password).then_some(KeyInfo { secret, plural: false, token, dsn_password, field })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -527,6 +543,11 @@ impl Detector for Assignment {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         assignments(input, self.0, hits);
+        if self.0 == Syntax::Json
+            && let Some(range) = hits.field().and_then(|field| field.whole_value(input))
+        {
+            push_value(input, range, hits);
+        }
     }
 
     /// The key, the least [`assignment`] reads between it and the value, and a value of one byte.
@@ -546,7 +567,15 @@ impl Detector for Assignment {
 struct Found {
     syntax: Syntax,
     value: Option<Range<usize>>,
+    /// The secrets of the list the value is, if it is one.
+    list: Vec<Range<usize>>,
     resume: usize,
+}
+
+impl Found {
+    fn one(syntax: Syntax, value: Option<Range<usize>>, resume: usize) -> Self {
+        Self { syntax, value, list: Vec::new(), resume }
+    }
 }
 
 /// Pushes the value of each assignment of syntax `want`, in input order. Stops only once a hit was
@@ -659,10 +688,10 @@ fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) ->
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
         if let Some(assigned) = assignment(input, start..end, &key, &mut lines) {
             at = at.max(assigned.resume);
-            if let Some(value) = assigned.value
-                && found(assigned.syntax, value)
-            {
-                return;
+            for value in assigned.value.into_iter().chain(assigned.list) {
+                if found(assigned.syntax, value) {
+                    return;
+                }
             }
         }
     }
@@ -749,6 +778,22 @@ fn is_env_name(key: &[u8]) -> bool {
 /// The assignment whose key is at `key`, if there is one.
 fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLines) -> Option<Found> {
     let (start, end) = (key.start, key.end);
+    if let Some(quote) = Quote::around(input, key) {
+        // `"tokens": ["…"]`, `{"name": "DB_PASSWORD", "value": "…"}`: what follows `resume` is still
+        // walked, so an assignment inside one of the strings is found as before.
+        let list = list_after(input, end, quote)
+            .filter(|_| info.secret || info.plural)
+            .map(|open| list_strings(input, open, quote).into_iter().filter(|item| is_listed_secret(input, item, true)).collect());
+        if let Some(list) = list {
+            return Some(Found { syntax: Syntax::Json, value: None, list, resume: end });
+        }
+        if info.secret
+            && let Some(value) = paired_value(input, start..end, quote)
+        {
+            let value = accept(input, value, Interp::Literal);
+            return Some(Found::one(Syntax::Json, value, end));
+        }
+    }
     if before(input, start).is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q)) {
         // A quoted key: `"password": "…"`. (A quote before a key and none after it, as in
         // `"password=…"`, starts a string the assignment is inside of.)
@@ -761,7 +806,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
             Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
             _ => quoted_key_unquoted_value(input, start.saturating_sub(1), sep, after, info),
         };
-        return Some(Found { syntax: Syntax::Json, value, resume });
+        return Some(Found::one(Syntax::Json, value, resume));
     }
     if start >= 2 && input.get(start.saturating_sub(2)..start) == Some(b"\\\"") && input.get(end..end.saturating_add(2)) == Some(b"\\\"") {
         // JSON inside a JSON string: `{\"password\":\"…\"}`.
@@ -771,10 +816,12 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         let (_, after) = separator(input, skip_blank(input, end.saturating_add(2)))?;
         let v = skip_blank(input, after);
         if input.get(v..v.saturating_add(2)) != Some(b"\\\"") {
-            return Some(Found { syntax: Syntax::Json, value: None, resume: after });
+            // Only a number: an escaped quote around the name does not make sure the rest is JSON.
+            let number = number_at(input, v).filter(|number| !(info.token && input.get(number.clone()).is_some_and(is_count)));
+            return Some(Found::one(Syntax::Json, number, after));
         }
         let (value, resume) = escaped_quoted_value(input, v.saturating_add(2));
-        return Some(Found { syntax: Syntax::Json, value, resume });
+        return Some(Found::one(Syntax::Json, value, resume));
     }
     let lead = lead(input, start);
     if let Lead::LineStart { column } | Lead::ListItem { column } = lead
@@ -787,7 +834,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
         // A dotted key (`spring.datasource.password: …`) is a `.properties` line as often as YAML.
         let dotted = input.get(start..end).is_some_and(|k| k.contains(&b'.'));
         let (value, resume) = yaml_value(input, end.saturating_add(1), column, dotted);
-        return Some(Found { syntax: Syntax::Yaml, value, resume });
+        return Some(Found::one(Syntax::Yaml, value, resume));
     }
     let p = skip_blank(input, end);
     let (sep, after) = separator(input, p)?;
@@ -796,7 +843,7 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     let v = skip_blank(input, after);
     if sep == Sep::Equals && info.dsn_password && lines.is_dsn(input, start) {
         let (value, resume) = dsn_value(input, v);
-        return Some(Found { syntax: Syntax::Dsn, value, resume });
+        return Some(Found::one(Syntax::Dsn, value, resume));
     }
     if !info.secret {
         return None;
@@ -805,27 +852,28 @@ fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLi
     if plain_equals && matches!(lead, Lead::LineStart { .. } | Lead::Export) && input.get(start..end).is_some_and(is_env_name) {
         let dotenv = input.get(start..end).is_some_and(is_env_var);
         let (value, resume) = env_value(input, after, dotenv);
-        return Some(Found { syntax: Syntax::Env, value, resume });
+        return Some(Found::one(Syntax::Env, value, resume));
     }
     // Any other key at the start of a line before a bare `=` is a `.properties` or INI line
     // (`spring.datasource.password=…`, `password = …`). A flag (`--password=…`) is none.
     let bare_equals = get(input, p) == Some(b'=') && after == p.saturating_add(1);
     if bare_equals && matches!(lead, Lead::LineStart { .. }) && get(input, start) != Some(b'-') {
         let (value, resume) = properties_value(input, v, &info.field);
-        return Some(Found { syntax: Syntax::Generic, value, resume });
+        return Some(Found::one(Syntax::Generic, value, resume));
     }
     // `key:value` with nothing between is a URL, a URN or a `user:password` pair, not this.
     if sep == Sep::Colon && !get(input, after).is_some_and(|b| is_blank(b) || QUOTES.contains(&b)) {
         return None;
     }
     let (value, resume) = generic_value(input, v, sep, &info.field);
-    Some(Found { syntax: Syntax::Generic, value, resume })
+    Some(Found::one(Syntax::Generic, value, resume))
 }
 
 /// An unquoted value after a quoted key whose opening quote is at `quote`. At the start of a line
 /// after `: ` (YAML, or pretty-printed JSON) it is a block scalar or the rest of the line before a
 /// ` #` comment and a trailing `,`; elsewhere (`{"password": x}`) it is read as a generic value.
-/// Objects, arrays and aliases are no hit; numbers are. A template is read before the test for an
+/// Objects and aliases are no hit, lists are read by [`list_strings`]; numbers are, but for a count under
+/// a `token` key ([`is_count`]). A template is read before the test for an
 /// object, so `"password": {{ x | default("hunter2") }}` is a hit ([`template_at`]).
 fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize, info: &KeyInfo) -> Value {
     let v = skip_blank(input, after);
@@ -855,11 +903,11 @@ fn quoted_key_unquoted_value(input: &[u8], quote: usize, sep: Sep, after: usize,
         if range.end > range.start && before(input, range.end) == Some(b',') {
             range = trim_end(input, range.start..range.end.saturating_sub(1));
         }
-        let code = is_code(input, range.clone(), &info.field);
+        let code = is_code(input, range.clone(), &info.field) || (info.token && input.get(range.clone()).is_some_and(is_count));
         return (if code { None } else { accept(input, range, Interp::Literal) }, end);
     }
     let end = generic_end(input, v);
-    let code = is_code(input, v..end, &info.field);
+    let code = is_code(input, v..end, &info.field) || (info.token && input.get(v..end).is_some_and(is_count));
     (if code { None } else { accept(input, v..end, Interp::Literal) }, end)
 }
 
@@ -930,12 +978,24 @@ fn quoted_value(input: &[u8], open: usize, escape: Escape, multiline: bool, inte
 /// that no inner backslash (`\\\\`) escapes. One line; with no closing `\\"` (a log line cut off)
 /// it is the rest of the line.
 fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
+    let q = escaped_quoted(input, first);
+    if q.closed {
+        return (accept(input, q.inner, Interp::Literal), q.end);
+    }
+    if q.inner.len() >= MAX_QUOTED {
+        return (None, q.end);
+    }
+    (accept(input, trim_end(input, q.inner), Interp::Literal), q.end)
+}
+
+/// The string [`escaped_quoted_value`] reads; one with no closing `\\"` ends at its line end.
+fn escaped_quoted(input: &[u8], first: usize) -> Quoted {
     let mut at = first;
     let limit = first.saturating_add(MAX_QUOTED).min(input.len());
     while at < limit {
         let Some(b) = get(input, at) else { break };
         match (b, get(input, at.saturating_add(1))) {
-            (b'\\', Some(b'"')) => return (accept(input, first..at, Interp::Literal), at.saturating_add(2)),
+            (b'\\', Some(b'"')) => return Quoted { inner: first..at, end: at.saturating_add(2), closed: true },
             (b'\\', Some(b'\\')) => {
                 // A backslash of the inner string: the character after it is part of the value.
                 at = at.saturating_add(2);
@@ -947,10 +1007,7 @@ fn escaped_quoted_value(input: &[u8], first: usize) -> Value {
         }
     }
     let end = at.min(limit);
-    if end.saturating_sub(first) >= MAX_QUOTED {
-        return (None, end);
-    }
-    (accept(input, trim_end(input, first..end), Interp::Literal), end)
+    Quoted { inner: first..end, end, closed: false }
 }
 
 /// A shell or `.env` value after `=` at `after`, of a key that is `dotenv` (`[A-Z_][A-Z0-9_]*`) or
@@ -1711,6 +1768,9 @@ impl Detector for Header {
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         headers(input, self.0, hits);
+        if hits.field().is_some_and(|field| field.holds(self.0)) && input.len() < MAX_QUOTED {
+            header_value(input, trim_end(input, 0..input.len()), self.0, false, hits);
+        }
     }
 
     /// The name, a colon and a value of one byte, or a cookie with one.
@@ -1741,6 +1801,11 @@ const HEADERS: &[(&[u8], HeaderKind)] = &[
     (b"x-vault-token", HeaderKind::ApiKey),
 ];
 
+/// The family of the header `name`, in any case.
+fn header_kind(name: &[u8]) -> Option<HeaderKind> {
+    HEADERS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|&(_, kind)| kind)
+}
+
 /// `Authorization` schemes, lowercase; the credentials follow the scheme.
 const AUTH_SCHEMES: &[&[u8]] = &[
     b"apikey",
@@ -1759,22 +1824,36 @@ const AUTH_SCHEMES: &[&[u8]] = &[
     b"token",
 ];
 
+/// Pushes what is secret in each header of family `which`: by [`line_headers`], and what only
+/// [`quoted_headers`] reads. Neither skips what the other found: overlapping hits become one finding.
+fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+    if let Some(first) = line_headers(input, which, hits) {
+        hits.read_again();
+        quoted_headers(input, first, which, hits);
+    }
+}
+
 /// Pushes the credentials of each header of family `which`. A header value is the rest of its line
 /// (headers do not span lines), up to a quote or a backslash so a header inside a quoted string
 /// (`"Authorization: Bearer …\r\n"`) ends where the string's escape starts; a quoted value is the
-/// inside of its quotes.
-fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
+/// inside of its quotes. After a name in quotes, the brackets and commas of JSON at the ends of a hit are
+/// left out of it ([`without_json`]), and nothing else is. Gives where the first name of a header of any
+/// family is.
+fn line_headers(input: &[u8], which: HeaderKind, hits: &mut Hits) -> Option<usize> {
     let mut at = 0;
+    let mut first = None;
     while at < input.len() && !hits.overflowed() {
-        let Some(token) = next_token(input, at) else { return };
+        let Some(token) = next_token(input, at) else { break };
         let end = skip(input, token, is_key_byte);
         at = end;
         let start = after_escape(input, token, end);
         let name = input.get(start..end).unwrap_or_default();
-        let Some(&(_, kind)) = HEADERS.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) else { continue };
+        let Some(kind) = header_kind(name) else { continue };
+        first = first.or(Some(token));
         let mut p = end;
         let mut lead = before(input, start);
-        if lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q)) {
+        let quoted_name = lead.is_some_and(|q| QUOTES.contains(&q) && get(input, end) == Some(q));
+        if quoted_name {
             p = p.saturating_add(1);
             lead = before(input, start.saturating_sub(1));
         }
@@ -1787,36 +1866,138 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
         let v = skip_blank(input, p.saturating_add(1));
         // A cookie value may be quoted, so a cookie header runs on past a `"`.
         let stops: &[u8] = if kind == HeaderKind::Cookie { b"'`\\" } else { b"\"'`\\" };
-        let (region, resume, capped) = match get(input, v) {
+        let (region, resume, capped, json) = match get(input, v) {
             Some(q) if QUOTES.contains(&q) => {
                 let quoted = quoted(input, v, Escape::Backslash, false);
                 let capped = !quoted.closed && quoted.inner.len() >= MAX_QUOTED;
-                (trim_end(input, quoted.inner), quoted.end, capped)
+                (trim_end(input, quoted.inner), quoted.end, capped, false)
             }
             _ => {
                 let end = skip_bounded(input, v, MAX_QUOTED, |b| !is_line_end(b) && !stops.contains(&b));
                 let capped = end.saturating_sub(v) >= MAX_QUOTED;
-                (trim_end(input, v..end), end, capped)
+                (trim_end(input, v..end), end, capped, quoted_name)
             }
         };
         at = at.max(resume);
-        if capped || kind != which {
+        if !capped && kind == which {
+            header_value(input, region, kind, json, hits);
+        }
+    }
+    first
+}
+
+/// Pushes the credentials of each header of family `which` whose name is in quotes, in JSON or in JSON in a
+/// string (`\"Authorization\": \"Bearer …\"`): also `"Authorization": ["Bearer …"]` and
+/// `{"name": "Authorization", "value": "Bearer …"}`. It goes on in each value, so it also reads a header
+/// that [`line_headers`] took for a part of the one before it in the line. No header's name is before `first`.
+fn quoted_headers(input: &[u8], first: usize, which: HeaderKind, hits: &mut Hits) {
+    let mut at = first;
+    // How far the strings under cookie headers are read, by the quotes of the header's name.
+    let mut read: std::collections::BTreeMap<(Quote, Option<u8>), usize> = std::collections::BTreeMap::new();
+    while at < input.len() && !hits.overflowed() {
+        let Some(token) = next_token(input, at) else { return };
+        let end = skip(input, token, is_key_byte);
+        at = end;
+        let start = after_escape(input, token, end);
+        if !before(input, start).is_some_and(|b| QUOTES.contains(&b)) || input.get(start..end).and_then(header_kind) != Some(which) {
             continue;
         }
-        match kind {
-            HeaderKind::Authorization => {
-                if let Some(range) = credentials(input, region) {
-                    push_value(input, range, hits);
-                }
+        let Some(quote) = Quote::around(input, start..end) else { continue };
+        let container = container_after(input, end, quote);
+        if let Some(open) = container.filter(|_| which == HeaderKind::Cookie) {
+            // Only the names of session cookies count, so every string in it can be read, but not again for
+            // a list or object under a name in the same quotes in it.
+            let read = read.entry((quote, before(input, start))).or_insert(0);
+            if open >= *read {
+                *read = strings_in(input, open, quote, |string| header_value(input, trim_end(input, string), which, false, hits));
             }
-            HeaderKind::ApiKey => {
-                let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
-                if !blank && let Some(range) = accept(input, region, Interp::Literal) {
-                    push_value(input, range, hits);
-                }
-            }
-            HeaderKind::Cookie => cookies(input, region, hits),
+            continue;
         }
+        let values = match container {
+            Some(open) => header_values(input, open, quote),
+            None => member_value(input, end, quote).or_else(|| paired_value(input, start..end, quote)).into_iter().collect(),
+        };
+        for value in values {
+            header_value(input, trim_end(input, value), which, false, hits);
+        }
+    }
+}
+
+/// `range`, the unquoted value of a JSON member, without the JSON around it: commas and closing brackets
+/// opened before it at its end, and with `openers` also the brackets it starts with and their closers.
+fn without_json(input: &[u8], range: Range<usize>, openers: bool) -> Range<usize> {
+    let Range { mut start, mut end } = range;
+    if starts_template(input, start) {
+        return start..end;
+    }
+    // Per kind of bracket: how many the rest opens and closes.
+    let (mut square, mut curly) = ((0usize, 0usize), (0usize, 0usize));
+    for at in start..end {
+        let count = match get(input, at) {
+            Some(b'[') => &mut square.0,
+            Some(b']') => &mut square.1,
+            Some(b'{') => &mut curly.0,
+            Some(b'}') => &mut curly.1,
+            _ => continue,
+        };
+        *count = count.saturating_add(1);
+    }
+    while start < end {
+        let last = before(input, end);
+        let closed = match last {
+            Some(b']') => Some(&mut square),
+            Some(b'}') => Some(&mut curly),
+            _ => None,
+        };
+        if last.is_some_and(|b| b == b',' || is_blank(b)) {
+            end = end.saturating_sub(1);
+            continue;
+        }
+        if let Some((_, closers)) = closed.filter(|(opened, closers)| closers > opened) {
+            *closers = closers.saturating_sub(1);
+            end = end.saturating_sub(1);
+            continue;
+        }
+        let (first, closer) = match get(input, start) {
+            Some(b'[') if openers => (&mut square, b']'),
+            Some(b'{') if openers => (&mut curly, b'}'),
+            Some(b' ' | b'\t') if openers => {
+                start = start.saturating_add(1);
+                continue;
+            }
+            _ => break,
+        };
+        if first.0 <= first.1 && last != Some(closer) {
+            break;
+        }
+        first.0 = first.0.saturating_sub(1);
+        start = start.saturating_add(1);
+    }
+    start..end
+}
+
+/// Pushes what is secret in the value of a header of family `kind`.
+/// `json` says it is the unquoted value of a JSON member, so a hit may end in the JSON around it.
+fn header_value(input: &[u8], region: Range<usize>, kind: HeaderKind, json: bool, hits: &mut Hits) {
+    let mut push = |range: Range<usize>| {
+        let range = if json { accept(input, without_json(input, range, true), Interp::Literal) } else { Some(range) };
+        if let Some(range) = range {
+            push_value(input, range, hits);
+        }
+    };
+    match kind {
+        HeaderKind::Authorization => {
+            if let Some(range) = credentials(input, region) {
+                push(range);
+            }
+        }
+        HeaderKind::ApiKey => {
+            let blank = input.get(region.clone()).is_some_and(|r| r.iter().any(|&b| is_blank(b)));
+            if !blank && let Some(range) = accept(input, region, Interp::Literal) {
+                push(range);
+            }
+        }
+        HeaderKind::Cookie => cookies(input, region, json, hits),
     }
 }
 
@@ -1849,7 +2030,8 @@ fn is_session_cookie(name: &[u8]) -> bool {
 }
 
 /// Pushes the value of each session cookie in a `Cookie` or `Set-Cookie` value (`a=1; sid=…`).
-fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
+/// With `json`, a value that no quote ends may end in the JSON around it.
+fn cookies(input: &[u8], region: Range<usize>, json: bool, hits: &mut Hits) {
     let mut at = region.start;
     while at < region.end && !hits.overflowed() {
         let part_end =
@@ -1864,17 +2046,34 @@ fn cookies(input: &[u8], region: Range<usize>, hits: &mut Hits) {
         let v = skip_blank(input, part.start.saturating_add(eq).saturating_add(1));
         // Read no further than the cookie, or each of many would read those after it too (#117).
         let cookie = input.get(..part.end).unwrap_or_default();
-        let value = if get(input, v) == Some(b'"') {
-            let inner = v.saturating_add(1);
-            inner..skip(cookie, inner, |b| b != b'"').min(part.end)
-        } else {
-            v..skip(cookie, v, |b| !b.is_ascii_whitespace() && b != b'"').min(part.end)
-        };
+        // In JSON text the quotes of a quoted cookie are escaped (`sid=\"…\"`): the backslashes before a
+        // quote belong to it, not to the value.
+        let quote = skip(cookie, v, |b| b == b'\\');
+        let quoted = get(cookie, quote) == Some(b'"');
+        let start = if quoted { quote.saturating_add(1) } else { v };
+        let mut stop = skip(cookie, start, |b| b != b'"' && (quoted || !b.is_ascii_whitespace())).min(part.end);
+        if get(cookie, stop) == Some(b'"') {
+            while stop > start && before(cookie, stop) == Some(b'\\') {
+                stop = stop.saturating_sub(1);
+            }
+        }
+        let mut value = start..stop;
+        if json && get(input, stop) != Some(b'"') {
+            value = without_json(input, value, false);
+        }
         if let Some(range) = accept(input, value, Interp::Literal) {
             push_value(input, range, hits);
         }
     }
 }
+
+mod field;
+
+pub use field::Field;
+use field::{
+    Quote, container_after, header_values, is_count, is_listed_secret, list_after, list_strings, member_value, number_at, paired_value,
+    strings_in,
+};
 
 #[cfg(test)]
 mod tests;
