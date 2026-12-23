@@ -1448,6 +1448,23 @@ fn a_header_with_an_object_that_holds_its_value_is_read() {
     assert_eq!(Field::named("password").member("value", |_| None), Field::NONE);
 }
 
+/// Which strings in a header's list or object are its values, and which nested ones are passed over.
+#[test]
+fn the_values_of_a_header_are_those_no_name_beside_them_claims() {
+    let long = format!(r#"{{"a":["{}"],"value":"x"}}"#, "a".repeat(1024));
+    for (text, want) in [
+        (r#"{"name":"password","value":"x"}"#, &[] as &[&str]),
+        (r#"[{"value":"x","name":"password"},{"name":"b","value":"y"},"z"]"#, &["y", "z"]),
+        (r#"{"value":"x","name":"password""#, &[]),
+        (r#"{"a":[[[[1]]]],"value":"x"}"#, &["x"]),
+        (r#"{"a":[[[[[1]]]]],"value":"x"}"#, &[]),
+        (&long, &[]),
+    ] {
+        let values = header_values(text.as_bytes(), 0, Quote::Plain);
+        assert_eq!(values.into_iter().map(|value| &text[value]).collect::<Vec<_>>(), want, "{text}");
+    }
+}
+
 /// A cookie at the end of a long string, far into a header's list or object, is read by a stream as by a
 /// whole scan wherever its window is cut: only when it is near enough to the name to be in one window.
 #[test]
