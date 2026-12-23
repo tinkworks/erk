@@ -217,7 +217,19 @@ enough that it cannot hide a real secret:
   reads `$` literally, and in JSON, YAML, a header or a generic `key=value`, `$PASSWORD` is a
   secret. `$ecretP4ss`, `$Ecret99` and `$hunter` are always secrets. A command substitution (`$(…)`,
   a backtick command) is a hit: it may hold the secret (`$(echo -n 'hunter2' | base64)`). The one
-  exception is `gh auth token` with nothing added, as the whole value: `GH_TOKEN="$(gh auth token)"`. A template
+  exception is `gh auth token` with nothing added. It is no hit as the whole value
+  (`GH_TOKEN="$(gh auth token)"`), as a word after `=` (`--token=$(gh auth token)`), and as the value
+  of an environment-style key at the start of a line before a command of plain words
+  (`GH_TOKEN=$(gh auth token) gh pr list`). Plain words are letters or digits joined by `-_./,=` and
+  quotes, `&&` and `|`; with letters and digits side by side (`hunter2x`), a word that names a secret
+  (`--password`), or any other symbol, the whole line is a hit. A literal of letters only, of digits
+  only, or of both kept apart by one of those joiners (`hunter`, `12345678`, `hunter-2024`) reads as
+  part of a command and is missed. What the shell joins to the command is a hit
+  (`$(gh auth token)hunter2x`), but not after a `,`, `]` or `}` that a quote or another of these
+  follows (`$(gh auth token),"hunter2x"`), nor in a quote that closes on a later line. Also a hit is the command before a quote more than 1 KiB into its
+  line, which can't be told from one that opens there, and what the shell joins to any quoted one-line value of an
+  environment-style key (`GH_TOKEN="${X}"hunter2x`), even when the joined text is only a reference
+  or a suffix (`TOKEN="$A""$B"`, `SECRET="${APP}"-secret`). A template
   only in its simplest form, at most 256 bytes: `{{ x }}`, `{{ a.b }}`, `{{ .Values.pw }}`, with
   filters that take no arguments (`{{ .Values.pw | b64enc }}`), whitespace control and raw output
   markers (`{{- x -}}`, `<%= x -%>`, `<%== x %>`), the same in `<%= x %>`, `#{x}` (except in shell
@@ -239,15 +251,20 @@ enough that it cannot hide a real secret:
   (`password = args.password`, `"password": process.env.PASSWORD`). Anything else is redacted:
   `hunter(2)`, `p@ss[w0rd]`, `password = new_password`, `secret=top_secret`,
   `password=My.Password`. A comparison (`password == x`) is no assignment.
-- **A type in a one-line Rust declaration is no hit** (`struct Frame { node: u32, token: TokenIndex }`,
-  `fn new(token: Option<Secret>)`). By convention, not by proof. The line must start with the `struct` or
-  `fn` (after `pub`, `const` or `async`), at most 256 bytes before the key, and the type must be a primitive, `String`, `Arc`, `Box`, `Option`, `Rc`, `Vec`, or a
-  name in camel case of up to four words, letters only, with `key` or a secret word among them. Any other value there
-  is a hit (`token: hunter2`, `token: Hunter`), so a type whose name says nothing about a secret
-  (`token: Uuid`) is one too, and so is a type in a declaration written over several lines. A literal
-  that is itself such a name (`token: SecretHunter`) is missed there.
-- **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions permission. Any other
-  value under `id-token`, and `write` under any other secret name, is a hit.
+- **A type in a Rust declaration is no hit** (`struct Frame { node: u32, token: TokenIndex }`,
+  `fn new(token: Option<Secret>)`). By convention, not by proof. On one line, the line must start with
+  the `struct` or `fn` (after `pub`, `const` or `async`), at most 256 bytes before the key. Over several
+  lines, only a field of a `struct` counts: on its own line, at most 8 KiB below a line that starts with
+  `struct` and ends in `{`, with only blank lines, `//` comments, one-line attributes and fields that
+  read like Rust between them. The type must be a primitive, `String`, `Uuid`, `Arc`, `Box`, `Option`,
+  `Rc`, `Vec`, or a name in camel case of up to four words, letters only, with `key` or a secret word
+  among them; up to three modules in lower case may come before it (`auth::Token`). Any other value
+  there is a hit (`token: hunter2`, `token: Hunter`), and so is a type in a `fn` written over several
+  lines, or on a line with no declaration above it, as in an edit of that line alone. A literal that is
+  itself such a name (`token: SecretHunter`, `token: hunter::Token`) is missed there.
+- **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions
+  permission. `id-token=write`, any other value under `id-token`, and `write` under any other secret
+  name are hits.
 - **Prose is no hit.** An unquoted value after `key:` with more words after it on its line (`Enter
   your password: it is on the card`); a YAML plain scalar with a blank inside; an `Authorization`
   value of two words or more whose first is no known scheme; an API key header value with a blank.

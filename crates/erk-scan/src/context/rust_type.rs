@@ -1,11 +1,14 @@
-//! The type of a secret-named field or parameter in a one-line Rust declaration:
-//! `pub struct Frame { node: u32, token: TokenIndex }`, `pub fn new(token: Option<Secret>) -> Self {`.
+//! The type of a secret-named field or parameter in a Rust declaration:
+//! `pub struct Frame { node: u32, token: TokenIndex }`, `pub fn new(token: Option<Secret>) -> Self {`,
+//! or a field on a line of its own in a `struct`.
 //!
 //! Two things must hold. The key is a field or a parameter of a `struct` or `fn` that starts its line,
-//! and the value is made of well-known types and names in camel case that say they are about a secret.
-//! Any other value in the same place stays a hit: one with a digit or a symbol, one that starts in lower
-//! case, one with no such word. A literal shaped exactly like such a name (`SecretHunter`) is missed there:
-//! nothing in the text tells it from a type.
+//! or a field on its own line below a `struct … {` with only fields, attributes and comments between
+//! ([`StructBodies`]). And the value is made of well-known types and names in camel case that say they
+//! are about a secret, after a path of modules or not (`auth::Token`). Any other value in the same place
+//! stays a hit: one with a digit or a symbol, one that starts in lower case, one with no such word. A
+//! literal shaped exactly like such a name (`SecretHunter`) is missed there: nothing in the text tells it
+//! from a type.
 
 use std::ops::Range;
 
@@ -15,38 +18,163 @@ use super::{KEY_WORD, PRIMITIVES, SECRET_WORDS, is_blank, is_name, words};
 const MAX_BEFORE: usize = 256;
 /// The longest type read.
 const MAX_TYPE: usize = 64;
-/// Types of the standard library that hold a secret or wrap the type of one.
-const STD_TYPES: &[&[u8]] = &[b"Arc", b"Box", b"Option", b"Rc", b"String", b"Vec"];
+/// Types that hold a secret or wrap the type of one, and whose name does not say so.
+const KNOWN_TYPES: &[&[u8]] = &[b"Arc", b"Box", b"Option", b"Rc", b"String", b"Uuid", b"Vec"];
 /// The most words in a name in camel case, and the letters in each.
 const MAX_WORDS: usize = 4;
 const WORD_LETTERS: std::ops::RangeInclusive<usize> = 3..=14;
+/// The most modules in the path of a type, and the letters in each word of their names.
+const MAX_MODULES: usize = 3;
+const MODULE_LETTERS: std::ops::RangeInclusive<usize> = 2..=14;
+/// The most bytes from the start of a `struct` to the line of a field in it.
+const MAX_BODY: usize = 8 * 1024;
+/// Words in lower case that are part of a type.
+const TYPE_KEYWORDS: &[&[u8]] = &[b"const", b"dyn", b"impl", b"mut"];
 
 /// Whether `value` is the type of the field or parameter at `key` of a Rust declaration.
-pub(super) fn is_declared(input: &[u8], key: Range<usize>, value: &Range<usize>) -> bool {
+pub(super) fn is_declared(input: &[u8], key: Range<usize>, value: &Range<usize>, bodies: &mut StructBodies) -> bool {
     let bytes = |range: Range<usize>| input.get(range).unwrap_or_default();
     // Cheapest first; what comes before the key is read only for a value that is a type.
     bytes(key.end..value.start) == b": "
         && is_name(bytes(key.clone()), false)
         && value.len() <= MAX_TYPE
-        && is_type(bytes(value.clone()))
-        && ends_a_field(input, value.end)
-        && before_key(input, key.start).is_some_and(is_open_declaration)
+        // A value read to its line end has the `,` after the field.
+        && is_type(bytes(value.clone()).strip_suffix(b",").unwrap_or(bytes(value.clone())))
+        && before_key(input, key.start).is_some_and(|head| {
+            (ends_a_field(input, value.end) && is_open_declaration(head))
+                || (after_visibility(head.trim_ascii_start()).is_empty()
+                    && ends_a_line(input, value)
+                    && bodies.hold(input, key.start.saturating_sub(head.len())))
+        })
 }
 
-/// `TokenIndex`, `Option<Secret>`, `Arc<Vec<u8>>`.
+/// The bodies of `struct`s written over several lines, as far as the walk has read them. The lines asked
+/// about only grow, and a line is read back over once.
+#[derive(Debug, Default)]
+pub(super) struct StructBodies {
+    /// The last line asked about, by its start, and the start of the `struct` it is a field of.
+    last: Option<(usize, Option<usize>)>,
+}
+
+impl StructBodies {
+    /// Whether the line that starts at `line` is in the body of a `struct` that starts at most
+    /// [`MAX_BODY`] bytes before it.
+    fn hold(&mut self, input: &[u8], line: usize) -> bool {
+        let floor = line.saturating_sub(MAX_BODY);
+        let mut at = line;
+        let declared = loop {
+            if let Some((_, known)) = self.last.filter(|&(last, _)| last == at) {
+                break known;
+            }
+            // Without the `\n` that ends the line above.
+            let Some(above) = at.checked_sub(1).and_then(|end| input.get(floor..end)) else { break None };
+            let start = match above.iter().rposition(|&b| b == b'\n') {
+                Some(end) => floor.saturating_add(end).saturating_add(1),
+                None if floor == 0 => 0,
+                None => break None,
+            };
+            let text = above.get(start.saturating_sub(floor)..).unwrap_or_default().trim_ascii();
+            crate::work::add(text.len());
+            if starts_a_body(text) {
+                break Some(start);
+            }
+            if !is_in_a_body(text) {
+                break None;
+            }
+            at = start;
+        };
+        self.last = Some((line, declared));
+        declared.is_some_and(|start| floor == 0 || start > floor)
+    }
+}
+
+/// `pub struct Frame<T> {`, with nothing after the bracket.
+fn starts_a_body(line: &[u8]) -> bool {
+    after_visibility(line).starts_with(b"struct ") && line.ends_with(b"{") && is_open_declaration(line)
+}
+
+/// A line between a `struct … {` and one of its fields: a blank one, a comment, an attribute or a field.
+fn is_in_a_body(line: &[u8]) -> bool {
+    line.is_empty() || line.starts_with(b"//") || (line.starts_with(b"#[") && line.ends_with(b"]")) || is_field(line)
+}
+
+/// `pub node: Option<u32>,`, a comment after it or not. The type is read loosely, but a word in it that
+/// no type has (`hunter2`) makes the line none.
+fn is_field(line: &[u8]) -> bool {
+    let line = after_visibility(line);
+    let Some(colon) = line.windows(2).position(|pair| pair == b": ") else { return false };
+    let (name, rest) = line.split_at(colon);
+    let comment = rest.windows(2).position(|pair| pair == b"//").unwrap_or(rest.len());
+    let Some(of) = rest.get(2..comment).and_then(|of| of.trim_ascii().strip_suffix(b",")) else { return false };
+    is_name(name, false) && !of.is_empty() && has_words_of_types(of)
+}
+
+fn has_words_of_types(of: &[u8]) -> bool {
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut at = 0usize;
+    while let Some(&b) = of.get(at) {
+        let rest = of.get(at..).unwrap_or_default();
+        let word = rest.get(..rest.iter().take_while(|&&b| is_word(b)).count()).unwrap_or_default();
+        let after = rest.get(word.len()..).unwrap_or_default();
+        if word.is_empty() {
+            if !b"<>:&'()[], *;+".contains(&b) {
+                return false;
+            }
+            at = at.saturating_add(1);
+            continue;
+        }
+        let lifetime = at.checked_sub(1).and_then(|before| of.get(before)) == Some(&b'\'');
+        let known = b.is_ascii_uppercase()
+            || lifetime
+            || after.starts_with(b"::")
+            || word.iter().all(u8::is_ascii_digit)
+            || PRIMITIVES.contains(&word)
+            || TYPE_KEYWORDS.contains(&word);
+        if !known {
+            return false;
+        }
+        at = at.saturating_add(word.len());
+    }
+    true
+}
+
+/// Whether nothing but a `,` and a `//` comment follows `value` on its line.
+fn ends_a_line(input: &[u8], value: &Range<usize>) -> bool {
+    let comma = super::get(input, value.end) == Some(b',');
+    let end = super::skip_blank(input, value.end.saturating_add(usize::from(comma)));
+    let rest = input.get(end..).unwrap_or_default();
+    rest.is_empty() || [b"\n".as_slice(), b"\r\n", b"//"].iter().any(|stop| rest.starts_with(stop))
+}
+
+/// `TokenIndex`, `auth::Token`, `Option<Secret>`, `Arc<Vec<u8>>`.
 fn is_type(value: &[u8]) -> bool {
     match value.iter().position(|&b| b == b'<') {
-        None => is_type_name(value),
+        None => is_type_path(value),
         Some(open) => {
             let (name, rest) = value.split_at(open);
-            is_type_name(name) && rest.strip_prefix(b"<").and_then(|r| r.strip_suffix(b">")).is_some_and(is_type)
+            is_type_path(name) && rest.strip_prefix(b"<").and_then(|r| r.strip_suffix(b">")).is_some_and(is_type)
         }
     }
 }
 
+/// The name of a type, after the modules it is in or not: `Token`, `auth::Token`, `crate::auth::Token`.
+fn is_type_path(path: &[u8]) -> bool {
+    let start = path.iter().rposition(|&b| b == b':').map_or(0, |colon| colon.saturating_add(1));
+    let (modules, name) = path.split_at(start);
+    let is_module = |module: &[u8]| {
+        module.split(|&b| b == b'_').all(|word| MODULE_LETTERS.contains(&word.len()) && word.iter().all(u8::is_ascii_lowercase))
+    };
+    let in_modules = modules.is_empty()
+        || modules
+            .strip_suffix(b"::")
+            .and_then(|names| std::str::from_utf8(names).ok())
+            .is_some_and(|names| names.split("::").count() <= MAX_MODULES && names.split("::").all(|module| is_module(module.as_bytes())));
+    in_modules && is_type_name(name)
+}
+
 /// A well-known type, or a name in camel case of a few whole words, one of them a secret word.
 fn is_type_name(name: &[u8]) -> bool {
-    if STD_TYPES.contains(&name) || PRIMITIVES.contains(&name) {
+    if KNOWN_TYPES.contains(&name) || PRIMITIVES.contains(&name) {
         return true;
     }
     let camel = name.first().is_some_and(u8::is_ascii_uppercase)

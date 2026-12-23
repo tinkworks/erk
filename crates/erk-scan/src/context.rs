@@ -24,7 +24,7 @@
 //! no hit, each only as the whole value and only in a form that holds no secret, provably or by a
 //! strong convention ([`is_placeholder`]); an unquoted value made only of names, dots and brackets that is a call, an
 //! index or a field of the key's own name is code, no hit ([`is_code`]), and so is the type of a field
-//! or a parameter in a one-line Rust declaration ([`rust_type::is_declared`]); an unquoted value after
+//! or a parameter in a Rust declaration ([`rust_type::is_declared`]); an unquoted value after
 //! `key:` with more words after it on the line is prose, no hit.
 //!
 //! Scanning is linear: every engine moves forward only, resumes after each value it read, and the
@@ -35,6 +35,9 @@ use std::ops::Range;
 
 use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
+
+use command::SECRET_COMMANDS;
+use rust_type::StructBodies;
 
 macro_rules! kinds {
     ($($ty:ident $name:literal,)+) => {
@@ -228,10 +231,6 @@ const PLACEHOLDER_WORDS: &[&[u8]] = &[
     b"undefined",
     b"~",
 ];
-
-/// Commands that print a secret kept elsewhere, each with nothing in it that could be one. Only these
-/// exact bytes are a reference: any other command substitution may hold the secret.
-const SECRET_COMMANDS: &[&[u8]] = &[b"$(gh auth token)", b"`gh auth token`"];
 
 /// True for a whole value that is a placeholder, a reference to a secret kept elsewhere, or a mask,
 /// not a secret. A value is skipped only when it holds no secret, provably or by a strong
@@ -685,7 +684,7 @@ impl Walk {
 /// Calls `found` with the syntax and value of each assignment of a secret-like key, in input order,
 /// until it returns true.
 fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
-    let mut lines = DsnLines::default();
+    let mut lines = Lines::default();
     let mut at = 0;
     while at < input.len() {
         let Some(token) = next_token(input, at) else { return };
@@ -715,10 +714,18 @@ fn is_id_token_access(key: &[u8], value: &[u8]) -> bool {
 }
 
 /// Whether the key at `key` makes `value` something else than a secret: the access of
-/// [`is_id_token_access`], or a type ([`rust_type::is_declared`]).
-fn is_named_otherwise(input: &[u8], key: Range<usize>, syntax: Syntax, value: &Range<usize>) -> bool {
+/// [`is_id_token_access`] after a `:`, or a type ([`rust_type::is_declared`]).
+fn is_named_otherwise(input: &[u8], key: Range<usize>, syntax: Syntax, value: &Range<usize>, bodies: &mut StructBodies) -> bool {
     let bytes = |range: Range<usize>| input.get(range).unwrap_or_default();
-    is_id_token_access(bytes(key.clone()), bytes(value.clone())) || (syntax == Syntax::Generic && rust_type::is_declared(input, key, value))
+    let access = is_id_token_access(bytes(key.clone()), bytes(value.clone())) && !bytes(key.end..value.start).contains(&b'=');
+    access || (matches!(syntax, Syntax::Generic | Syntax::Yaml) && rust_type::is_declared(input, key, value, bodies))
+}
+
+/// What the walk remembers of the lines it has read, so that no line is read again for each key.
+#[derive(Default)]
+struct Lines {
+    dsn: DsnLines,
+    bodies: StructBodies,
 }
 
 /// What separates a key from its value.
@@ -800,9 +807,9 @@ fn is_env_name(key: &[u8]) -> bool {
 }
 
 /// The assignment whose key is at `key`, if there is one, with no value if [`is_named_otherwise`].
-fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut DsnLines) -> Option<Found> {
-    let mut found = read_assignment(input, key.clone(), info, lines)?;
-    found.value = found.value.filter(|value| !is_named_otherwise(input, key, found.syntax, value));
+fn assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut Lines) -> Option<Found> {
+    let mut found = read_assignment(input, key.clone(), info, &mut lines.dsn)?;
+    found.value = found.value.filter(|value| !is_named_otherwise(input, key, found.syntax, value, &mut lines.bodies));
     Some(found)
 }
 
@@ -1054,13 +1061,19 @@ fn escaped_quoted(input: &[u8], first: usize) -> Quoted {
 /// and reads `$` literally: its value runs to the line end, `$NAME` is a hit, and a quoted value
 /// with more after its closing quote runs to the line end too ([`quoted_line_value`]). A comment
 /// never starts the value: python-dotenv and Java both read `KEY= #x` as `#x`. `$(…)` and backticks
-/// may hold the secret, so they are hits, but for [`SECRET_COMMANDS`].
+/// may hold the secret, so they are hits, but for [`SECRET_COMMANDS`] as the whole value or before a
+/// command of plain words ([`command::before_plain_words`]). What the shell joins to the closing quote
+/// of a `dotenv` key's value (`"${X}"hunter2x`) makes the whole word the value.
 fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
     let v = skip_blank(input, after);
     let interp = if dotenv { Interp::Shell } else { Interp::Verbatim };
+    if dotenv && let Some(end) = command::before_plain_words(input, v) {
+        // The walk goes on in the command, so an assignment there is read as any other.
+        return (None, end);
+    }
     match get(input, v) {
-        Some(b'"') if dotenv => quoted_value(input, v, Escape::Backslash, true, interp),
-        Some(b'\'') if dotenv => quoted_value(input, v, Escape::None, true, Interp::Verbatim),
+        Some(b'"') if dotenv => shell_quoted_value(input, v, Escape::Backslash, interp),
+        Some(b'\'') if dotenv => shell_quoted_value(input, v, Escape::None, Interp::Verbatim),
         Some(b'"') => quoted_line_value(input, v, Escape::Backslash, true, interp),
         Some(b'\'') => quoted_line_value(input, v, Escape::None, true, interp),
         _ => {
@@ -1071,6 +1084,20 @@ fn env_value(input: &[u8], after: usize, dotenv: bool) -> Value {
             (accept(input, trim_end(input, v..end), interp), end)
         }
     }
+}
+
+/// A quoted shell value ([`quoted_value`], which may span lines), or the whole word when more is joined
+/// to a value of one line ([`command::joined`]).
+fn shell_quoted_value(input: &[u8], open: usize, escape: Escape, interp: Interp) -> Value {
+    let q = quoted(input, open, escape, true);
+    if q.closed
+        && !input.get(q.inner).unwrap_or_default().contains(&b'\n')
+        && let Some(end) = command::joined(input, open, q.end)
+    {
+        // The walk goes on after the quote: what is joined may hold an assignment itself.
+        return (accept(input, open..end, Interp::Verbatim), q.end);
+    }
+    quoted_value(input, open, escape, true, interp)
 }
 
 /// The end of an unquoted value at `v` that runs to its line end. Templates in it are read through
@@ -1521,8 +1548,15 @@ fn generic_end(input: &[u8], v: usize) -> usize {
 
 /// A generic value at `v`: quoted (backslash escapes; one line, but backticks may span lines) or an
 /// unquoted run ([`generic_end`]). An unquoted run is no hit when it is code ([`is_code`]) or, after a
-/// colon, when more words follow it on the line (prose), unless it starts with a template.
+/// colon, when more words follow it on the line (prose), unless it starts with a template. After a `=`,
+/// one of [`SECRET_COMMANDS`] is no hit (`--token=$(gh auth token)`), quoted or not, unless more is
+/// joined to it ([`command_value`]).
 fn generic_value(input: &[u8], v: usize, sep: Sep, field: &[u8]) -> Value {
+    if sep == Sep::Equals
+        && let Some(value) = command_value(input, v)
+    {
+        return value;
+    }
     match get(input, v) {
         Some(q) if QUOTES.contains(&q) => quoted_value(input, v, Escape::Backslash, q == b'`', Interp::Literal),
         _ => {
@@ -1538,6 +1572,22 @@ fn generic_value(input: &[u8], v: usize, sep: Sep, field: &[u8]) -> Value {
             (if code { None } else { accept(input, v..end, Interp::Literal) }, end)
         }
     }
+}
+
+/// The value at `v` if it is one of [`SECRET_COMMANDS`], in double quotes or not: no hit alone, the whole
+/// word when the shell joins more to it. A `\` after it may join the next line, so it is a hit too.
+fn command_value(input: &[u8], v: usize) -> Option<Value> {
+    let quoted = get(input, v) == Some(b'"');
+    let mut end = command::end_at(input, v.saturating_add(usize::from(quoted)))?;
+    if quoted {
+        if get(input, end) != Some(b'"') {
+            return None;
+        }
+        end = end.saturating_add(1);
+    }
+    let joined = command::joined(input, v, end).or_else(|| (get(input, end) == Some(b'\\') && !quoted).then_some(end));
+    // The walk goes on after the command, not after what is joined: that may hold an assignment itself.
+    Some((joined.map(|stop| v..stop), end))
 }
 
 /// The length of the longest prefix of `value` that is a dotted path of names (`os.environ`).
@@ -2098,6 +2148,7 @@ fn cookies(input: &[u8], region: Range<usize>, json: bool, hits: &mut Hits) {
     }
 }
 
+mod command;
 mod field;
 mod rust_type;
 
