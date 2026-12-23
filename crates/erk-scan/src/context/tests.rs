@@ -2458,3 +2458,134 @@ mod props {
         .check();
     }
 }
+
+// --- #151: text the hook denied that holds no secret, and a literal in each of the same places -------
+
+#[test]
+fn issue_151_the_access_of_a_workflow_to_an_oidc_token_is_no_hit() {
+    for text in [
+        "permissions:\n  id-token: write\n",
+        "permissions:\n  id-token: write # for OIDC\n  contents: read\n",
+        "permissions:\n  id-token: \"write\"\n",
+        "permissions: { id-token: write }",
+        r#"{"permissions": {"id-token": "write"}}"#,
+        "id-token: read\n",
+        "id-token: none\n",
+    ] {
+        clean(text);
+    }
+    let y = "[ERK:yaml-secret]";
+    for value in ["hunter2x", "writer", "Write", "write2", "write,read"] {
+        check(&format!("permissions:\n  id-token: {value}\n"), &format!("permissions:\n  id-token: {y}\n"), &[YAML]);
+    }
+    check("permissions: { id-token: hunter2x }", "permissions: { id-token: [ERK:secret-assignment] }", &[ASSIGN]);
+    // Under any other name the word may be the secret.
+    for key in ["password", "token", "id_token", "my-id-token"] {
+        check(&format!("{key}: write\n"), &format!("{key}: {y}\n"), &[YAML]);
+    }
+}
+
+#[test]
+fn issue_151_a_type_in_a_one_line_rust_declaration_is_no_hit() {
+    for text in [
+        "pub struct Frame { node: u32, token: TokenIndex }",
+        "pub fn new(token: Option<Secret>) -> Self {",
+        "struct Frame { token: TokenIndex }\n",
+        "    pub(crate) struct Frame<'a, T> { name: &'a T, at: (u8, u8), pub token: TokenId }\n",
+        "pub(super) const fn f<T>(self, mut token: Token, api_key: ApiKey, n: u8) {}\n",
+        "async fn login(user: &str, password: Arc<Vec<u8>>)\n",
+        "fn f(token: u32) {}",
+    ] {
+        clean(text);
+    }
+}
+
+#[test]
+fn issue_151_a_literal_in_a_rust_declaration_is_a_hit() {
+    let r = "[ERK:secret-assignment]";
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    for (head, tail) in [("pub struct Frame { node: u32, token: ", " }"), ("pub fn new(token: ", ") -> Self {")] {
+        for value in [
+            "hunter2x",
+            "Hunter",
+            "TokenHunter2",
+            "SECRETHunter",
+            "TokenXkQmRz",
+            "token_index",
+            "Token.Index",
+            "Option<Hunter2>",
+            "Option<hunter>",
+            "Option<Secret>x",
+            "Option<Secret",
+            "TokenOfTheVeryLongName",
+            "TokenOneTwoSixTen",
+        ] {
+            check(&format!("{head}{value}{tail}"), &format!("{head}{r}{tail}"), &[ASSIGN]);
+        }
+        check(&format!("{head}\"TokenIndex\"{tail}"), &format!("{head}\"{r}\"{tail}"), &[ASSIGN]);
+        check(&format!("{head}{key}{tail}"), &format!("{head}[ERK:github-pat]{tail}"), &["github-pat"]);
+    }
+}
+
+#[test]
+fn issue_151_a_type_name_outside_a_rust_declaration_is_a_hit() {
+    let r = "[ERK:secret-assignment]";
+    for head in [
+        "x token: ",
+        "login { node: 1, token: ",
+        "structure { token: ",
+        "fn f() { login(token: ",
+        "struct A { a: u8 } b { token: ",
+        "struct A { a: \"x\", token: ",
+        "struct A { a: B(token: ",
+        "struct A { a: B(u8, token: ",
+        "fn f(a: u8), token: ",
+        "struct A { my token: ",
+        "fn f(a: u8, token=",
+        "struct { token: ",
+        "struct A\n{ token: ",
+    ] {
+        check(&format!("{head}SecretToken"), &format!("{head}{r}"), &[ASSIGN]);
+    }
+    // More after the value than the end of a field.
+    check("fn f(token: SecretToken;hunter)", &format!("fn f(token: {r};hunter)"), &[ASSIGN]);
+    check("struct A { token: SecretToken] }", &format!("struct A {{ token: {r}] }}"), &[ASSIGN]);
+    // A line that starts too far before the key to be read.
+    let far = format!("struct A {{ {}: u8, token: ", "a".repeat(300));
+    check(&format!("{far}SecretToken }}"), &format!("{far}{r} }}"), &[ASSIGN]);
+    // The 257 bytes read before the key start with `struct`, but the line does not.
+    let cut = format!("struct A {{ {}: u8, ", "a".repeat(240));
+    assert_eq!(cut.len(), 257);
+    check(&format!("x {cut}token: SecretToken }}"), &format!("x {cut}token: {r} }}"), &[ASSIGN]);
+}
+
+#[test]
+fn issue_151_a_command_that_prints_a_token_kept_elsewhere_is_no_hit() {
+    for text in [
+        "export GH_TOKEN=\"$(gh auth token)\"",
+        "export GH_TOKEN=$(gh auth token)\n",
+        "GH_TOKEN=`gh auth token`\n",
+        "curl -H \"Authorization: Bearer $(gh auth token)\" https://example.com",
+    ] {
+        clean(text);
+    }
+    let r = "[ERK:env-secret]";
+    for value in [
+        "hunter2x",
+        "$(gh auth token)hunter2x",
+        "hunter2x$(gh auth token)",
+        "$(gh auth token hunter2x)",
+        "$(gh auth token; echo hunter2x)",
+        "$(gh auth token || echo hunter2x)",
+        "$(gh auth hunter2x)",
+        "$(echo hunter2x)",
+    ] {
+        check(&format!("export GH_TOKEN=\"{value}\""), &format!("export GH_TOKEN=\"{r}\""), &[ENV]);
+        check(&format!("export GH_TOKEN={value}\n"), &format!("export GH_TOKEN={r}\n"), &[ENV]);
+    }
+}
+
+#[test]
+fn adversarial_rust_declarations_scan_in_linear_time() {
+    scans_in_linear_time(&["token: Token, ", "struct A { token: Token, ", "fn f(token: Option<Token>, "]);
+}

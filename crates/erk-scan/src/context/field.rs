@@ -10,8 +10,8 @@
 use std::ops::Range;
 
 use super::{
-    HeaderKind, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, generic_end, get, header_kind, is_key_byte,
-    key_info, line_end, quoted, skip_blank, skip_bounded, trim_end,
+    HeaderKind, ID_TOKEN, Interp, KeyInfo, MAX_BLANK, MAX_QUOTED, QUOTES, accept, before, escaped_quoted, generic_end, get, header_kind,
+    is_id_token_access, is_key_byte, key_info, line_end, quoted, skip_blank, skip_bounded, trim_end,
 };
 
 /// Members whose string names the value beside it.
@@ -39,6 +39,8 @@ pub struct Field {
     plural: bool,
     /// The name ends in `token`, so a short number is a count.
     token: bool,
+    /// The name is that of a workflow's permission, which is set to a word ([`is_id_token_access`]).
+    id_token: bool,
     /// The value is an element of the field's list.
     listed: bool,
     /// The name is a member beside the value: only a string is read then, as in text.
@@ -52,7 +54,7 @@ pub struct Field {
 impl Field {
     /// A value with no name, or with one that says nothing.
     pub const NONE: Self =
-        Self { secret: false, plural: false, token: false, listed: false, beside: false, in_cookie: false, header: None };
+        Self { secret: false, plural: false, token: false, id_token: false, listed: false, beside: false, in_cookie: false, header: None };
 
     /// The field `key` of an object. `sibling` gives the string another member of the object holds: a
     /// member `value` is named by the member `name` or `key` beside it.
@@ -96,7 +98,16 @@ impl Field {
             return Self::NONE;
         }
         let KeyInfo { secret, plural, token, .. } = key_info(name).unwrap_or_default();
-        Self { secret, plural, token, listed: false, beside: false, in_cookie: false, header: header_kind(name) }
+        Self {
+            secret,
+            plural,
+            token,
+            id_token: name == ID_TOKEN,
+            listed: false,
+            beside: false,
+            in_cookie: false,
+            header: header_kind(name),
+        }
     }
 
     /// What the name says about each element of the list the value is: nothing when the name is a member
@@ -121,6 +132,9 @@ impl Field {
 
     /// The whole of `input` if it is a secret by this field's name.
     pub(super) fn whole_value(self, input: &[u8]) -> Option<Range<usize>> {
+        if self.id_token && is_id_token_access(ID_TOKEN, input) {
+            return None;
+        }
         let range = 0..input.len();
         let named = if self.listed { (self.secret || self.plural) && is_listed_secret(input, &range, false) } else { self.secret };
         if named { accept(input, range, Interp::Literal) } else { None }
