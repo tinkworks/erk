@@ -36,7 +36,7 @@ report because it was not found.
   transcript field (`line`, `field`) or a cell (`path` a string for a diff or `null` for a log,
   `line`, `column`). A key of another shape, a missing `path`, a `null` where the schema has none,
   a repeated key and an object written as an array are refused. The version is read first: any
-  other is `UnsupportedVersion`, whatever else the text holds. An error names a line and column or
+  other is `UnsupportedVersion`. An error names a line and column or
   a limit, never a byte of the text; `ReadError` is `#[non_exhaustive]`.
   A span is read as written: a consumer checks `start` and `end` against its own input (in range, on
   a character boundary if it slices text) before it slices, because a report is not trusted.
@@ -48,6 +48,11 @@ report because it was not found.
   after `count`, which is then the number written. A consumer must check `truncated`: a report
   without it is complete, one with it is not, and the redacted output is complete either way. A
   string that ends with `[erk:cut]`, or is `[erk:unscanned]`, is not a real path or field name.
+- **Redacted names.** A `source`, `path` or `field` with `[ERK:` in it is not a real name either: part
+  of it was redacted, so do not open it or look it up. This does not set `truncated`, because
+  nothing was left out. It can happen to a harmless name that looks random, such as a build's hashed
+  file name: `assets/index-BxK9dQ2z.js` is written as `[ERK:high-entropy:<digest>].js`. The finding's
+  `line` and `column` are still right.
 - **Printing.** Strings come from the scanned input and can hold control characters (escape
   sequences, newlines, bidirectional marks): escape them before showing one in a terminal or a log.
 - Tests: `report_doc.rs` has property tests (tear): reading back what was written gives the same

@@ -4,7 +4,7 @@
 //! A reader gets text a stranger shaped, so it is bounded: the whole text, the findings and every
 //! string have a limit, and an error names a position or a limit, never a byte of the text. It
 //! reads version 1 and ignores fields it does not know, so a later additive field does not break it;
-//! a different `version` is [`ReadError::UnsupportedVersion`], whatever else the text holds.
+//! a different `version` is [`ReadError::UnsupportedVersion`], if the text is well-formed JSON.
 //!
 //! The writer keeps to the same limits, so the reader takes everything it writes: a string over its
 //! limit is cut on a character boundary and ends with [`CUT_MARK`], and findings that would take the
@@ -650,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn issue_108_a_redacted_name_holds_a_placeholder_and_does_not_set_truncated() {
+        // A bundler's hashed file name: harmless, but it looks random. docs/report.md tells
+        // consumers that a path with `[ERK:` in it is not a real one.
+        let finding = DocFinding {
+            kind: "github-pat".to_owned(),
+            placeholder: "[ERK:github-pat:0123abcd]".to_owned(),
+            label: None,
+            position: Position::Cell { path: Some("assets/index-BxK9dQ2z.js".to_owned()), line: 3, column: 7 },
+        };
+        let json = ReportDoc { source: None, findings: vec![finding], truncated: false }.to_json();
+        let back = ReportDoc::parse(json.as_bytes()).expect("reads");
+        assert!(!back.truncated && !json.contains("truncated"), "{json}");
+        let Position::Cell { path: Some(path), line: 3, column: 7 } = &back.findings[0].position else { panic!("{json}") };
+        assert!(path.starts_with("[ERK:high-entropy:") && path.ends_with("].js"), "{path}");
+    }
+
+    #[test]
     fn a_finding_the_reader_would_refuse_is_left_out_and_marked() {
         let good = DocFinding {
             kind: "k".to_owned(),
@@ -884,6 +901,27 @@ mod tests {
         fn any_bytes_are_read_or_refused() {
             property(gens::bytes_len(0..=256), |_cx, bytes: Vec<u8>| {
                 let _ = ReportDoc::parse(&bytes);
+            })
+            .check();
+        }
+
+        /// reseetz names a part of a receipt in `source` by its index, its SHA-256 commitment and the
+        /// view, and refuses a report whose `source` is not that label byte for byte
+        /// (tinkworks/reseetz#117). The digest must never be redacted as a random token.
+        #[test]
+        fn issue_108_a_reseetz_part_label_in_source_comes_back_unchanged() {
+            property((gens::bytes_len(32..=32), gens::u32_range(0..=u32::MAX)), |_cx, (commitment, index): (Vec<u8>, u32)| {
+                let hex: String = commitment.iter().map(|b| format!("{b:02x}")).collect();
+                let report = crate::Scanner::default().scan(b"no secret").expect("scans").report;
+                for prefix in ["reseetz-part", "reseetz-part-v2"] {
+                    for view in ["raw", "text"] {
+                        let label = format!("{prefix}:{index}:{hex}:{view}");
+                        let json = report.to_json(Some(&label));
+                        let back = ReportDoc::parse(json.as_bytes()).expect("reads");
+                        prop_assert_eq!(back.source.as_deref(), Some(label.as_str()));
+                        prop_assert!(!back.truncated);
+                    }
+                }
             })
             .check();
         }
