@@ -59,14 +59,15 @@ fi
 for findings in 8000 32000; do "$work/change/findings_input" "$findings" 0 "$work/findings-$findings"; done
 
 # measure BIN REPORT [ERK]: every benchmark, small enough that a run takes seconds.
+# Each says `|| return`: `set -e` is off in what `||` follows.
 measure() {
   local bin=$1 report=$2 erk=("${@:3}") findings
-  "$bin/known_matcher_bench" --entries 1000 --mib 16 --secrets 0 --rounds 3 --report "$report"
-  "$bin/known_matcher_bench" --entries 1000 --mib 16 --secrets 8 --rounds 3 --report "$report"
-  "$bin/scan_bench" --mode whole --mib 2 --rounds 3 --report "$report"
-  "$bin/scan_bench" --mode stream --mib 2 --chunk 4096 --rounds 3 --report "$report"
+  "$bin/known_matcher_bench" --entries 1000 --mib 16 --secrets 0 --rounds 3 --report "$report" || return
+  "$bin/known_matcher_bench" --entries 1000 --mib 16 --secrets 8 --rounds 3 --report "$report" || return
+  "$bin/scan_bench" --mode whole --mib 2 --rounds 3 --report "$report" || return
+  "$bin/scan_bench" --mode stream --mib 2 --chunk 4096 --rounds 3 --report "$report" || return
   for findings in 8000 32000; do
-    "$bin/findings_bench" "${erk[@]+"${erk[@]}"}" --input "$work/findings-$findings" --rounds 5 --report "$report"
+    "$bin/findings_bench" "${erk[@]+"${erk[@]}"}" --input "$work/findings-$findings" --rounds 5 --report "$report" || return
   done
 }
 

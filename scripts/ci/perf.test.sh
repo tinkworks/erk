@@ -15,7 +15,8 @@ echo "perf-report abc123 -" >"$repo/ci/tools.txt"
 echo /target >"$repo/.gitignore"
 
 # `cargo install` makes a perf-report that prints its arguments and the reports. `cargo build` writes the
-# programs, which add one line to the report: scanner, benchmarks, build and program.
+# programs, which add one line to the report: scanner, benchmarks, build and program. One whose scanner,
+# build, name and arguments match the pattern FAKE_FAIL fails.
 cat >"$tmp/bin/cargo" <<'FAKE'
 #!/usr/bin/env bash
 set -eu
@@ -39,7 +40,7 @@ out=$CARGO_TARGET_DIR/release
 mkdir -p "$out/examples"
 for p in erk examples/findings_input examples/findings_bench examples/known_matcher_bench examples/scan_bench; do
   { echo '#!/usr/bin/env bash'
-    echo "[[ '${FAKE_FAIL:-}' != '$scanner ${p##*/}' ]] || exit 2"
+    echo "[[ \"$scanner $kind ${p##*/} \$*\" != \${FAKE_FAIL:-} ]] || exit 2"
     echo "while (( \$# )); do [[ \$1 != --report ]] || echo '$scanner $benches $kind ${p##*/}' >>\"\$2\"; shift; done"
   } >"$out/$p"
   chmod +x "$out/$p"
@@ -85,7 +86,19 @@ FAKE_NO_BUILD="old-scanner new-benches" PERF_RUNS=1 scripts/ci/perf.sh >"$tmp/ou
 [[ "$(got main-1.json "$tmp/out")" == "$(want old-scanner old-benches)" ]] || fail "main doesn't run its own benchmarks: $(cat "$tmp/out")"
 grep -q "main, which runs its own" "$tmp/out" || fail "it doesn't say that main runs its own benchmarks"
 
-for bad in FAKE_NO_BUILD="new-scanner new-benches" FAKE_FAIL="old-scanner scan_bench" FAKE_COMPARE=2; do
+# A "speed" one fails only when timed: the counting run before it passes.
+bads=(
+  FAKE_NO_BUILD="new-scanner new-benches"
+  FAKE_FAIL="old-scanner count scan_bench *"
+  FAKE_FAIL="old-scanner speed known_matcher_bench * --secrets 0 *"
+  FAKE_FAIL="old-scanner speed known_matcher_bench * --secrets 8 *"
+  FAKE_FAIL="old-scanner speed scan_bench --mode whole *"
+  FAKE_FAIL="old-scanner speed scan_bench --mode stream *"
+  FAKE_FAIL="old-scanner speed findings_bench *findings-8000 *"
+  FAKE_FAIL="old-scanner speed findings_bench *findings-32000 *"
+  FAKE_COMPARE=2
+)
+for bad in "${bads[@]}"; do
   if env "$bad" PERF_RUNS=1 scripts/ci/perf.sh >"$tmp/out" 2>&1; then fail "$bad passed"; fi
 done
 if scripts/ci/perf.sh no-such-commit >/dev/null 2>&1; then fail "an unknown base passed"; fi
