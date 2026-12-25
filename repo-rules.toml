@@ -127,3 +127,11 @@ file = "Makefile"
 pattern = '^COVERAGE_FLOOR := (\d+)'
 may = "rise"
 
+# Today: nothing.
+[[agree]]
+id = "mek-coverage-floor"
+why = "mek's shadow coverage check holds the Makefile's floor"
+at = [
+    { file = "Makefile", pattern = '^COVERAGE_FLOOR := (\d+)' },
+    { file = "mek/pull-request.js", pattern = '\bfloor: (\d+)' },
+]
