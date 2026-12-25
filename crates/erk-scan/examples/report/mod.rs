@@ -52,8 +52,12 @@ fn with_metric(mut report: Value, name: &str, value: f64, unit: &str, better: &s
     Ok(report)
 }
 
-/// The kind of machine this is, named as perf-report itself names it.
+/// The kind of machine this is, named as perf-report itself names it. An error on Windows, which has
+/// neither of the sources read here.
 fn machine() -> Result<Value, String> {
+    if cfg!(target_os = "windows") {
+        return Err("can't describe a Windows machine for a report".to_owned());
+    }
     let (cpu, memory) = if cfg!(target_os = "macos") {
         (sysctl("machdep.cpu.brand_string")?, sysctl("hw.memsize")?.parse::<u64>().ok())
     } else {
@@ -97,17 +101,31 @@ mod tests {
 
     #[test]
     fn a_report_has_the_fields_perf_report_reads_and_no_other() {
-        let empty = json!({"version": 1, "machine": machine().expect("this machine"), "metrics": []});
+        let empty = json!({"version": 1, "machine": {"os": "an os"}, "metrics": []});
         let one = with_metric(empty, "scan: speed", 12.5, "MiB/s", "higher").expect("adds");
         let report = with_metric(one, "scan: bytes", 4.0, "bytes/byte", "lower").expect("adds");
         assert_eq!(
-            report.get("metrics"),
-            Some(&json!([
-                {"name": "scan: speed", "value": 12.5, "unit": "MiB/s", "better": "higher"},
-                {"name": "scan: bytes", "value": 4.0, "unit": "bytes/byte", "better": "lower"},
-            ]))
+            report,
+            json!({
+                "version": 1,
+                "machine": {"os": "an os"},
+                "metrics": [
+                    {"name": "scan: speed", "value": 12.5, "unit": "MiB/s", "better": "higher"},
+                    {"name": "scan: bytes", "value": 4.0, "unit": "bytes/byte", "better": "lower"},
+                ],
+            })
         );
-        let machine = report.get("machine").and_then(Value::as_object).expect("a machine");
+    }
+
+    #[test]
+    fn a_machine_has_the_fields_perf_report_reads_and_no_other_or_is_refused_on_windows() {
+        let machine = machine();
+        if cfg!(target_os = "windows") {
+            assert!(machine.is_err());
+            return;
+        }
+        let machine = machine.expect("this machine");
+        let machine = machine.as_object().expect("an object");
         let mut fields: Vec<&str> = machine.keys().map(String::as_str).collect();
         fields.sort_unstable();
         assert_eq!(fields, ["arch", "cpu", "cpus", "memory_gib", "os"]);
