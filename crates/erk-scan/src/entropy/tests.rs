@@ -1222,3 +1222,23 @@ mod props {
         .check();
     }
 }
+
+/// Short words are skipped 16 bytes at a time: what follows them is read the same wherever it falls.
+#[test]
+fn issue_122_what_follows_short_words_is_read_wherever_it_starts() {
+    let secret = "q7Rk2Zx9Lm4Tb8Wc1Vn6Yd3Hs5Jf0Gp";
+    let scanner = Scanner::default();
+    let redacted = |text: &str| crate::report::without_digests(&scanner.scan(text.as_bytes()).expect("scans").redacted);
+    // As long as a public block's body is skipped through its end, its base64 is no hit.
+    let block = format!("-----BEGIN CERTIFICATE-----\n{secret}\n-----END CERTIFICATE-----");
+    for words in 0..40 {
+        for lead in ["a ".repeat(words), " ".repeat(words), "ab\n".repeat(words), "\u{e9}".repeat(words), "a\\ b ".repeat(words)] {
+            for tail in ["", " a b c d e f g h i j k"] {
+                assert_eq!(redacted(&format!("{lead} {secret}{tail}")), format!("{lead} [ERK:high-entropy]{tail}"));
+                let text = format!("{lead} {block}{tail}");
+                assert_eq!(redacted(&text), text);
+                assert_eq!(redacted(&format!("{text} {secret}")), format!("{text} [ERK:high-entropy]"));
+            }
+        }
+    }
+}

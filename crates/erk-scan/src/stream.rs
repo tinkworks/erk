@@ -85,7 +85,7 @@ pub(crate) const WINDOW_TRAIL_BYTES: usize = MAX_MATCH_SPAN.saturating_add(WINDO
 /// The most input bytes a [`StreamScanner`] holds at once: enough for the lead, the trail margin
 /// and a batch of new input to emit. It bounds [`StreamScanner::buffered_bytes`] independently of
 /// the total input length and chunk sizes.
-pub const STREAM_CARRY_BYTES: usize = 512 * 1024;
+pub const STREAM_CARRY_BYTES: usize = 768 * 1024;
 
 /// The largest input scanned on every feed so errors in a small stream surface promptly.
 const EARLY_SCAN_BYTES: usize = 4096;
@@ -477,7 +477,7 @@ mod tests {
         let secret = b"password=hunter2x\n";
         let mut input = Vec::new();
         let line = b"2026-12-15T00:00:00Z INFO worker status=ok path/to/file.txt\n";
-        while input.len() < 600 * 1024 {
+        while input.len() < STREAM_CARRY_BYTES + 88 * 1024 {
             input.extend_from_slice(line);
             if input.len() > 250 * 1024 && input.len() < 270 * 1024 {
                 input.extend_from_slice(pat.as_bytes());

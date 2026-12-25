@@ -522,7 +522,7 @@ out.extend_from_slice(&stream.finish()?);
 - `finish(self) -> Result<Vec<u8>, ScanError>` flushes the remaining bytes redacted.
 - `buffered_bytes()` is the number of input bytes held internally (the un-emitted window plus the
   already-emitted lead kept as lookbehind context, excluding output just returned). It never
-  exceeds `STREAM_CARRY_BYTES` (512 KiB), independent of the input length and chunk sizes.
+  exceeds `STREAM_CARRY_BYTES` (768 KiB), independent of the input length and chunk sizes.
 - Concatenating every `feed` output and the `finish` output equals `Scanner::scan(whole).redacted`
   byte for byte for every chunk split, including secrets split across chunks, multi-pass redaction
   and known-secret `Matcher` hits (same placeholders). The carry keeps enough raw input bytes that

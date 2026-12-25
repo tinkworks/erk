@@ -75,6 +75,7 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+mod anchors;
 mod classifier;
 mod context;
 mod detect;

@@ -8,16 +8,20 @@
 //!
 //! `--mode whole` times `Scanner::scan` over the whole input.
 //!
+//! `--mode detectors` times each detector of a whole-input scan and prints where the time went.
+//!
 //! `--mode stream` times `Scanner::stream` fed in `--chunk`-byte pieces plus `finish`, hashing each
-//! emitted piece so the whole redacted output is never held in memory. Both modes use the same
+//! emitted piece so the whole redacted output is never held in memory. These two modes use the same
 //! scanner: the whole-input scan gives the reference finding count and SHA-256 of the redacted
 //! output (kept only as a digest), and every streaming round must reproduce that digest and length
 //! byte for byte.
 
 use std::ops::Range;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erk_scan::{Scan, Scanner};
+use erk_scan::{Detector, Hits, Kind, Scan, Scanner, builtin};
 use ring::digest::{Context, SHA256, digest};
 
 const PLANTED_SECRETS: usize = 4;
@@ -49,6 +53,7 @@ impl Rng {
 enum Mode {
     Whole,
     Stream,
+    Detectors,
 }
 
 struct Options {
@@ -68,7 +73,8 @@ fn parse_args() -> Result<Options, String> {
                 options.mode = match value.as_str() {
                     "whole" => Mode::Whole,
                     "stream" => Mode::Stream,
-                    other => return Err(format!("unknown mode {other} (expected whole or stream)")),
+                    "detectors" => Mode::Detectors,
+                    other => return Err(format!("unknown mode {other} (expected whole, stream or detectors)")),
                 };
             }
             "--mib" | "--rounds" | "--chunk" => {
@@ -241,9 +247,81 @@ fn summarize(bytes: usize, mut durations: Vec<Duration>) -> Result<(f64, f64, f6
     Ok((rate(bytes, median), rate(bytes, slowest), rate(bytes, fastest)))
 }
 
+/// A built-in detector that adds the time each `detect` takes to a counter.
+struct Timed {
+    inner: Box<dyn Detector>,
+    nanos: Arc<AtomicU64>,
+}
+
+impl Detector for Timed {
+    fn kind(&self) -> Kind {
+        self.inner.kind()
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "the benchmark measures detector wall time")]
+    fn detect(&self, input: &[u8], hits: &mut Hits) {
+        let started = Instant::now();
+        self.inner.detect(input, hits);
+        self.nanos.fetch_add(u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
+    }
+
+    fn shortest_text(&self) -> usize {
+        self.inner.shortest_text()
+    }
+}
+
+/// Prints how long each detector takes of a whole-input scan, all its passes: the median of the
+/// rounds, slowest first, then what is left (merging, redaction, the search for placeholders).
+/// Work the detectors share counts for the first that asks for it.
+fn profile(options: &Options, input: &[u8], planted: &[Planted]) -> Result<(), String> {
+    let mut clocks: Vec<(Kind, Arc<AtomicU64>, Vec<Duration>)> = Vec::new();
+    let detectors = builtin()
+        .into_iter()
+        .map(|inner| {
+            let nanos = Arc::new(AtomicU64::new(0));
+            clocks.push((inner.kind(), Arc::clone(&nanos), Vec::new()));
+            Box::new(Timed { inner, nanos }) as Box<dyn Detector>
+        })
+        .collect();
+    let scanner = Scanner::new(detectors);
+    verify_scan(&scanner.scan(input).map_err(|err| format!("warmup scan: {err}"))?, input, planted)?;
+    let (mut totals, mut rest) = (Vec::new(), Vec::new());
+    for _ in 0..options.rounds {
+        for (_, nanos, _) in &clocks {
+            nanos.store(0, Ordering::Relaxed);
+        }
+        let (elapsed, scan) = timed_whole(&scanner, input)?;
+        verify_scan(&scan, input, planted)?;
+        let mut left = elapsed;
+        for (_, nanos, times) in &mut clocks {
+            let time = Duration::from_nanos(nanos.load(Ordering::Relaxed));
+            left = left.saturating_sub(time);
+            times.push(time);
+        }
+        totals.push(elapsed);
+        rest.push(left);
+    }
+    let median = |mut times: Vec<Duration>| {
+        times.sort();
+        times.get(times.len().checked_div(2).unwrap_or(0)).copied().unwrap_or_default().as_secs_f64() * 1000.0
+    };
+    let total = median(totals);
+    let mut rows: Vec<(&str, f64)> = clocks.into_iter().map(|(kind, _, times)| (kind.name(), median(times))).collect();
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    rows.push(("(outside the detectors)", median(rest)));
+    for (name, ms) in rows {
+        println!("{name:<28} {ms:>9.1} ms {:>5.1}%", ms / total * 100.0);
+    }
+    println!("scan_bench mode=detectors mib={} rounds={} median_ms={total:.1} ok", options.mib, options.rounds);
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let options = parse_args()?;
     let (input, planted) = build_input(options.mib)?;
+    if matches!(options.mode, Mode::Detectors) {
+        return profile(&options, &input, &planted);
+    }
     let scanner = Scanner::default();
 
     let warmup = scanner.scan(&input).map_err(|err| format!("warmup scan: {err}"))?;
@@ -275,14 +353,16 @@ fn run() -> Result<(), String> {
                 durations.push(elapsed);
             }
         }
+        Mode::Detectors => {}
     }
     let (median, slowest, fastest) = summarize(input.len(), durations)?;
     let mode = match options.mode {
         Mode::Whole => "whole",
         Mode::Stream => "stream",
+        Mode::Detectors => "detectors",
     };
     let chunk = match options.mode {
-        Mode::Whole => String::new(),
+        Mode::Whole | Mode::Detectors => String::new(),
         Mode::Stream => format!(" chunk={}", options.chunk),
     };
     println!(

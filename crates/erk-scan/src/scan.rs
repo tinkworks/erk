@@ -174,7 +174,7 @@ impl Scanner {
         let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
-        let pass = std::sync::Arc::new(crate::detect::Pass { field, ..Default::default() });
+        let pass = std::sync::Arc::new(crate::detect::Pass::of_field(field));
         // The shortest text of a detector counts the name in, which a field's value comes without.
         for (_, detector) in self.detectors.iter().filter(|(shortest, _)| field.is_some() || text.len() >= *shortest) {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
@@ -482,6 +482,16 @@ mod tests {
             let (few, many) = (work(100), work(800));
             assert!(few > 0 && many <= few.saturating_mul(10), "{name}: {few} bytes for 100 findings, {many} for 800");
         }
+    }
+
+    /// The detectors share one search for what they start from (#122): when each made its own, a scan of
+    /// ordinary text looked at every byte some fifty times.
+    #[test]
+    fn issue_122_ordinary_text_is_looked_at_a_few_times() {
+        let text = "the quick brown fox jumps over a lazy dog, with words of a line\n".repeat(1000);
+        let scanner = Scanner::default();
+        let read = crate::work::of(|| assert!(scanner.scan(text.as_bytes()).expect("scan").report.is_empty()));
+        assert!(read > 0 && read <= text.len().saturating_mul(4), "{read} bytes read of {}", text.len());
     }
 
     #[test]
