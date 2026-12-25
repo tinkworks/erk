@@ -122,6 +122,7 @@ cargo c                      # check --all-targets
 cargo t                      # nextest run (or: cargo test)
 make coverage                # line coverage; fails below the floor
 make eval                    # recall, precision, false positives; fails if worse than docs/evals-baseline.json
+make eval-realtext           # false positives on 50 MB of public text it downloads; run it when a detector changes (docs/evals.md)
 make eval-update             # record the numbers as the new baseline (docs/evals.md)
 make stress                  # tests under a CPU/fork burner, oversubscribed (ARGS="-p crate")
 cargo lint                   # clippy --all-targets -D warnings
@@ -156,7 +157,7 @@ Keep them thin: logic stays in safe crates. None yet; to add one, follow `docs/u
 - `crates/erk-classify` — CI change classifier (the path rules of `ci-verdict.toml`, shared with `scripts/ci/verdict.sh` and `prepush.sh`; tests check strict coverage and the golden rows), per-job inputs, audit of files tests read (`ci/runtime-reads.txt`), and of an strace log of a test run (`trace.rs`, `reads.yml` on main).
 - `crates/erk-scan` — the scanner and redaction core: `Scanner::scan` (bytes in, redacted bytes and a `Report` out), `Scanner::stream`/`StreamScanner` (bounded-carry streaming), `Detector`, `Limits`, `ScanError`; `formats.rs` holds the provider-key detectors and `context.rs` the context ones (key=value, headers, URLs, connection strings), both listed in the crate README; `anchors.rs` is the one search of a text for the literals they start from: prefixes come from `formats.rs`, a new secret or header word needs a hint there; `classifier.rs` is the optional tot classifier seam for entropy candidates (docs/tot-classifier.md). No I/O, no async.
 - `crates/erk-tot` — optional adapter and loader (feature `model`, pinned tot-model rev f02d6a0) attaching tot's classifier behind the erk-scan seam; CLI env `ERK_CLASSIFIER_MODEL`/`ERK_CLASSIFIER_PIN` (docs/tot-classifier.md).
-- `crates/erk-eval` — the eval: recall and precision per detector and false positives per MB over the corpus (`corpus/seed.jsonl`), compared with `docs/evals-baseline.json`; `make eval` (docs/evals.md).
+- `crates/erk-eval` — the eval: recall and precision per detector and false positives per MB over the corpus (`corpus/seed.jsonl`), compared with `docs/evals-baseline.json`; `make eval` (docs/evals.md). `realtext.rs` counts false positives on the public text `scripts/realtext.py` fetches (`corpus/realtext.json`), against `docs/evals-realtext-baseline.json`.
 - `crates/erk-store` — known-secret store: add, remove and list labels; holds keyed hashes only, key in its own 0600 file (docs/known-secrets.md).
 - `apps/erk` — CLI (`inspect`, `scan`, `redact`); one module per subcommand under `src/cmd/`.
 - `scripts/template/strip.py` — drops optional components (`--list`); their lines carry `strip:<component>` markers or are edits in `strip.py`, and `strip-check.sh` fails on a leftover (docs/strip.md).

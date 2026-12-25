@@ -10,7 +10,12 @@
 //!   candidates; without them it runs the no-classifier baseline. `--margin-threshold M` replaces
 //!   `DecisionPolicy::DEFAULT` with the policy equivalent to tot's operating margin threshold
 //!   (keep when `score >= logistic(M)`, no confidence floor).
+//! - `realtext --dir DIR [--places | --update]`: count what each detector finds in the real text
+//!   `scripts/realtext.py fetch DIR` downloaded, and compare with
+//!   `docs/evals-realtext-baseline.json`, with the exit codes of `check`. `--places` also lists
+//!   where each finding is, never its text; `--update` writes the baseline.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,10 +25,12 @@ use erk_eval::baseline::{Baseline, Verdict, compare};
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
 use erk_eval::real_corpus::{decision_policy_for_margin, evaluate_corpus, read_corpus, render_corpus};
+use erk_eval::realtext;
 use erk_scan::{Classifier, DecisionPolicy, builtin};
 
 const SPECS: &str = "crates/erk-eval/corpus/seed.jsonl";
 const BASELINE: &str = "docs/evals-baseline.json";
+const REALTEXT_BASELINE: &str = "docs/evals-realtext-baseline.json";
 /// Fixed, so the generated positives (and the numbers) are the same on every run.
 const SEED: u64 = 0x6572_6b2d_6576_616c;
 
@@ -56,7 +63,68 @@ fn measure(root: &std::path::Path) -> Result<Results, String> {
     evaluate(&builtin, &positives, &negatives).map_err(|e| e.to_string())
 }
 
+/// `erk-eval realtext`.
+fn run_realtext(args: impl Iterator<Item = String>) -> Result<bool, String> {
+    let mut args = args;
+    let mut root = PathBuf::from(".");
+    let mut dir = None;
+    let mut places = false;
+    let mut update = false;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--root" => root = args.next().ok_or("--root needs a directory")?.into(),
+            "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir needs a directory")?)),
+            "--places" => places = true,
+            "--update" => update = true,
+            _ => return Err(format!("usage: erk-eval realtext --dir DIR [--places] [--update] [--root DIR] (got `{arg}`)")),
+        }
+    }
+    let dir = dir.ok_or("realtext needs --dir DIR (filled by `scripts/realtext.py fetch DIR`)")?;
+    let sources = realtext::read_sources(&dir)?;
+    let detectors = builtin();
+    let names: BTreeSet<String> = detectors.iter().map(|d| d.kind().name().to_owned()).collect();
+    let real = realtext::measure(&dir, &sources, detectors)?;
+    print!("{}", realtext::render(&real, &names));
+    println!("erk is a best effort, not a guarantee: these numbers describe this text, not yours.");
+    if places {
+        print!("\n{}", realtext::render_places(&real.places));
+    }
+    let now = realtext::Baseline::from_measured(&real);
+    let path = root.join(REALTEXT_BASELINE);
+    if update {
+        fs::write(&path, now.to_json()).map_err(|e| format!("{REALTEXT_BASELINE}: {e}"))?;
+        println!("wrote {REALTEXT_BASELINE}");
+        return Ok(true);
+    }
+    let text = fs::read_to_string(&path).map_err(|e| format!("{REALTEXT_BASELINE}: {e} (record it with --update)"))?;
+    let base = realtext::Baseline::parse(&text).map_err(|e| format!("{REALTEXT_BASELINE}: {e}"))?;
+    let diff = realtext::compare(&base, &now);
+    for id in &diff.missing {
+        eprintln!("not compared, not fetched: {id}");
+    }
+    for line in &diff.worse {
+        eprintln!("worse than {REALTEXT_BASELINE}: {line}");
+    }
+    for line in &diff.stale {
+        eprintln!("differs from {REALTEXT_BASELINE}: {line}");
+    }
+    let compared = base.sources.len().saturating_sub(diff.missing.len());
+    if compared == 0 {
+        return Err("no source of the baseline was fetched, so nothing was compared".to_owned());
+    }
+    let same = diff.worse.is_empty() && diff.stale.is_empty();
+    if same {
+        println!("matches {REALTEXT_BASELINE} ({compared} of {} sources compared)", base.sources.len());
+    } else {
+        eprintln!("check the findings (--places), then record the numbers with --update and commit them");
+    }
+    Ok(same)
+}
+
 fn run() -> Result<bool, String> {
+    if std::env::args().nth(1).as_deref() == Some("realtext") {
+        return run_realtext(std::env::args().skip(2));
+    }
     let mut command = Command::Check;
     let mut root = PathBuf::from(".");
     let mut corpus = None;
@@ -80,7 +148,7 @@ fn run() -> Result<bool, String> {
             }
             _ => {
                 return Err(format!(
-                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] (got `{arg}`)"
+                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] | realtext --dir DIR [--places] [--update] (got `{arg}`)"
                 ));
             }
         }

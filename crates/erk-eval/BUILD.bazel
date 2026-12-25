@@ -4,5 +4,6 @@ exports_files(["Cargo.toml"])
 
 erk_library(
     name = "erk-eval",
+    dev_deps = ["//crates/erk-testkit"],
     deps = ["//crates/erk-scan"],
 )
