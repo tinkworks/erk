@@ -1,5 +1,5 @@
 # Fast paths for the inner loop. Everything is plain cargo underneath.
-.PHONY: check test eval eval-update stress coverage props lint lint-scripts fmt deny unsafe ci hooks watch worktree run dist docker docker-dev tools release
+.PHONY: check test eval eval-realtext eval-update stress coverage props lint lint-scripts fmt deny unsafe ci hooks watch worktree run dist docker docker-dev tools release
 
 check:            ## type-check everything (no codegen, no link): the inner loop
 	cargo check --all-targets
@@ -9,6 +9,10 @@ test:             ## run tests with nextest (falls back to cargo test)
 
 eval:             ## recall, precision and false positives over the corpus; fails if worse than docs/evals-baseline.json (docs/evals.md)
 	cargo run --locked --quiet -p erk-eval -- check
+
+eval-realtext:    ## false positives on 50 MB of public text, downloaded to target/realtext (docs/evals.md, "Real text")
+	scripts/realtext.py fetch target/realtext
+	cargo run --release --locked --quiet -p erk-eval -- realtext --dir target/realtext
 
 eval-update:      ## rerun the eval and record its numbers as the new baseline
 	cargo run --locked --quiet -p erk-eval -- update

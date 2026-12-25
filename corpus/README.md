@@ -21,6 +21,9 @@ and secret scanners. Instead the repository holds:
   and sizer.
 - [`README.md`](README.md): this datasheet.
 
+[`realtext.json`](realtext.json) is not part of this corpus: it pins the public text that
+[`make eval-realtext`](../docs/evals.md#real-text) counts false positives on.
+
 The fixed seed is in `scripts/corpus.py` (`SEED`). Each item draws from a SplitMix64 stream seeded
 by `SEED` and a fixed hash of its id. Every value comes from fixed alphabets and fixed word lists.
 The generator reads only the committed manifest; it never reads the environment, the network, or

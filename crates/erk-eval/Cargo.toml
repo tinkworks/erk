@@ -28,5 +28,8 @@ erk-tot = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+erk-testkit.workspace = true
+
 [lints]
 workspace = true

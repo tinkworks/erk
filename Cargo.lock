@@ -141,6 +141,7 @@ name = "erk-eval"
 version = "0.1.0"
 dependencies = [
  "erk-scan",
+ "erk-testkit",
  "erk-tot",
  "serde",
  "serde_json",
