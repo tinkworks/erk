@@ -9,7 +9,7 @@
 name: ci-tick
 on:
   workflow_run: # zizmor: ignore[dangerous-triggers] -- no checkout, no PR code runs; label writes only
-    workflows: ["Audit","CI","Changelog","Fuzz","Release","bazel"]
+    workflows: ["Audit","CI","Fuzz","Release","bazel"]
     types: [completed]
 permissions: {}
 concurrency:
@@ -31,7 +31,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
-          WORKFLOWS: '["Audit","CI","Changelog","Fuzz","Release","bazel"]'
+          WORKFLOWS: '["Audit","CI","Fuzz","Release","bazel"]'
         run: |
           set -euo pipefail
           # Each label is a paid run, and a head has several workflows: only the last one to finish ticks. A list
