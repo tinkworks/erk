@@ -9,16 +9,30 @@
 //! as it is. No JSON parse is needed, so text that is not JSON, or JSON cut short, still decodes.
 //!
 //! A level is never longer than the text it is made from (a quote becomes one byte, an escape
-//! decodes to fewer bytes than it takes), so [`MAX_DEPTH`] levels, each read once or twice, cost at most twice that many times the
-//! text, in time and in memory, whatever its bytes.
+//! decodes to fewer bytes than it takes). JSON held in JSON doubles its backslashes at every level, so
+//! its levels are few; only text made for it (`\u005cu005cu005c...`, 5 bytes a level) goes deeper.
+//! [`MAX_DEPTH`] ends that, and [`max_decoded`] bounds the bytes of all levels of a run, so the time
+//! grows with the input and not with its square, whatever its bytes.
 
 #![deny(clippy::arithmetic_side_effects)]
 
 /// How many levels below a transcript string are decoded and scanned. A text that still holds an
-/// escape at this level is too deep to be judged (see [`next_level`]). One more than the depth of
-/// JSON judged in full: the text JSON nested 3 deep holds may have backslashes of its own (a Windows
-/// path, `\n` in code), which read as one more level.
-pub(crate) const MAX_DEPTH: usize = 4;
+/// escape at this level is too deep to be judged (see [`next_level`]). A string that holds JSON in
+/// JSON does not get there: with each backslash doubled at every level, one that needs a 25th level
+/// is over 64 MiB as a line of JSON, the most a scan reads.
+pub(crate) const MAX_DEPTH: usize = 24;
+
+/// The bytes any run may decode, however short its input: a few MiB of text at 10 levels and more.
+const DECODED_FLOOR: usize = 64 * 1024 * 1024;
+
+/// The bytes a run may decode for each byte of its input: 4 levels of every string, each decoded with
+/// and without its quotes, from the string as it came and as redacted.
+const DECODED_PER_BYTE: usize = 16;
+
+/// The most bytes the levels of all strings of an input of `input_len` bytes may have together.
+pub(crate) fn max_decoded(input_len: usize) -> usize {
+    input_len.saturating_mul(DECODED_PER_BYTE).saturating_add(DECODED_FLOOR)
+}
 
 /// The next level of `text`, or `None` when it has no JSON escape, so that decoding would only
 /// turn quotes into line breaks around pieces the text's own scan has already read.

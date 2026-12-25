@@ -25,6 +25,7 @@ CI machine says so in its machine column.
 | m3-max | Apple M3 Max (arm64), 16 cores, 128 GiB RAM, macOS 26.6.2, local machine (not CI) |
 | xeon-vm4 | Intel Xeon @ 2.40 GHz (x86_64), 4 vCPUs, 3.8 GiB RAM, Ubuntu 22.04, Linux 6.1, shared cloud VM (not CI) |
 | xeon-vm4b | Intel Xeon @ 2.10 GHz (x86_64), 4 vCPUs, 15.7 GiB RAM, Ubuntu 24.04, Linux 6.18, shared cloud VM (not CI) |
+| xeon-vm4c | Intel Xeon @ 2.30 GHz (x86_64), 4 vCPUs, 15 GiB RAM, Ubuntu 24.04, Linux 6.18, shared cloud VM (not CI) |
 
 ## Known-secret matcher
 
@@ -69,7 +70,7 @@ the words and prefixes the detectors look for; one full of them takes longer.
 
 ### Many findings
 
-B5 to B10 and B12 to B18 were measured before #122 made the scan faster. None of them was slower after it in a
+B5 to B10, B12 and B18 were measured before #122 made the scan faster. None of them was slower after it in a
 check of old against new on xeon-vm4b, but they have not been redone on their own machines.
 
 `erk scan FILE` as a process, its report included, on a text with a made-up provider key on every line. The time
@@ -91,19 +92,22 @@ way, commit d76800a took 1.17 s for the text of B6, 18.3 s for B7's and 26.3 s f
 
 ## Nested JSON in transcripts
 
-`erk scan --transcript` as a process, on transcripts that hold no secret, after the levels below each
-string were decoded and scanned (#135) and before, at commit 31e3aac (the `Before` column: the same
-command, built from that commit). Both binaries ran in one `hyperfine` invocation per input, so on the
+`erk scan --transcript` as a process, on transcripts that hold no secret, with up to 24 levels
+below each string decoded and scanned (#141) and with up to 4, at commit 8db92ec (the `Before` column:
+the same command, built from that commit). Both binaries ran in one `hyperfine` invocation per input, so on the
 same host, the same day and both warm; the VM is shared, so a value can move by tens of
 milliseconds between runs. Peak RSS is hyperfine's median `memory_peak_resident`, after then before.
 
 | Row | Measure | Value | Before | Peak RSS (after, before) | Runs (range) | Date | Machine | Command |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| B13 | 1,000 lines of prose with quotes and no backslash in any string (3,798,000 bytes): no level below a string is decoded | 399.9 ms | 397.1 ms (390.6-406.3 ms) | 10.64 MiB, 10.66 MiB | 10 runs on a shared machine (322.7-403.3 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; t="The build finished and the \"report\" was written to the output directory, as the plan said. "*40; print("\n".join(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":t}]}}) for _ in range(1000)))' > target/prose.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/prose.jsonl'` |
-| B14 | 1,000 lines of code whose strings hold `\n` escapes, no nested JSON (4,040,000 bytes): each string is scanned once more, one level below it | 458.8 ms | 238.9 ms (236.0-286.2 ms) | 11.15 MiB, 11.15 MiB | 10 runs on a shared machine (446.2-613.1 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; t="fn main() { let n = 3; println!(\"total: {}\\n\", n); }\n"*70; print("\n".join(json.dumps({"type":"user","toolUseResult":{"stdout":t}}) for _ in range(1000)))' > target/code.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/code.jsonl'` |
-| B15 | One string of 1 MiB of backslashes (2,097,162 bytes): 4 levels decoded, then exit 2, too deep to judge (exit 0 before) | 161.2 ms | 97.7 ms (75.5-105.6 ms) | 9.34 MiB, 10.38 MiB | 10 runs on a shared machine (128.6-163.7 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; print(json.dumps({"t":"\\"*(1<<20)}))' > target/bs.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/bs.jsonl'` |
-| B16 | One string of 1 MiB of quotes (2,097,162 bytes): no escape, no level below it | 104.8 ms | 99.9 ms (77.4-107.1 ms) | 10.38 MiB, 10.35 MiB | 10 runs on a shared machine (78.0-111.7 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; print(json.dumps({"t":"\""*(1<<20)}))' > target/q.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/q.jsonl'` |
-| B17 | One string of 1 MiB of escaped quotes, `\"` repeated (2,097,162 bytes): one level below it | 138.5 ms | 101.0 ms (94.8-125.6 ms) | 11.36 MiB, 10.40 MiB | 10 runs on a shared machine (127.8-155.9 ms) | 2026-12-22 | xeon-vm4 | `python3 -c 'import json; print(json.dumps({"t":"\\\""*(1<<19)}))' > target/bsq.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/bsq.jsonl'` |
+| B13 | 1,000 lines of prose with quotes and no backslash in any string (3,798,000 bytes): no level below a string is decoded | 27.8 ms | 26.7 ms (26.1-27.9 ms) | 11.04 MiB, 11.02 MiB | 10 runs on a shared machine (26.3-30.0 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; t="The build finished and the \"report\" was written to the output directory, as the plan said. "*40; print("\n".join(json.dumps({"type":"assistant","message":{"content":[{"type":"text","text":t}]}}) for _ in range(1000)))' > target/prose.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/prose.jsonl'` |
+| B14 | 1,000 lines of code whose strings hold `\n` escapes, no nested JSON (4,040,000 bytes): each string is scanned once more, one level below it | 59.2 ms | 57.2 ms (56.0-78.1 ms) | 11.41 MiB, 11.44 MiB | 10 runs on a shared machine (57.0-76.4 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; t="fn main() { let n = 3; println!(\"total: {}\\n\", n); }\n"*70; print("\n".join(json.dumps({"type":"user","toolUseResult":{"stdout":t}}) for _ in range(1000)))' > target/code.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/code.jsonl'` |
+| B15 | One string of 1 MiB of backslashes (2,097,162 bytes): 20 levels decoded, each half the one above, then judged clean (exit 2 after 4 levels before) | 22.9 ms | 22.9 ms (22.5-25.7 ms) | 11.69 MiB, 9.75 MiB | 10 runs on a shared machine (22.5-23.5 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\\"*(1<<20)}))' > target/bs.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/bs.jsonl'` |
+| B16 | One string of 1 MiB of quotes (2,097,162 bytes): no escape, no level below it | 14.8 ms | 15.0 ms (14.8-15.4 ms) | 10.70 MiB, 10.70 MiB | 10 runs on a shared machine (14.6-18.2 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\""*(1<<20)}))' > target/q.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/q.jsonl'` |
+| B17 | One string of 1 MiB of escaped quotes, `\"` repeated (2,097,162 bytes): one level below it | 19.8 ms | 20.6 ms (19.2-31.6 ms) | 11.68 MiB, 11.68 MiB | 10 runs on a shared machine (19.2-20.8 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\\\""*(1<<19)}))' > target/bsq.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/bsq.jsonl'` |
+| B19 | One string of 1 MiB of a backslash escaped again and again, `\u005cu005c...` (1,048,587 bytes): 24 levels decoded, then exit 2, too deep to judge (after 4 levels before) | 424.9 ms | 79.8 ms (78.6-89.5 ms) | 10.72 MiB, 10.73 MiB | 10 runs on a shared machine (418.5-556.1 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\\"+"u005c"*((1<<20)//5)}))' > target/chain.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/chain.jsonl'` |
+| B20 | One string of 2 MiB of a backslash escaped again and again, `\u005cu005c...` (2,097,162 bytes): twice the text of B19, ending in the same way | 1016.1 ms | 200.0 ms (166.6-254.7 ms) | 17.72 MiB, 17.69 MiB | 10 runs on a shared machine (859.4-1258.0 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\\"+"u005c"*((1<<21)//5)}))' > target/chain.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/chain.jsonl'` |
+| B21 | One string of 16 MiB of a backslash escaped again and again, `\u005cu005c...` (16,777,227 bytes): exit 2 at the most bytes a run may decode, before the 24th level (after 4 levels before) | 3814.9 ms | 1524.0 ms (1470.2-2133.8 ms) | 115.74 MiB, 115.72 MiB | 10 runs on a shared machine (3519.0-4833.3 ms) | 2026-12-25 | xeon-vm4c | `python3 -c 'import json; print(json.dumps({"t":"\\"+"u005c"*((1<<24)//5)}))' > target/chain.jsonl && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent hyperfine -N -i --warmup 1 --runs 10 'target/release/erk scan --transcript target/chain.jsonl'` |
 
 ## Field names in transcripts
 
