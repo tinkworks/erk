@@ -83,6 +83,13 @@ impl Hits {
     /// A sink with room for `capacity` new hits and `limit` hits inside one of the earlier detectors'
     /// `covered` ranges (non-empty, none inside another, sorted by start and so by end too).
     pub(crate) fn after(capacity: usize, limit: usize, covered: Vec<Range<usize>>) -> Self {
+        Self::sharing(capacity, limit, covered, Arc::from([]), Arc::default())
+    }
+
+    /// [`Self::after`] for a detector of a pass: `opaque` (placeholders of the text of the scan's kinds,
+    /// sorted, disjoint) is opaque to unlabeled hits, and `pass` is shared with the pass's other detectors.
+    /// The scan makes one for each detector and text, so it allocates nothing.
+    pub(crate) fn sharing(capacity: usize, limit: usize, covered: Vec<Range<usize>>, opaque: Arc<[Range<usize>]>, pass: Arc<Pass>) -> Self {
         Self {
             ranges: Vec::new(),
             labels: Vec::new(),
@@ -92,12 +99,13 @@ impl Hits {
             covered,
             first_read: 0,
             repeats: 0,
-            opaque: Arc::from([]),
-            pass: Arc::default(),
+            opaque,
+            pass,
         }
     }
 
     /// The same sink, sharing `pass` with the other detectors of this pass over the same text.
+    #[cfg(test)]
     pub(crate) fn in_pass(mut self, pass: Arc<Pass>) -> Self {
         self.pass = pass;
         self
@@ -122,13 +130,6 @@ impl Hits {
     /// takes a slot, takes one of the repeats inside an earlier range, or overflows.
     pub(crate) fn most_pushes(&self) -> usize {
         self.capacity.saturating_add(self.limit).saturating_add(1)
-    }
-
-    /// The same sink, with `opaque` (placeholders of the text of the scan's kinds, sorted, disjoint)
-    /// opaque to unlabeled hits.
-    pub(crate) fn with_opaque(mut self, opaque: Arc<[Range<usize>]>) -> Self {
-        self.opaque = opaque;
-        self
     }
 
     /// Records that `range` of the input is a secret. Order does not matter and ranges may
@@ -256,7 +257,7 @@ pub(crate) struct HitParts {
 ///
 /// A detector for several kinds is several detectors. A detector must not panic on any input.
 pub trait Detector: Send + Sync {
-    /// The kind of every hit this detector reports. A [`Kind`] is made only from a
+    /// The kind of every hit this detector reports; it must not change. A [`Kind`] is made only from a
     /// [`KindName`](crate::KindName) type, so no byte of the input can become part of it.
     fn kind(&self) -> Kind;
 

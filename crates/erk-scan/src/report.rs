@@ -128,8 +128,7 @@ pub(crate) fn placeholder_len(bytes: &[u8]) -> Option<usize> {
 pub(crate) fn placeholder_spans(text: &[u8], written: impl Fn(&[u8]) -> bool) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     let mut at = 0usize;
-    while let Some(open) = text.get(at..).and_then(|rest| rest.iter().position(|&b| b == b'[')) {
-        let start = at.saturating_add(open);
+    while let Some(start) = find_open(text, at) {
         let rest = text.get(start..).unwrap_or_default();
         match placeholder_len(rest) {
             Some(len) => {
@@ -146,6 +145,21 @@ pub(crate) fn placeholder_spans(text: &[u8], written: impl Fn(&[u8]) -> bool) ->
     }
     spans
 }
+
+/// Where the first `[` at or after `at` is. Most texts have few, so it looks at [`OPEN_STEP`] bytes
+/// together, read whole with no early end: that compiles to vector code.
+fn find_open(text: &[u8], mut at: usize) -> Option<usize> {
+    while let Some(step) = text.get(at..).and_then(<[u8]>::first_chunk::<OPEN_STEP>) {
+        if step.iter().fold(0, |any, &b| any | u8::from(b == b'[')) != 0 {
+            break;
+        }
+        at = at.saturating_add(OPEN_STEP);
+    }
+    text.get(at..)?.iter().position(|&b| b == b'[').map(|open| at.saturating_add(open))
+}
+
+/// How many bytes [`find_open`] looks at together.
+const OPEN_STEP: usize = 32;
 
 fn is_kind_byte(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'
@@ -284,6 +298,18 @@ mod tests {
         assert_eq!(placeholder_spans(b"", |_| true).len(), 0);
         let found: Vec<&[u8]> = placeholder_spans(text, |kind| kind != b"x").into_iter().map(|r| &text[r]).collect();
         assert_eq!(found, [b"[ERK:y]".as_slice(), b"[ERK:z:ffffffff]"]);
+    }
+
+    #[test]
+    fn a_placeholder_is_found_wherever_it_starts() {
+        for before in 0..3 * OPEN_STEP {
+            for after in [0, 1, OPEN_STEP] {
+                let text = format!("{}[ERK:x:0123abcd]{}", "a".repeat(before), "b".repeat(after));
+                let spans = placeholder_spans(text.as_bytes(), |_| true);
+                assert_eq!((spans.len(), spans.first()), (1, Some(&(before..before + 16))), "{before} before, {after} after");
+            }
+            assert_eq!(find_open("a".repeat(before).as_bytes(), 0), None);
+        }
     }
 
     #[test]

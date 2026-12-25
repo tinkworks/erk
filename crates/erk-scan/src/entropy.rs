@@ -584,6 +584,7 @@ enum Piece {
 
 /// Bytes that end a word: blanks, quotes, brackets, `,`, `;`, `|`, `\`, and anything that is not
 /// printable ASCII.
+#[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_graphic()
         && !matches!(b, b'"' | b'\'' | b'`' | b',' | b';' | b'|' | b'\\' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>')

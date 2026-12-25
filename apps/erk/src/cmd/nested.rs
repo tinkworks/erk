@@ -44,8 +44,25 @@ pub(crate) fn next_level(text: &str) -> Option<String> {
 /// ASCII character. [`next_level`] puts a name and its value on lines of their own; a name that is
 /// readable only once it is decoded (`"pass\u0077ord":"..."`) has to be read next to its value.
 pub(crate) fn next_level_quoted(text: &str) -> Option<String> {
+    // Most strings with escapes have only `\n` and the like, so they are not decoded for this (#142).
+    if !has_unicode_escape(text.as_bytes()) {
+        return None;
+    }
     decode(text, false).filter(|level| level.ascii).map(|level| level.text)
 }
+
+/// Whether `\u` is anywhere in `bytes`, as an escape or not (`\\u`): without it none is an escape. Each
+/// byte of a piece is read with the one after it and no early end: that compiles to vector code.
+fn has_unicode_escape(bytes: &[u8]) -> bool {
+    let after = bytes.get(1..).unwrap_or_default();
+    bytes
+        .chunks(PAIRS)
+        .zip(after.chunks(PAIRS))
+        .any(|(piece, after)| piece.iter().zip(after).fold(0, |any, (&a, &b)| any | (u8::from(a == b'\\') & u8::from(b == b'u'))) != 0)
+}
+
+/// How many bytes [`has_unicode_escape`] looks at together.
+const PAIRS: usize = 256;
 
 /// A decoded text, whether an escape in it was decoded, and whether one was `\u` for ASCII.
 struct Level {
@@ -66,7 +83,9 @@ fn decode(text: &str, cut: bool) -> Option<Level> {
     let mut at = 0;
     let mut run = 0;
     // `run..at` is text copied as it is; it is flushed before anything decoded is written.
-    while let Some(&byte) = bytes.get(at) {
+    loop {
+        at = next_mark(bytes, at, cut);
+        let Some(&byte) = bytes.get(at) else { break };
         let (replacement, taken): (Option<char>, usize) = match byte {
             b'"' if cut => (Some('\n'), 1),
             b'\\' => match escape(bytes, at) {
@@ -88,6 +107,28 @@ fn decode(text: &str, cut: bool) -> Option<Level> {
     }
     out.push_str(&text[run..]);
     Some(Level { text: out, decoded, ascii })
+}
+
+/// How many bytes [`next_mark`] looks at together.
+const STEP: usize = 16;
+
+/// Where the first backslash, or quote when `cut`, at or after `at` is; the end of `bytes` for none. It
+/// looks at [`STEP`] bytes together, read whole with no early end: that compiles to vector code.
+fn next_mark(bytes: &[u8], mut at: usize, cut: bool) -> usize {
+    // A backslash twice when quotes are kept, so there is no branch on `cut` for each byte.
+    let quote = if cut { b'"' } else { b'\\' };
+    // One right after another, as in a run of backslashes.
+    if bytes.get(at).is_some_and(|&b| b == b'\\' || b == quote) {
+        return at;
+    }
+    while let Some(step) = bytes.get(at..).and_then(<[u8]>::first_chunk::<STEP>) {
+        if step.iter().fold(0, |any, &b| any | u8::from(b == b'\\') | u8::from(b == quote)) != 0 {
+            break;
+        }
+        at = at.saturating_add(STEP);
+    }
+    let rest = bytes.get(at..).unwrap_or_default();
+    at.saturating_add(rest.iter().position(|&b| b == b'\\' || b == quote).unwrap_or(rest.len()))
 }
 
 /// The character the JSON escape at `bytes[at]` (a backslash) stands for and how many bytes it
@@ -136,6 +177,38 @@ fn hex4(bytes: &[u8], at: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_quotes_are_kept_only_for_an_escape_that_hides_an_ascii_character() {
+        assert_eq!(next_level_quoted(r#""\u0075ser":"a\nb""#).as_deref(), Some("\"user\":\"a\nb\""));
+        for text in [r#""a\nb\t\"c""#, r#""\u00e9 \ud83d\ude00\n""#, r#""a\\u0077b""#] {
+            assert!(next_level(text).is_some());
+            assert_eq!(next_level_quoted(text), None, "{text}");
+        }
+    }
+
+    /// Also where the backslash is the last byte of one piece and the `u` the first of the next.
+    #[test]
+    fn issue_142_a_unicode_escape_is_seen_wherever_it_is() {
+        for before in [0, 1, PAIRS - 2, PAIRS - 1, PAIRS, 2 * PAIRS - 1] {
+            let a = "a".repeat(before);
+            assert_eq!(next_level_quoted(&format!("{a}\\u0041")), Some(format!("{a}A")), "{before} before");
+            assert!(!has_unicode_escape(format!("{a}\\nu{a}\\").as_bytes()));
+        }
+    }
+
+    /// A quote or an escape is found wherever it is in the [`STEP`] bytes read together.
+    #[test]
+    fn issue_142_an_escape_is_decoded_wherever_it_is() {
+        for before in 0..3 * STEP {
+            for after in [0, 1, STEP] {
+                let (a, b) = ("a".repeat(before), "b".repeat(after));
+                let text = format!("{a}\\u0041{b}\"{a}\\n{b}");
+                assert_eq!(next_level(&text), Some(format!("{a}A{b}\n{a}\n{b}")));
+                assert_eq!(next_level_quoted(&text), Some(format!("{a}A{b}\"{a}\n{b}")));
+            }
+        }
+    }
 
     #[test]
     fn a_text_without_an_escape_has_no_next_level() {
