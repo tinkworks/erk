@@ -22,6 +22,7 @@ PREPUSH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Steps in run order: cheapest first, so the common failure (formatting) costs seconds.
 ALL_STEPS="fmt
 script-tests unsafe repo-rules lock-rules lint-scripts deny shear clippy clippy-all-features doc
+eval
 test
 "
 QUICK_STEPS="fmt
@@ -54,6 +55,8 @@ step_cmd() {
     clippy) echo "cargo clippy --locked --all-targets --profile ci -- -D warnings" ;;
     clippy-all-features) echo "cargo clippy --locked --all-targets --all-features --profile ci -- -D warnings" ;;
     doc) echo "RUSTDOCFLAGS='-D warnings' cargo doc --locked --workspace --no-deps --all-features --profile ci" ;;
+    # It counts findings in the repository's own code and docs, so an ordinary edit can fail it.
+    eval) echo "cargo run --locked --quiet --profile ci -p erk-eval -- check" ;;
     test)
       if command -v cargo-nextest >/dev/null 2>&1; then
         echo "cargo nextest run --locked --cargo-profile ci --profile ci"
@@ -173,7 +176,9 @@ plan_steps() {
   for step in $steps; do
     if [[ "$all" == 1 ]]; then echo "$step"; continue; fi
     case "$step" in
-      test) [[ "$rust" == 1 || "$test" == 1 ]] && echo "$step" ;;
+      # CI runs both for every `rust` change: the eval reads code, the crates' and docs' markdown
+      # and the top-level docs as ordinary text (docs/evals.md).
+      eval | test) [[ "$rust" == 1 || "$test" == 1 ]] && echo "$step" ;;
       fmt | clippy | clippy-all-features | doc) [[ "$rust" == 1 ]] && echo "$step" ;;
       script-tests) [[ "$self" == 1 ]] && echo "$step" ;;
       unsafe) [[ "$rust" == 1 || "$desktop" == 1 || "$unsafe" == 1 ]] && echo "$step" ;;
