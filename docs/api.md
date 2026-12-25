@@ -48,7 +48,7 @@ Re-exported from the crate root:
     current `Limits`.
   - `scan(input: &[u8]) -> Result<Scan, ScanError>` scans the whole input.
   - `stream() -> StreamScanner<'_>` creates a streaming scan borrowing this scanner.
-  - `Scanner::STREAM_CARRY_BYTES` and the free `STREAM_CARRY_BYTES` are both 512 KiB.
+  - `Scanner::STREAM_CARRY_BYTES` and the free `STREAM_CARRY_BYTES` are both 768 KiB.
   - One scanner is one run: it draws a random digest key when built, so the same secret gets the
     same placeholder in every scan of one scanner and a different one in another scanner. Anyone
     who can scan chosen text with the same scanner and see the output can confirm a guess; build a
@@ -138,7 +138,7 @@ the matcher's sorted label order wins.
 
 `StreamScanner<'a>` borrows a `Scanner` and emits the same redacted bytes as a whole-input scan,
 using the same detectors, limits and digest key (so placeholders match byte for byte), while
-keeping at most `STREAM_CARRY_BYTES` (512 KiB) input bytes:
+keeping at most `STREAM_CARRY_BYTES` (768 KiB) input bytes:
 
 - `StreamScanner::new(&scanner)` or `scanner.stream()`.
 - `feed(&mut self, chunk: &[u8]) -> Result<Vec<u8>, ScanError>`: returns newly emitted redacted
@@ -146,7 +146,7 @@ keeping at most `STREAM_CARRY_BYTES` (512 KiB) input bytes:
   internally.
 - `finish(self) -> Result<Vec<u8>, ScanError>`: flushes the remaining bytes redacted.
 - `buffered_bytes(&self) -> usize`: input bytes held internally, never above `STREAM_CARRY_BYTES`.
-- `StreamScanner::STREAM_CARRY_BYTES`: 512 KiB.
+- `StreamScanner::STREAM_CARRY_BYTES`: 768 KiB.
 
 Concatenating every `feed` output and `finish` output equals `Scanner::scan(whole).redacted` for
 every chunk split, including secrets split across chunks. `max_input_bytes` applies to the total

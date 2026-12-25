@@ -2215,7 +2215,7 @@ fn the_shared_walk_finds_what_one_walk_per_syntax_found_in_a_mixed_text() {
 fn the_shared_walk_keeps_each_syntax_in_input_order() {
     let text = b"password=a1\nPASSWORD=b2\n{\"token\": \"c3\"}\nx token=d4\napi_key: e5\nhost=db password=f6\nPASSWORD=g7\n";
     let mut walk = Vec::new();
-    walk_assignments(text, |syntax, value| {
+    walk_assignments(text, &Anchors::of(text), |syntax, value| {
         walk.push((syntax, String::from_utf8_lossy(text.get(value).unwrap_or_default()).into_owned()));
         false
     });
@@ -2822,8 +2822,20 @@ fn adversarial_struct_bodies_and_token_commands_scan_in_linear_time() {
     // One `struct` far above many fields: each line is read back over once.
     let read = |lines: usize| {
         let text = format!("struct A {{\n{}", "token: Token,\n".repeat(lines));
-        crate::work::of(|| drop(Walk::of(text.as_bytes(), usize::MAX, |_| false)))
+        crate::work::of(|| drop(Walk::of(text.as_bytes(), &Anchors::of(text.as_bytes()), usize::MAX, |_| false)))
     };
     let (few, many) = (read(100), read(500));
     assert!(many < few.saturating_mul(6), "{few} bytes read for 100 lines, {many} for 500");
+}
+
+/// The walks skip a word without a hint, so a name with none would never be read.
+#[test]
+fn every_header_name_and_secret_key_word_holds_a_hint() {
+    let holds = |word: &[u8], hints: &[&[u8]]| hints.iter().any(|h| word.windows(h.len()).any(|w| w == *h));
+    for (name, _) in HEADERS {
+        assert!(holds(name, crate::anchors::HEADER_HINTS), "{}", String::from_utf8_lossy(name));
+    }
+    for word in SECRET_WORDS.iter().chain(SECRET_AFTER_A_WORD).chain(SECRET_SUFFIXES).chain(&[KEY_WORD]) {
+        assert!(holds(word.as_bytes(), SECRET_HINTS), "{word}");
+    }
 }

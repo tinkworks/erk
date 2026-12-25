@@ -131,7 +131,7 @@ merged finding may join two maximum detector spans across a known-secret bridge,
 merged findings at `MAX_MATCH_SPAN`: a wider merge or fixed-point widening fails closed with
 `ScanError::MergedFindingTooLarge` and no output, not a partially widened report, and the stream
 maps that to `ScanError::StreamCarryExceeded`. The Rust implementation is
-`crates/erk-scan/src/stream.rs` (`Scanner::stream`, `StreamScanner`, `STREAM_CARRY_BYTES` = 512
+`crates/erk-scan/src/stream.rs` (`Scanner::stream`, `StreamScanner`, `STREAM_CARRY_BYTES` = 768
 KiB): it keeps a 64 KiB lookbehind lead and a trailing span plus lookahead margin, scans the
 window with the whole-input fixed point and emits only at a finding boundary. Compile-time
 assertions in `stream.rs` keep `MAX_DETECTOR_SPAN <= MAX_MATCH_SPAN <= WINDOW_TRAIL_BYTES <=

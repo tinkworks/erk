@@ -33,6 +33,7 @@
 
 use std::ops::Range;
 
+use crate::anchors::{Anchors, Class, SECRET_HINTS};
 use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
@@ -163,6 +164,24 @@ fn next_token(input: &[u8], from: usize) -> Option<usize> {
             return Some(start);
         }
         at = skip(input, start, is_key_byte);
+    }
+}
+
+/// The first word starting at or after `at` (a word that `at` is inside of is none) that holds a literal
+/// of `class`, start and end: what [`next_token`] and [`skip`] come to once they skip the others.
+fn next_hinted(input: &[u8], anchors: &Anchors, mut at: usize, class: Class) -> Option<(usize, usize)> {
+    loop {
+        // A hint is all key bytes, so it is inside one word.
+        let hint = anchors.next(input, at, class)?;
+        let mut start = hint;
+        while start > at && before(input, start).is_some_and(is_key_byte) {
+            start = start.saturating_sub(1);
+        }
+        let end = skip(input, hint, is_key_byte);
+        if start > at || !before(input, start).is_some_and(is_key_byte) {
+            return Some((start, end));
+        }
+        at = end;
     }
 }
 
@@ -451,7 +470,7 @@ fn words(key: &[u8]) -> Vec<String> {
 
 /// A cheap first filter: `key` has a secret word somewhere in it, in any case.
 fn mentions_secret(key: &[u8]) -> bool {
-    [b"pass".as_slice(), b"pwd", b"secret", b"token", b"key"].iter().any(|n| key.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
+    SECRET_HINTS.iter().any(|n| key.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n)))
 }
 
 /// The length of the shortest key whose value is a secret: one of the ways [`key_info`] reads one.
@@ -594,10 +613,11 @@ fn assignments(input: &[u8], want: Syntax, hits: &mut Hits) {
     let pass = hits.pass();
     let local;
     let erk = |range: &Range<usize>| hits.only_placeholders(input, range.clone());
-    let walk = match pass.assignments.get_or_init(|| Walk::of(input, need, erk)) {
+    let of = || pass.anchored(input, |anchors| Walk::of(input, anchors, need, erk));
+    let walk = match pass.assignments.get_or_init(of) {
         shared if shared.serves(input, need) => shared,
         _ => {
-            local = Walk::of(input, need, erk);
+            local = of();
             &local
         }
     };
@@ -629,7 +649,7 @@ impl Walk {
     /// Walks `input`, keeping at most `most` values per syntax: a detector whose sink takes at most
     /// `most` pushes has overflowed by then, and stops. A value that is only placeholders the scan
     /// could have written (`erk`) holds no secret and is not kept.
-    fn of(input: &[u8], most: usize, erk: impl Fn(&Range<usize>) -> bool) -> Self {
+    fn of(input: &[u8], anchors: &Anchors, most: usize, erk: impl Fn(&Range<usize>) -> bool) -> Self {
         let mut walk = Self {
             text: (input.as_ptr() as usize, input.len()),
             most,
@@ -639,7 +659,7 @@ impl Walk {
             env: Vec::new(),
             generic: Vec::new(),
         };
-        walk_assignments(input, |syntax, value| {
+        walk_assignments(input, anchors, |syntax, value| {
             let most = walk.most;
             let values = walk.values_mut(syntax);
             if values.len() < most && !erk(&value) {
@@ -682,13 +702,12 @@ impl Walk {
 }
 
 /// Calls `found` with the syntax and value of each assignment of a secret-like key, in input order,
-/// until it returns true.
-fn walk_assignments(input: &[u8], mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
+/// until it returns true. Only words with one of [`SECRET_HINTS`] are read.
+fn walk_assignments(input: &[u8], anchors: &Anchors, mut found: impl FnMut(Syntax, Range<usize>) -> bool) {
     let mut lines = Lines::default();
     let mut at = 0;
     while at < input.len() {
-        let Some(token) = next_token(input, at) else { return };
-        let end = skip(input, token, is_key_byte);
+        let Some((token, end)) = next_hinted(input, anchors, at, Class::SECRET) else { return };
         at = end;
         let start = after_escape(input, token, end);
         let Some(key) = input.get(start..end).and_then(key_info) else { continue };
@@ -1774,10 +1793,10 @@ fn is_scheme_byte(b: u8) -> bool {
 /// `@` after it is no password; with one (`https://host:8443/@me`) the digits may be a password
 /// and are redacted. A URL with a user and no password is no hit.
 fn urls(input: &[u8], db: bool, hits: &mut Hits) {
+    let pass = hits.pass();
     let mut at = 0;
     while !hits.overflowed() {
-        let Some(offset) = input.get(at..).and_then(|rest| rest.windows(3).position(|w| w == b"://")) else { return };
-        let sep = at.saturating_add(offset);
+        let Some(sep) = pass.anchored(input, |anchors| anchors.next(input, at, Class::URL)) else { return };
         let authority = sep.saturating_add(3);
         at = authority;
         let mut scheme_start = sep;
@@ -1908,10 +1927,13 @@ const AUTH_SCHEMES: &[&[u8]] = &[
 /// Pushes what is secret in each header of family `which`: by [`line_headers`], and what only
 /// [`quoted_headers`] reads. Neither skips what the other found: overlapping hits become one finding.
 fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
-    if let Some(first) = line_headers(input, which, hits) {
-        hits.read_again();
-        quoted_headers(input, first, which, hits);
-    }
+    let pass = hits.pass();
+    pass.anchored(input, |anchors| {
+        if let Some(first) = line_headers(input, anchors, which, hits) {
+            hits.read_again();
+            quoted_headers(input, anchors, first, which, hits);
+        }
+    });
 }
 
 /// Pushes the credentials of each header of family `which`. A header value is the rest of its line
@@ -1920,12 +1942,11 @@ fn headers(input: &[u8], which: HeaderKind, hits: &mut Hits) {
 /// inside of its quotes. After a name in quotes, the brackets and commas of JSON at the ends of a hit are
 /// left out of it ([`without_json`]), and nothing else is. Gives where the first name of a header of any
 /// family is.
-fn line_headers(input: &[u8], which: HeaderKind, hits: &mut Hits) -> Option<usize> {
+fn line_headers(input: &[u8], anchors: &Anchors, which: HeaderKind, hits: &mut Hits) -> Option<usize> {
     let mut at = 0;
     let mut first = None;
     while at < input.len() && !hits.overflowed() {
-        let Some(token) = next_token(input, at) else { break };
-        let end = skip(input, token, is_key_byte);
+        let Some((token, end)) = next_hinted(input, anchors, at, Class::HEADER) else { break };
         at = end;
         let start = after_escape(input, token, end);
         let name = input.get(start..end).unwrap_or_default();
@@ -1971,13 +1992,12 @@ fn line_headers(input: &[u8], which: HeaderKind, hits: &mut Hits) -> Option<usiz
 /// string (`\"Authorization\": \"Bearer …\"`): also `"Authorization": ["Bearer …"]` and
 /// `{"name": "Authorization", "value": "Bearer …"}`. It goes on in each value, so it also reads a header
 /// that [`line_headers`] took for a part of the one before it in the line. No header's name is before `first`.
-fn quoted_headers(input: &[u8], first: usize, which: HeaderKind, hits: &mut Hits) {
+fn quoted_headers(input: &[u8], anchors: &Anchors, first: usize, which: HeaderKind, hits: &mut Hits) {
     let mut at = first;
     // How far the strings under cookie headers are read, by the quotes of the header's name.
     let mut read: std::collections::BTreeMap<(Quote, Option<u8>), usize> = std::collections::BTreeMap::new();
     while at < input.len() && !hits.overflowed() {
-        let Some(token) = next_token(input, at) else { return };
-        let end = skip(input, token, is_key_byte);
+        let Some((token, end)) = next_hinted(input, anchors, at, Class::HEADER) else { return };
         at = end;
         let start = after_escape(input, token, end);
         if !before(input, start).is_some_and(|b| QUOTES.contains(&b)) || input.get(start..end).and_then(header_kind) != Some(which) {
