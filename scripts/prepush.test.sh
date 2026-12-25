@@ -69,24 +69,24 @@ EOF
 chmod +x "$fake_verdict"
 export CI_VERDICT="$fake_verdict"
 
-# Prose plans nothing, or the tests when a test reads the file.
+# Prose plans nothing, or the eval and the tests when they read the file.
 expect_plan "" normal ""
 # repo-rules reads any file, so a change to prose still plans it.
 expect_plan "repo-rules" normal docs/logo.svg
 expect_plan "repo-rules" normal docs/guide.svg changelog.d/x.fixed.md
-expect_plan "repo-rules test" normal README.md
-expect_plan "repo-rules test" normal docs/benchmarks.md
-expect_plan "repo-rules test" normal .github/workflows/release.yml
-expect_plan "repo-rules test" normal CONTRIBUTING.md
+expect_plan "repo-rules eval test" normal README.md
+expect_plan "repo-rules eval test" normal docs/benchmarks.md
+expect_plan "repo-rules eval test" normal .github/workflows/release.yml
+expect_plan "repo-rules eval test" normal CONTRIBUTING.md
 
 # A Rust change outside the DTO crates: fmt, both clippy passes, tests; no deny, types, web.
-expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal crates/erk-attest/src/lib.rs
-expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc test" normal apps/erk/src/cmd/inspect.rs
+expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc eval test" normal crates/erk-attest/src/lib.rs
+expect_plan "fmt unsafe repo-rules shear clippy clippy-all-features doc eval test" normal apps/erk/src/cmd/inspect.rs
 
 
 # Dependency changes add the dependency policy.
-expect_plan "fmt unsafe repo-rules lock-rules deny shear clippy clippy-all-features doc test" normal crates/erk-attest/Cargo.toml
-expect_plan "repo-rules lock-rules deny shear test" normal deny.toml
+expect_plan "fmt unsafe repo-rules lock-rules deny shear clippy clippy-all-features doc eval test" normal crates/erk-attest/Cargo.toml
+expect_plan "repo-rules lock-rules deny shear eval test" normal deny.toml
 
 # Web and desktop only run their own steps.
 
@@ -146,6 +146,16 @@ only_ci="$(comm -23 <(echo "$ci_names") <(echo "$own_names") | tr '\n' ' ')"
 only_us="$(comm -13 <(echo "$ci_names") <(echo "$own_names") | tr '\n' ' ')"
 [[ -z "$only_ci" ]] || fail "the static job runs [${only_ci% }], which prepush.sh doesn't: add a step (ALL_STEPS, static_checks) or list it in CI_ONLY_STATIC with a reason"
 [[ -z "$only_us" ]] || fail "prepush.sh runs [${only_us% }] as part of static, which the job doesn't: fix static_checks or CI_ONLY_STATIC"
+
+# Every cargo command of the `lint` job is a step's, so the gate can't pass what that job fails (#144).
+lint_cmds="$(awk '/^  lint:/ { in_job = 1; next } in_job && /^  [a-z]/ { exit } in_job { print }' "$workflow" |
+  sed -n 's/^ *run: scripts\/ci\/ci-setup\.sh recover -- \(cargo .*\)$/\1/p')"
+grep -q ' -p erk-eval -- check$' <<<"$lint_cmds" || fail "found no eval in the lint job of $workflow: $lint_cmds"
+# A step sets RUSTDOCFLAGS on its command line, the job in `env:`.
+own_cmds="$(for step in $ALL_STEPS; do step_cmd "$step"; done | sed "s/^RUSTDOCFLAGS='[^']*' //")"
+while IFS= read -r cmd; do
+  grep -qxF -e "$cmd" <<<"$own_cmds" || fail "the lint job runs [$cmd], which no step of prepush.sh does"
+done <<<"$lint_cmds"
 
 # Timing formatting.
 [[ "$(fmt_ms 0)" == "0.0s" ]] || fail "fmt_ms 0: $(fmt_ms 0)"
