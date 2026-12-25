@@ -20,7 +20,6 @@
 mod report;
 
 use std::ops::Range;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use erk_scan::{Scan, Scanner};
@@ -62,7 +61,7 @@ struct Options {
     mib: usize,
     rounds: usize,
     chunk: usize,
-    report: Option<PathBuf>,
+    report: Option<std::path::PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -86,7 +85,7 @@ fn parse_args() -> Result<Options, String> {
                     _ => options.chunk = number,
                 }
             }
-            "--report" => options.report = Some(PathBuf::from(value)),
+            "--report" => options.report = Some(value.into()),
             other => return Err(format!("unknown flag {other}")),
         }
     }
