@@ -246,6 +246,29 @@ fn a_text_too_short_for_every_detector_is_not_read_and_still_meets_the_limit() {
     assert!(limited.scan(b"x").is_err());
 }
 
+/// Finds nothing, and counts how often it is asked for its kind.
+struct AskedKind(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Detector for AskedKind {
+    fn kind(&self) -> Kind {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Kind::of::<Every>()
+    }
+
+    fn detect(&self, _: &[u8], _: &mut Hits) {}
+}
+
+/// A transcript is scanned string by string, so what a scan does before it reads the text counts.
+#[test]
+fn issue_142_a_scan_of_clean_text_does_not_ask_for_the_kinds_again() {
+    let asked = std::sync::Arc::default();
+    let scanner = Scanner::new(vec![Box::new(AskedKind(std::sync::Arc::clone(&asked)))]);
+    for _ in 0..10 {
+        assert!(scanner.scan(b"clean [ERK:every:0123abcd]").expect("scans").report.is_empty());
+    }
+    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
 /// Only what lies wholly inside a hit of the first reading is a repeat: a hit that runs on past one is
 /// kept, or the end of a secret would stay in the output.
 #[test]

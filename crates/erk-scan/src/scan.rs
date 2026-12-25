@@ -47,6 +47,8 @@ pub struct Scan {
 pub struct Scanner {
     /// Each detector with its [`Detector::shortest_text`], asked for once.
     detectors: Vec<(usize, Box<dyn Detector>)>,
+    /// The name of each detector's kind, sorted once here and not for each text.
+    kinds: Vec<&'static [u8]>,
     limits: Limits,
     key: DigestKey,
     /// The least [`Detector::shortest_text`] of the detectors: a shorter text has no hit.
@@ -68,7 +70,9 @@ impl Scanner {
     pub fn new(detectors: Vec<Box<dyn Detector>>) -> Self {
         let detectors: Vec<_> = detectors.into_iter().map(|detector| (detector.shortest_text(), detector)).collect();
         let shortest = detectors.iter().map(|(shortest, _)| *shortest).min().unwrap_or(0);
-        Self { detectors, limits: Limits::default(), key: DigestKey::random(), shortest, builtin_defaults: false }
+        let mut kinds: Vec<&'static [u8]> = detectors.iter().map(|(_, detector)| detector.kind().name().as_bytes()).collect();
+        kinds.sort_unstable();
+        Self { detectors, kinds, limits: Limits::default(), key: DigestKey::random(), shortest, builtin_defaults: false }
     }
 
     /// The [`builtin`] detectors under the default [`Limits`] with `classifier` attached to the
@@ -169,9 +173,7 @@ impl Scanner {
     /// fits in its kind. The hits are ranges of `text`, widened to whole characters and to whole
     /// opaque placeholders.
     fn detect(&self, text: &[u8], field: Option<Field>, earlier: usize) -> Result<Vec<Hit>, ScanError> {
-        let mut kinds: Vec<&[u8]> = self.detectors.iter().map(|(_, d)| d.kind().name().as_bytes()).collect();
-        kinds.sort_unstable();
-        let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| kinds.binary_search(&kind).is_ok()).into();
+        let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| self.kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
         let pass = std::sync::Arc::new(crate::detect::Pass::of_field(field));
@@ -179,19 +181,25 @@ impl Scanner {
         for (_, detector) in self.detectors.iter().filter(|(shortest, _)| field.is_some() || text.len() >= *shortest) {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.
             let taken = earlier.saturating_add(hits.len());
-            let mut sink = Hits::after(self.limits.max_hits.saturating_sub(taken), self.limits.max_hits, std::mem::take(&mut covered))
-                .with_opaque(opaque.clone())
-                .in_pass(pass.clone());
+            let mut sink = Hits::sharing(
+                self.limits.max_hits.saturating_sub(taken),
+                self.limits.max_hits,
+                std::mem::take(&mut covered),
+                opaque.clone(),
+                pass.clone(),
+            );
             detector.detect(text, &mut sink);
             if sink.overflowed() {
                 return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
             }
-            let kind = detector.kind();
             let parts = sink.into_parts();
             let (ranges, labels, before) = (parts.ranges, parts.labels, parts.covered);
             // The outermost hits so far: a later hit inside one of them takes no slot of the limit.
             covered = before;
-            let added = !ranges.is_empty();
+            if ranges.is_empty() {
+                continue;
+            }
+            let kind = detector.kind();
             for (range, label) in ranges.into_iter().zip(labels) {
                 if range.start >= range.end || range.end > text.len() {
                     return Err(ScanError::InvalidHit { kind, range, input_len: text.len() });
@@ -200,9 +208,7 @@ impl Scanner {
                 covered.push(range.clone());
                 hits.push(Hit { kind, range, label });
             }
-            if added {
-                covered = outermost(covered);
-            }
+            covered = outermost(covered);
         }
         Ok(hits)
     }
