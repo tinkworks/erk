@@ -134,6 +134,13 @@ scripts/ci/repo-rules.sh origin/main   # repo-rules.toml
 
 After any change: `cargo c && cargo lint && cargo t`. Before pushing: `scripts/prepush.sh`.
 
+When Rust changed, a quicker check (`cargo install one-unit --version 0.2.0 --locked`): clippy on the
+changed crates and the crates that use them, tests of the changed ones only (no quicker for `erk-scan`,
+whose tests are the slow ones):
+`one-unit affected origin/main --ignore docs --ignore CHANGELOG.md --ignore changelog.d`.
+Exit 125 is "can't tell", never "passed". Tests read some of `docs/`: if it changed too, run `cargo t`.
+Main is red: `one-unit test <crate>::<target> <test> --range <green>..<red>` finds the commit.
+
 ## Unsafe boundaries
 
 The only crates allowed to use `unsafe` are the `allow` entries of the rule `unsafe` in
