@@ -7,7 +7,8 @@
 //! name gives away is found as in the JSON text. Text a string holds as JSON (a tool's result, say) is
 //! escaped once more for each level it is nested at, so the levels below each string are decoded and
 //! scanned too, to [`nested::MAX_DEPTH`] levels ([`scan_text`]): a hit only there redacts the whole
-//! string, and a string still escaped below the last level fails its line. A redacted object key that
+//! string, and a string still escaped below the last level fails its line, as does the one that takes the
+//! run over the bytes it may decode ([`nested::max_decoded`]). A redacted object key that
 //! collides with another key gets a numeric suffix (`#2`, `#3`) so no field is dropped. Arrays and
 //! objects keep their structure; so do booleans, nulls and numbers, except that a number which is a
 //! secret by its field's name becomes its placeholder, a string. A line with a hit is re-serialized as
@@ -25,6 +26,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -54,6 +56,30 @@ pub(crate) struct Outcome {
     pub(crate) source: Option<String>,
 }
 
+/// What every string of a run is judged with: the scanner, and how many bytes may still be decoded from
+/// the strings ([`nested::max_decoded`]).
+struct Judge<'a> {
+    scanner: &'a Scanner,
+    max_decoded: usize,
+    left: Cell<usize>,
+}
+
+impl<'a> Judge<'a> {
+    fn new(scanner: &'a Scanner, max_decoded: usize) -> Self {
+        Self { scanner, max_decoded, left: Cell::new(max_decoded) }
+    }
+
+    /// Takes a decoded level off what is left, or fails when it is longer than that.
+    fn take(&self, level: &str) -> Result<(), String> {
+        super::work::add(level.len());
+        let left = self.left.get().checked_sub(level.len()).ok_or_else(|| {
+            format!("the escaped text in the strings up to here decodes to more than {} bytes, too much to be scanned", self.max_decoded)
+        })?;
+        self.left.set(left);
+        Ok(())
+    }
+}
+
 /// Reads JSON Lines from `file` (or stdin), scans every line and returns the redacted transcript
 /// and its hits. Fails closed on any read, store, parse, UTF-8 or scan error, before any output.
 pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome, String> {
@@ -64,6 +90,7 @@ pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<O
     if input.len() > limit {
         return Err(format!("erk: {source_label}: input is {} bytes, over the scan limit of {limit} bytes", input.len()));
     }
+    let judge = Judge::new(&scanner, nested::max_decoded(input.len()));
     let mut redacted = Vec::with_capacity(input.len());
     let mut hits = Vec::new();
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
@@ -75,7 +102,7 @@ pub(crate) fn process(file: Option<&Path>, state_dir: Option<&Path>) -> Result<O
         let text = std::str::from_utf8(content).map_err(|_| format!("erk: {source_label}: line {line}: invalid UTF-8"))?;
         let value: Value = serde_json::from_str(text).map_err(|_| format!("erk: {source_label}: line {line}: invalid JSON"))?;
         let before = hits.len();
-        let result = process_value(&value, Field::NONE, &scanner, line, &FieldPath::Root, &mut hits)
+        let result = process_value(&value, Field::NONE, &judge, line, &FieldPath::Root, &mut hits)
             .map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
         if hits.len() == before {
             redacted.extend_from_slice(chunk);
@@ -119,21 +146,21 @@ struct OwnedFinding {
 /// holds an escape at the last level cannot be judged and fails its line, as an invalid one does.
 /// `field` is what the string's own name says about it; a string that is a secret by its name is
 /// replaced whole, with nothing below it left to judge.
-fn scan_text(text: &str, field: Field, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>), String> {
-    let (redacted, mut findings) = scan_level(text, field, scanner)?;
+fn scan_text(text: &str, field: Field, judge: &Judge) -> Result<(String, Vec<OwnedFinding>), String> {
+    let (redacted, mut findings) = scan_level(text, field, judge.scanner)?;
     if field != Field::NONE
         && let [only] = findings.as_slice()
         && only.placeholder == redacted
     {
         return Ok((redacted, findings));
     }
-    let below = scan_below(text, scanner)?;
+    let below = scan_below(text, judge)?;
     let mut seen: HashSet<String> = findings.iter().map(|finding| finding.placeholder.clone()).collect();
     let mut whole = below.iter().any(|finding| !seen.contains(&finding.placeholder));
     // A hit that covers a part of an escape changes how the text after it decodes, so a copy of a secret
     // found below may no longer be recognized in the redacted string.
     whole |= !below.is_empty() && findings.iter().any(|finding| finding.escaped);
-    let below_redacted = if findings.is_empty() { Vec::new() } else { scan_below(&redacted, scanner)? };
+    let below_redacted = if findings.is_empty() { Vec::new() } else { scan_below(&redacted, judge)? };
     whole |= !below_redacted.is_empty();
     if !whole {
         return Ok((redacted, findings));
@@ -153,19 +180,25 @@ fn scan_text(text: &str, field: Field, scanner: &Scanner) -> Result<(String, Vec
     Ok((placeholders.join(" "), findings))
 }
 
-/// The findings of every level below `text`, each decoded from the one above as it is. Fails when
-/// the last level still holds an escape: what it would decode to is not scanned.
-fn scan_below(text: &str, scanner: &Scanner) -> Result<Vec<OwnedFinding>, String> {
+/// The findings of every level below `text`, each decoded from the one above as it is, and one for each
+/// placeholder: a secret is often found again at the next level. Fails when the last level still holds an
+/// escape, or the run has decoded all it may: what is left is not scanned.
+fn scan_below(text: &str, judge: &Judge) -> Result<Vec<OwnedFinding>, String> {
     let mut found = Vec::new();
+    let mut seen = HashSet::new();
+    let mut scan = |level: &str| {
+        judge.take(level)?;
+        let findings = scan_level(level, Field::NONE, judge.scanner)?.1;
+        found.extend(findings.into_iter().filter(|finding| seen.insert(finding.placeholder.clone())));
+        Ok::<_, String>(())
+    };
     let mut level = Cow::Borrowed(text);
     for _ in 0..nested::MAX_DEPTH {
         if let Some(quoted) = nested::next_level_quoted(&level) {
-            super::work::add(quoted.len());
-            found.extend(scan_level(&quoted, Field::NONE, scanner)?.1);
+            scan(&quoted)?;
         }
         let Some(next) = nested::next_level(&level) else { return Ok(found) };
-        super::work::add(next.len());
-        found.extend(scan_level(&next, Field::NONE, scanner)?.1);
+        scan(&next)?;
         level = Cow::Owned(next);
     }
     if nested::next_level(&level).is_some() {
@@ -261,15 +294,15 @@ fn record_findings(
 fn process_value(
     value: &Value,
     field: Field,
-    scanner: &Scanner,
+    judge: &Judge,
     line: usize,
     path: &FieldPath<'_>,
     hits: &mut Vec<Hit>,
 ) -> Result<Value, String> {
     let mut scan = |text: &str| {
-        let (redacted, findings) = scan_text(text, field, scanner)?;
+        let (redacted, findings) = scan_text(text, field, judge)?;
         let found = !findings.is_empty();
-        record_findings(findings, line, path, scanner.limits().max_hits, hits)?;
+        record_findings(findings, line, path, judge.scanner.limits().max_hits, hits)?;
         Ok::<_, String>((redacted, found))
     };
     Ok(match value {
@@ -281,11 +314,11 @@ fn process_value(
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                out.push(process_value(item, field.element(), scanner, line, &FieldPath::Index(path, index), hits)?);
+                out.push(process_value(item, field.element(), judge, line, &FieldPath::Index(path, index), hits)?);
             }
             Value::Array(out)
         }
-        Value::Object(map) => Value::Object(process_object(map, field, scanner, line, path, hits)?),
+        Value::Object(map) => Value::Object(process_object(map, field, judge, line, path, hits)?),
         other => other.clone(),
     })
 }
@@ -293,19 +326,19 @@ fn process_value(
 fn process_object(
     map: &Map<String, Value>,
     parent: Field,
-    scanner: &Scanner,
+    judge: &Judge,
     line: usize,
     path: &FieldPath<'_>,
     hits: &mut Vec<Hit>,
 ) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (key, value) in map {
-        let (redacted_key, key_findings) = scan_text(key, Field::NONE, scanner)?;
+        let (redacted_key, key_findings) = scan_text(key, Field::NONE, judge)?;
         let unique = unique_key(&out, redacted_key);
         let field = parent.member(key, |member| map.get(member).and_then(Value::as_str));
         let below = FieldPath::Key(path, &unique);
-        record_findings(key_findings, line, &below, scanner.limits().max_hits, hits)?;
-        let redacted_value = process_value(value, field, scanner, line, &below, hits)?;
+        record_findings(key_findings, line, &below, judge.scanner.limits().max_hits, hits)?;
+        let redacted_value = process_value(value, field, judge, line, &below, hits)?;
         out.insert(unique, redacted_value);
     }
     Ok(out)
@@ -368,6 +401,16 @@ pub(crate) fn json_summary(source: Option<&str>, hits: &[Hit], scanner: &Scanner
 mod tests {
     use super::*;
 
+    /// With what a run on a short input may decode.
+    fn judge(scanner: &Scanner) -> Judge<'_> {
+        Judge::new(scanner, nested::max_decoded(0))
+    }
+
+    /// Text with `levels` levels below it, the last a line break, at 5 bytes a level: `\u005cu005c...n`.
+    fn chain(levels: usize) -> String {
+        format!("\\{}n", "u005c".repeat(levels.saturating_sub(1)))
+    }
+
     #[test]
     fn paths_join_keys_with_dots_and_indexes_with_brackets() {
         let message = FieldPath::Key(&FieldPath::Root, "message");
@@ -403,7 +446,8 @@ mod tests {
             map.insert(key.clone(), Value::Array(items));
             let mut hits = Vec::new();
             let (_, written) = super::super::work::of(|| {
-                process_value(&Value::Object(map), Field::NONE, &Scanner::default(), 1, &FieldPath::Root, &mut hits).expect("process")
+                process_value(&Value::Object(map), Field::NONE, &judge(&Scanner::default()), 1, &FieldPath::Root, &mut hits)
+                    .expect("process")
             });
             let want: Vec<String> = (200..200 + secrets).map(|index| format!("{key}[{index}]")).collect();
             assert_eq!(hits.iter().map(|hit| hit.field.as_str().to_owned()).collect::<Vec<_>>(), want);
@@ -418,7 +462,7 @@ mod tests {
         map.insert("k".repeat(key_len), Value::Array(vec![Value::String(pat); count]));
         let scanner = Scanner::default().with_limits(erk_scan::Limits { max_hits, ..erk_scan::Limits::default() });
         let mut hits = Vec::new();
-        (process_value(&Value::Object(map), Field::NONE, &scanner, 1, &FieldPath::Root, &mut hits), hits)
+        (process_value(&Value::Object(map), Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut hits), hits)
     }
 
     #[test]
@@ -494,10 +538,10 @@ mod tests {
         let scanner = Scanner::default();
         for case in 0..=2 {
             let (kind, _, text) = planted(case);
-            let (_, at_depth_0) = scan_text(&text, Field::NONE, &scanner).expect("scan depth 0");
+            let (_, at_depth_0) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan depth 0");
             let held = serde_json::to_string(&serde_json::json!({"output": text})).expect("encode").replace('a', "\\u0061");
             assert!(scan_level(&held, Field::NONE, &scanner).expect("scan").1.is_empty(), "{kind}: missed at the top, as in #135");
-            let (redacted, findings) = scan_text(&held, Field::NONE, &scanner).expect("scan");
+            let (redacted, findings) = scan_text(&held, Field::NONE, &judge(&scanner)).expect("scan");
             assert_eq!(
                 findings.iter().map(|f| (f.kind.to_string(), f.placeholder.clone())).collect::<Vec<_>>(),
                 [(kind.to_owned(), at_depth_0[0].placeholder.clone())]
@@ -525,7 +569,7 @@ mod tests {
             let mut map = Map::new();
             map.insert("content".to_owned(), Value::String(nested.clone()));
             let mut hits = Vec::new();
-            let out = process_value(&Value::Object(map), Field::NONE, &scanner, 1, &FieldPath::Root, &mut hits).expect("process");
+            let out = process_value(&Value::Object(map), Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut hits).expect("process");
             let found: Vec<_> = hits.iter().map(|hit| hit.field.as_str().to_owned()).collect();
             prop_assert!(
                 !found.is_empty() && found.iter().all(|field| field == "content"),
@@ -537,7 +581,7 @@ mod tests {
                 prop_assert!(!level.contains(&secret[..8]), "{kind} at depth {depth}, clipped {clip}, unicode {unicode}: {level}");
             }
             let mut again = Vec::new();
-            process_value(&out, Field::NONE, &scanner, 1, &FieldPath::Root, &mut again).expect("again");
+            process_value(&out, Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut again).expect("again");
             prop_assert_eq!(again.len(), 0, "redacting the redacted line finds nothing");
         })
         .cover("depth 1", 20.0)
@@ -556,7 +600,7 @@ mod tests {
         let plain = format!("password = \"{made_up}\"\n");
         let held = serde_json::json!({ (plain.as_str()): 1 }).to_string();
         let text = format!("{}\n{plain}", serde_json::json!({ "output": held }));
-        let (redacted, findings) = scan_text(&text, Field::NONE, &scanner).expect("scan");
+        let (redacted, findings) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan");
         assert!(!findings.is_empty());
         assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{redacted}");
     }
@@ -569,7 +613,7 @@ mod tests {
         for (name, escaped) in [("password", "pass\\u0077ord"), ("DB_PASSWORD", "DB\\u005fPASSWORD"), ("X-Api-Key", "X-Api\\u002dKey")] {
             let mut text = serde_json::json!({ (name): made_up }).to_string().replace(name, escaped);
             for depth in 1..=3 {
-                let (redacted, findings) = scan_text(&text, Field::NONE, &scanner).expect("scan");
+                let (redacted, findings) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan");
                 assert_eq!(findings.len(), 1, "{name} at depth {depth}");
                 assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{name} at depth {depth}");
                 text = serde_json::json!({ "output": text }).to_string();
@@ -577,41 +621,100 @@ mod tests {
         }
     }
 
+    /// JSON nested 4 to 12 deep is scanned and its secret found, not refused (#141).
+    #[test]
+    fn issue_141_a_secret_nested_10_deep_is_found() {
+        let scanner = Scanner::default();
+        for (case, depth) in [(0, 4), (1, 5), (2, 7), (0, 10), (1, 10), (2, 10), (1, 12)] {
+            let (kind, secret, text) = planted(case);
+            let nested = nest(&text, depth, true);
+            assert!(levels(&nested).len() > depth, "{kind}: {depth} levels");
+            let (redacted, findings) = scan_text(&nested, Field::NONE, &judge(&scanner)).expect("judged");
+            assert!(findings.iter().any(|finding| finding.kind.to_string() == kind), "{kind} at depth {depth}");
+            assert!(levels(&redacted).iter().all(|level| !level.contains(&secret[..8])), "{kind} at depth {depth}");
+        }
+        let clean = nest("nothing here\n", 10, true);
+        assert!(scan_text(&clean, Field::NONE, &judge(&scanner)).expect("judged").1.is_empty());
+    }
+
     /// Text escaped once more than the levels scanned is not passed as clean: its line fails.
     #[test]
     fn issue_135_a_string_escaped_too_deep_fails_its_line() {
         let scanner = Scanner::default();
-        let quoted =
-            |times: usize| (0..times).fold("a line\nand the next\n".to_owned(), |text, _| serde_json::to_string(&text).expect("encode"));
-        let deepest = quoted(nested::MAX_DEPTH);
+        let deepest = chain(nested::MAX_DEPTH);
         assert_eq!(levels(&deepest).len(), nested::MAX_DEPTH + 1);
-        assert!(scan_text(&deepest, Field::NONE, &scanner).expect("judged").1.is_empty());
-        let too_deep = quoted(nested::MAX_DEPTH + 1);
-        let err = scan_text(&too_deep, Field::NONE, &scanner).map(|_| ()).expect_err("too deep");
-        assert_eq!(err, "a string holds text escaped more than 4 times over, too deep to be scanned");
+        assert!(scan_text(&deepest, Field::NONE, &judge(&scanner)).expect("judged").1.is_empty());
+        let too_deep = chain(nested::MAX_DEPTH + 1);
+        let err = scan_text(&too_deep, Field::NONE, &judge(&scanner)).map(|_| ()).expect_err("too deep");
+        assert_eq!(err, "a string holds text escaped more than 24 times over, too deep to be scanned");
         let mut map = Map::new();
         map.insert("text".to_owned(), Value::String(too_deep));
-        assert!(process_value(&Value::Object(map), Field::NONE, &scanner, 1, &FieldPath::Root, &mut Vec::new()).is_err());
+        assert!(process_value(&Value::Object(map), Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut Vec::new()).is_err());
     }
 
-    /// A megabyte of backslashes, quotes or escapes costs at most [`nested::MAX_DEPTH`] times its
-    /// length in decoded levels, and fails or passes as a whole.
+    /// The strings of a run share what it may decode: the one that goes over it fails, though it would
+    /// be judged alone (#141).
+    #[test]
+    fn issue_141_the_strings_of_a_run_share_the_bytes_it_may_decode() {
+        let scanner = Scanner::default();
+        let text = r"one\ntwo".to_owned();
+        let decoded = levels(&text)[1..].iter().map(String::len).sum::<usize>();
+        let value = Value::Array(vec![Value::String(text); 3]);
+        let run = |max_decoded| {
+            let judge = Judge::new(&scanner, max_decoded);
+            process_value(&value, Field::NONE, &judge, 1, &FieldPath::Root, &mut Vec::new()).map(|_| judge.left.get())
+        };
+        assert_eq!(run(3 * decoded), Ok(0));
+        assert_eq!(
+            run(3 * decoded - 1),
+            Err(format!(
+                "the escaped text in the strings up to here decodes to more than {} bytes, too much to be scanned",
+                3 * decoded - 1
+            ))
+        );
+    }
+
+    /// A megabyte of backslashes, quotes or escapes is judged as a whole, and costs a few times its length
+    /// in decoded levels: each level of backslashes is half the one above.
     #[test]
     fn issue_135_a_hostile_string_costs_in_proportion_to_its_length() {
         let scanner = Scanner::default();
         let mib = 1 << 20;
-        for (text, judged) in [
-            ("\\".repeat(mib), false),
-            ("\"".repeat(mib), true),
-            ("\\\"".repeat(mib / 2), true),
-            ("\\\\\\\"".repeat(mib / 4), true),
-            ("\\u0041".repeat(mib / 6), true),
-            (format!("{}x", "\\".repeat(mib - 1)), false),
+        for text in [
+            "\\".repeat(mib),
+            "\"".repeat(mib),
+            "\\\"".repeat(mib / 2),
+            "\\\\\\\"".repeat(mib / 4),
+            "\\u0041".repeat(mib / 6),
+            format!("{}x", "\\".repeat(mib - 1)),
         ] {
-            let (result, decoded) = super::super::work::of(|| scan_text(&text, Field::NONE, &scanner).map(|(_, findings)| findings.len()));
-            assert!(decoded <= 2 * nested::MAX_DEPTH * text.len(), "{decoded} bytes decoded for {}", text.len());
-            assert_eq!(result.is_ok(), judged, "{:?}", result.map_err(|_| ()));
+            let (result, decoded) =
+                super::super::work::of(|| scan_text(&text, Field::NONE, &judge(&scanner)).map(|(_, findings)| findings.len()));
+            assert!(decoded <= 2 * text.len(), "{decoded} bytes decoded for {}", text.len());
+            assert!(result.is_ok(), "{:?}", result.map_err(|_| ()));
         }
+    }
+
+    /// The text that goes deepest for its length ends at the last level, or before it at the bytes a run may
+    /// decode, so twice the text costs twice as much and not four times (#141).
+    #[test]
+    fn issue_141_a_chain_of_escaped_backslashes_costs_in_proportion_to_its_length() {
+        let scanner = Scanner::default();
+        let cost = |len: usize, max_decoded| {
+            let text = chain(len / 5);
+            let judge = Judge::new(&scanner, max_decoded);
+            let (result, decoded) = super::super::work::of(|| scan_text(&text, Field::NONE, &judge).map(|_| ()));
+            (result.expect_err("too deep"), decoded)
+        };
+        let len = 20_000;
+        let (err, once) = cost(len, nested::max_decoded(len));
+        assert!(err.contains("24 times over"), "{err}");
+        assert!(once <= 2 * nested::MAX_DEPTH * len, "{once} bytes decoded for {len}");
+        let (_, twice) = cost(2 * len, nested::max_decoded(2 * len));
+        assert!(twice <= 2 * once + once / 10, "{twice} bytes decoded for twice the text, {once} for once");
+        let (err, capped) = cost(len, 5 * len);
+        assert!(err.contains("more than 100000 bytes"), "{err}");
+        assert!(capped <= 6 * len, "stopped at the level that went over: {capped}");
     }
 
     /// A JSON line redacted, with the fields and kinds of its hits; the output is one JSON value and
@@ -619,9 +722,9 @@ mod tests {
     fn line(value: &Value) -> (Value, Vec<(String, String)>) {
         let scanner = Scanner::default();
         let mut hits = Vec::new();
-        let out = process_value(value, Field::NONE, &scanner, 1, &FieldPath::Root, &mut hits).expect("process");
+        let out = process_value(value, Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut hits).expect("process");
         let mut again = Vec::new();
-        assert_eq!(process_value(&out, Field::NONE, &scanner, 1, &FieldPath::Root, &mut again).expect("again"), out);
+        assert_eq!(process_value(&out, Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut again).expect("again"), out);
         assert_eq!(again.len(), 0, "redacting the redacted line finds nothing");
         (out, hits.iter().map(|hit| (hit.field.as_str().to_owned(), hit.kind.to_string())).collect())
     }
@@ -670,7 +773,7 @@ mod tests {
     /// to be judged hides nothing then.
     #[test]
     fn a_named_secret_with_escapes_in_it_is_replaced_whole() {
-        let deep = (0..=nested::MAX_DEPTH).fold("a\nb".to_owned(), |text, _| serde_json::to_string(&text).expect("encode"));
+        let deep = chain(nested::MAX_DEPTH + 1);
         for value in [deep.as_str(), r"C:\new\table", r#"{"note":"x\ny"}"#] {
             let (out, hits) = line(&serde_json::json!({ ("secret"): value }));
             assert_eq!(hits, [("secret".to_owned(), "json-secret".to_owned())]);
@@ -805,14 +908,14 @@ mod tests {
     fn a_redacted_key_that_collides_gets_a_suffix_and_keeps_both_fields() {
         let value = format!("ghp_{}", "aB3".repeat(12));
         let scanner = Scanner::default();
-        let (placeholder, findings) = scan_text(&value, Field::NONE, &scanner).expect("scan value");
+        let (placeholder, findings) = scan_text(&value, Field::NONE, &judge(&scanner)).expect("scan value");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind.to_string(), "github-pat");
         let mut map = Map::new();
         map.insert(placeholder.clone(), Value::String("literal".to_owned()));
         map.insert(value, Value::String("secret-value".to_owned()));
         let mut hits = Vec::new();
-        let out = process_object(&map, Field::NONE, &scanner, 1, &FieldPath::Root, &mut hits).expect("process object");
+        let out = process_object(&map, Field::NONE, &judge(&scanner), 1, &FieldPath::Root, &mut hits).expect("process object");
         assert_eq!(out.len(), 2);
         assert_eq!(out.get(&placeholder), Some(&Value::String("literal".to_owned())));
         assert_eq!(out.get(&format!("{placeholder}#2")), Some(&Value::String("secret-value".to_owned())));

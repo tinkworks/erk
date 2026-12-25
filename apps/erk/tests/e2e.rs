@@ -1356,7 +1356,8 @@ fn transcript_finds_a_secret_in_json_inside_a_string_and_fails_closed_when_too_d
         }
     }
 
-    let too_deep = (0..5).fold("a\nb".to_owned(), |text, _| serde_json::to_string(&text).expect("encode"));
+    // One backslash escaped again and again, at 5 bytes a level.
+    let too_deep = format!("\\{}n", "u005c".repeat(24));
     let input = format!("{{\"ok\":1}}\n{{\"text\":{}}}\n", serde_json::to_string(&too_deep).expect("encode"));
     for command in ["scan", "redact"] {
         let (code, out, err) = run_erk(&[command, "--transcript"], input.as_bytes());
@@ -1364,7 +1365,7 @@ fn transcript_finds_a_secret_in_json_inside_a_string_and_fails_closed_when_too_d
         assert!(out.is_empty(), "{command}: nothing on stdout");
         assert_eq!(
             String::from_utf8_lossy(&err),
-            "erk: -: line 2: a string holds text escaped more than 4 times over, too deep to be scanned\n"
+            "erk: -: line 2: a string holds text escaped more than 24 times over, too deep to be scanned\n"
         );
     }
 }
