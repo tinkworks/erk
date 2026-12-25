@@ -50,9 +50,9 @@ report because it was not found.
   string that ends with `[erk:cut]`, or is `[erk:unscanned]`, is not a real path or field name.
 - **Redacted names.** A `source`, `path` or `field` with `[ERK:` in it is not a real name either: part
   of it was redacted, so do not open it or look it up. This does not set `truncated`, because
-  nothing was left out. It can happen to a harmless name that looks random, such as a build's hashed
-  file name: `assets/index-BxK9dQ2z.js` is written as `[ERK:high-entropy:<digest>].js`. The finding's
-  `line` and `column` are still right.
+  nothing was left out. It can happen to a harmless name that looks random, such as a script that a
+  bundler names after its hash: its path can be written as `[ERK:high-entropy:<digest>].js`. The
+  finding's `line` and `column` are still right.
 - **Printing.** Strings come from the scanned input and can hold control characters (escape
   sequences, newlines, bidirectional marks): escape them before showing one in a terminal or a log.
 - Tests: `report_doc.rs` has property tests (tear): reading back what was written gives the same
