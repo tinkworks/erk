@@ -174,6 +174,7 @@ impl Matcher {
             return hits;
         }
         let Some(first) = input.get(..WINDOW_LEN) else { return hits };
+        crate::work::add(input.len());
         let mut poly = filter_polynomial(self.base, first);
         for (pos, window) in input.windows(WINDOW_LEN).enumerate() {
             if pos != 0 {
@@ -186,6 +187,7 @@ impl Matcher {
                 continue;
             }
             let Some(bucket) = self.bucket(filter) else { continue };
+            crate::work::add(WINDOW_LEN);
             let tag = window_tag(&self.signing, window);
             let end_of_bucket = bucket.start.saturating_add(bucket.count);
             let Some(indices) = self.order.get(bucket.start..end_of_bucket) else { continue };
@@ -198,6 +200,7 @@ impl Matcher {
                 let Some(start) = pos.checked_sub(offset) else { continue };
                 let Some(end) = start.checked_add(entry.len) else { continue };
                 let Some(candidate) = input.get(start..end) else { continue };
+                crate::work::add(candidate.len());
                 let whole = secret_tag(&self.signing, entry.len, candidate);
                 if tags_equal(&whole, &entry.secret_tag) {
                     hits.push(KnownHit { label: entry.label.clone(), range: start..end });
@@ -282,6 +285,17 @@ mod tests {
             Err(error) => error,
             Ok(_) => panic!("expected Matcher::new to reject the entries"),
         }
+    }
+
+    /// What the benchmarks' reports count (docs/ci.md): the text once, and what is hashed.
+    #[test]
+    fn the_bytes_read_are_counted() {
+        let key = fixed_key();
+        let secret = b"a-known-secret-of-some-length-0123456789";
+        let matcher = matcher_for(&key, &[("one", secret)]);
+        let text = [b"before ".as_slice(), secret, b" after"].concat();
+        let read = crate::work::of(|| assert_eq!(matcher.find(&text).len(), 1));
+        assert_eq!(read, text.len() + WINDOW_LEN + secret.len());
     }
 
     #[test]

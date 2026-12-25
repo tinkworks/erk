@@ -6,7 +6,13 @@
 //! once per MiB; with `--secrets 0` the input holds no known secret. It warms one scan, then
 //! times `--rounds` scans, checks every hit count and range, and prints the median and range in
 //! MiB/s (medians of at least 3 runs are the documented convention).
+//!
+//! `--report FILE` adds the result to a perf-report file: the median, or, built with the feature
+//! `work-count`, the bytes read per input byte.
 
+mod report;
+
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use erk_scan::{Entry, KEY_LEN, Key, Matcher, WINDOW_LEN, enroll};
@@ -36,13 +42,18 @@ struct Options {
     mib: usize,
     secrets: usize,
     rounds: usize,
+    report: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options { entries: 1000, mib: 16, secrets: 0, rounds: 5 };
+    let mut options = Options { entries: 1000, mib: 16, secrets: 0, rounds: 5, report: None };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
+        if flag == "--report" {
+            options.report = Some(PathBuf::from(value));
+            continue;
+        }
         let number = value.parse::<usize>().map_err(|_| format!("bad number for {flag}: {value}"))?;
         match flag.as_str() {
             "--entries" => options.entries = number,
@@ -130,6 +141,11 @@ fn run() -> Result<(), String> {
     };
 
     verify(&matcher.find(&input))?;
+    let name = format!("known secrets, {} entries, {} MiB with {inserted} per MiB", options.entries, options.mib);
+    #[cfg(feature = "work-count")]
+    if let Some(path) = &options.report {
+        return report::add_count(path, &name, input.len(), || verify(&matcher.find(&input)));
+    }
     let mut durations: Vec<Duration> = Vec::with_capacity(options.rounds);
     for _ in 0..options.rounds {
         let started = Instant::now();
@@ -154,6 +170,10 @@ fn run() -> Result<(), String> {
         rate(input.len(), slowest),
         rate(input.len(), fastest),
     );
+    #[cfg(not(feature = "work-count"))]
+    if let Some(path) = &options.report {
+        report::add_speed(path, &name, rate(input.len(), median))?;
+    }
     Ok(())
 }
 

@@ -92,7 +92,7 @@ mod tests {
             .any(|line| line.match_indices(name).any(|(i, _)| !line[..i].ends_with(word) && !line[i + name.len()..].starts_with(word)))
     }
 
-    /// Every script that `lint`, `cross` or `test` runs on a pull request, itself or through another
+    /// Every script that `lint`, `cross`, `perf` or `test` runs on a pull request, itself or through another
     /// script, reruns them when it changes. A failure names a script to give `rust` in
     /// `ci-verdict.toml`.
     #[test]
@@ -118,7 +118,7 @@ mod tests {
             t.contains("steps.changes.outputs.rust == 'true'") && !t.contains("    if: github.event_name != 'pull_request' && ")
         });
         let ids: Vec<&str> = texts.iter().map(|(id, _)| id.as_str()).collect();
-        assert_eq!(ids, ["lint", "cross", "test"], "the pull request jobs whose steps the plan can skip");
+        assert_eq!(ids, ["lint", "cross", "perf", "test"], "the pull request jobs whose steps the plan can skip");
 
         let scripts: Vec<String> = git::tracked(&root)
             .unwrap_or_else(|e| panic!("{e}"))
@@ -140,7 +140,7 @@ mod tests {
         assert!(used.contains("scripts/ci/ci-setup.sh"), "found in ci.yml: {used:?}");
         let rules = rules::checkout_rules();
         let skipped: Vec<&String> = used.iter().filter(|p| rules.not_rust(p)).collect();
-        assert!(skipped.is_empty(), "lint, cross or test runs these, and a change to them skips those jobs: {skipped:?}");
+        assert!(skipped.is_empty(), "lint, cross, perf or test runs these, and a change to them skips those jobs: {skipped:?}");
 
         // This test reads them, which the `Reads` workflow would report on main.
         used.extend([WORKFLOW, TOOLCHAIN].map(str::to_owned));

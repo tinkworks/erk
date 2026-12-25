@@ -13,8 +13,14 @@
 //! scanner: the whole-input scan gives the reference finding count and SHA-256 of the redacted
 //! output (kept only as a digest), and every streaming round must reproduce that digest and length
 //! byte for byte.
+//!
+//! `--report FILE` adds the result to a perf-report file: the median, or, built with the feature
+//! `work-count`, the bytes read per input byte.
+
+mod report;
 
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use erk_scan::{Scan, Scanner};
@@ -56,10 +62,11 @@ struct Options {
     mib: usize,
     rounds: usize,
     chunk: usize,
+    report: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut options = Options { mode: Mode::Whole, mib: 16, rounds: 5, chunk: 4096 };
+    let mut options = Options { mode: Mode::Whole, mib: 16, rounds: 5, chunk: 4096, report: None };
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let value = args.next().ok_or_else(|| format!("missing value for {flag}"))?;
@@ -79,6 +86,7 @@ fn parse_args() -> Result<Options, String> {
                     _ => options.chunk = number,
                 }
             }
+            "--report" => options.report = Some(PathBuf::from(value)),
             other => return Err(format!("unknown flag {other}")),
         }
     }
@@ -250,6 +258,19 @@ fn run() -> Result<(), String> {
     let reference = verify_scan(&warmup, &input, &planted)?;
     drop(warmup);
 
+    let streams = matches!(options.mode, Mode::Stream);
+    let name = if streams {
+        format!("scan stream, {} MiB in {}-byte chunks", options.mib, options.chunk)
+    } else {
+        format!("scan whole, {} MiB", options.mib)
+    };
+    #[cfg(feature = "work-count")]
+    if let Some(path) = &options.report {
+        return report::add_count(path, &name, input.len(), || {
+            if streams { timed_stream(&scanner, &input, options.chunk).map(drop) } else { timed_whole(&scanner, &input).map(drop) }
+        });
+    }
+
     let mut durations = Vec::with_capacity(options.rounds);
     match options.mode {
         Mode::Whole => {
@@ -293,6 +314,10 @@ fn run() -> Result<(), String> {
         planted.len(),
         reference.len,
     );
+    #[cfg(not(feature = "work-count"))]
+    if let Some(path) = &options.report {
+        report::add_speed(path, &name, median)?;
+    }
     Ok(())
 }
 

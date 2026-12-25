@@ -12,6 +12,17 @@ categories.workspace = true
 [lib]
 doctest = false
 
+[features]
+default = []
+# Counts the bytes a scan reads, for the benchmarks' reports (docs/ci.md, "Scan speed on a pull
+# request"). Not for users: it only makes a scan slower.
+work-count = []
+
+# Its tests, those of examples/report among them, run with the crate's.
+[[example]]
+name = "findings_bench"
+test = true
+
 [dependencies]
 ring.workspace = true
 serde.workspace = true

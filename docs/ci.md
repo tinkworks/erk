@@ -21,7 +21,7 @@ How CI is laid out, what a red main means and how to forward-fix it.
   release script (an e2e test checks it). `crates/erk-classify` parses the same
   `ci-verdict.toml` (a test fails when a tracked path has no rule or the checks drift) and audits
   the files code reads from the checkout: a test that reads a path whose change would skip the Rust
-  jobs fails (`erk-classify audit`), and so does a script that `lint`, `cross` or `test` runs
+  jobs fails (`erk-classify audit`), and so does a script that `lint`, `cross`, `perf` or `test` runs
   (`rust_jobs_scripts_are_rust`). Reads it can't see in the source, through a variable, are declared in
   `ci/runtime-reads.txt`. On main, the `Reads` workflow runs the tests under strace and fails on
   each path a test read that the scan and the declarations miss (`erk-classify trace`).
@@ -44,6 +44,8 @@ How CI is laid out, what a red main means and how to forward-fix it.
 - **Attestations**: a PR whose head the pre-push gate signed (`scripts/prepush.sh --attest`) gets an
   `attest` job that verifies the signature. For now it only reports; no job is skipped on its account
   ([attest.md](attest.md)).
+- **`perf`** compares the scan benchmarks with main's and only reports
+  ([Scan speed on a pull request](#scan-speed-on-a-pull-request)).
 - **Main** is checked after the merge, and runs are **coalesced**. Every push to main joins one
   concurrency group that never cancels a running run. While a run is going, the next push waits;
   a newer push replaces the waiting one. So one run covers every merge since the last finished
@@ -51,11 +53,12 @@ How CI is laid out, what a red main means and how to forward-fix it.
 - **`static`** is every check that builds nothing: formatting, `unsafe`, the written rules, workflows,
   shell scripts and their tests, spelling, links, `cargo deny` and `cargo shear`. It also runs
   `ci-verdict workflows`, which checks that the required `ci` check always reports and needs every
-  job except the two left out on purpose (`--outside ci.yml:attest --outside ci.yml:cache-prune`:
-  `attest` only reports, `cache-prune` deletes superseded caches without judging the merge). They
+  job except the three left out on purpose (`--outside` `ci.yml:attest`, `ci.yml:cache-prune` and `ci.yml:perf`:
+  `attest` and `perf` only report, `cache-prune` deletes superseded caches without judging the merge). They
   run at the same time on one runner (`scripts/ci/together.sh`), each with its own output and its
   own error, and all of them finish even when one fails. They share a job because every job waits
-  for a runner: a pull request uses five (`static`, `lint`, `cross`, `test`, `ci`).
+  for a runner: a pull request uses five (`static`, `lint`, `cross`, `test`, `ci`), and one for each of
+  `attest` and `perf`, which `ci` does not wait for.
 - **`cross`** lints the macOS and Windows code and runs the loom tests. `lint` and `test` decide when a
   pull request is done, so what needs neither's build runs beside them.
 - **`semver`** gets a runner only once a crate has a release. `static` looks that up, so from then on
@@ -88,6 +91,35 @@ python3 -I scripts/ci/pr-wall-time.py --since 2026-12-10 --json
 "Since run" counts from the run's own creation, so a run held behind a canceled one shows the wait
 the first column hides. Run it before and after a change to compare medians; its test
 (`scripts/ci/pr-wall-time.test.sh`) uses saved answers and never calls GitHub.
+
+### Scan speed on a pull request
+
+The `perf` job runs the scan benchmarks on the pull request's merge and on main, in turn on one
+runner, and [perf-report](https://github.com/tinkworks/perf-report) says in the job's summary which
+differences are beyond main's own noise. It never fails for a slower scan; it is red when it
+could not compare (a build or a benchmark failed). The same, on your machine:
+
+```bash
+scripts/ci/perf.sh origin/main
+```
+
+| In the report | As in [benchmarks.md](benchmarks.md) | Here |
+| --- | --- | --- |
+| `known secrets, 1000 entries, 16 MiB with 0 per MiB` | B1 | the same input |
+| `known secrets, 1000 entries, 16 MiB with 8 per MiB` | B2 | the same input |
+| `scan whole, 2 MiB` | B3 | 2 MiB, not 16 |
+| `scan stream, 2 MiB in 4096-byte chunks` | B4 | 2 MiB, not 16 |
+| `erk scan, 8000 findings` | B6 | the same input, in MiB/s |
+| `erk scan, 32000 findings` | B7 | the same input, in MiB/s |
+
+- **`speed`** moves with the machine. A shared runner is noisy, so a small loss can go unseen; these
+  numbers are never copied to benchmarks.md.
+- **`bytes read per input byte`** is the same on every machine. The scanner counts what its reading
+  helpers look at (`crates/erk-scan/src/work.rs`), in a build of its own with the feature
+  `work-count`. A loop that reads without a helper isn't counted, nor is `erk`'s own reading of the
+  text for line numbers: for those there is the speed.
+- Both sides run the pull request's benchmarks (`crates/erk-scan/examples`), so a change to one isn't
+  taken for a change of the scanner. If main doesn't build with them it runs its own, and the log says so.
 
 ## Main is red: forward-fix
 
