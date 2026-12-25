@@ -24,6 +24,7 @@ CI machine says so in its machine column.
 | --- | --- |
 | m3-max | Apple M3 Max (arm64), 16 cores, 128 GiB RAM, macOS 26.6.2, local machine (not CI) |
 | xeon-vm4 | Intel Xeon @ 2.40 GHz (x86_64), 4 vCPUs, 3.8 GiB RAM, Ubuntu 22.04, Linux 6.1, shared cloud VM (not CI) |
+| xeon-vm4b | Intel Xeon @ 2.10 GHz (x86_64), 4 vCPUs, 15.7 GiB RAM, Ubuntu 24.04, Linux 6.18, shared cloud VM (not CI) |
 
 ## Known-secret matcher
 
@@ -34,12 +35,42 @@ CI machine says so in its machine column.
 
 ## Scanning
 
-| Row | Measure | Value | Runs (range) | Date | Machine | Command |
-| --- | --- | --- | --- | --- | --- | --- |
-| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 5 runs; output verified against findings and no-secret check) | 9.3 MiB/s | 5 runs x 5 scans (9.3-9.3 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
-| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 5 runs; output SHA-256 equals whole-input scan) | 5.7 MiB/s | 5 runs x 5 scans (4.5-5.9 MiB/s) | 2026-12-20 | m3-max | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
+The `Before` column is commit d606f82, before the detectors shared one search of the text (#122), on the same
+machine and day: B3 and B4 from 3 runs of 3 scans. The target set in #122 is 50 MiB/s for a whole input, and a
+stream within 20% of it.
+
+| Row | Measure | Value | Before | Runs (range) | Date | Machine | Command |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| B3 | Whole-input scan throughput, default scanner, 16 MiB ordinary prose with 4 runtime-generated provider keys (median of 5 timed scans per run, 5 runs; output verified against findings and no-secret check) | 152.0 MiB/s | 5.8 MiB/s (4.8-6.0 MiB/s) | 5 runs x 5 scans on a shared machine (148.5-162.1 MiB/s) | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
+| B4 | Streaming scan throughput, default scanner, same 16 MiB input fed in 4 KiB chunks through `Scanner::stream` (median of 5 timed scans per run, 5 runs; output SHA-256 equals whole-input scan) | 135.3 MiB/s | 3.5 MiB/s (3.0-3.7 MiB/s) | 5 runs x 5 scans on a shared machine (130.3-141.8 MiB/s) | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
+
+On an m3-max, B3 was 9.3 MiB/s and B4 5.7 MiB/s on 2026-12-20, before the change; they have not been redone there.
+
+### Where a scan's time goes
+
+The time each detector takes of the scan of B3, both of its passes (a text with a finding is read again once
+redacted). Work that detectors share counts for the first that asks for it: the search for what they start
+from (`age-secret-key`, the first of the key formats) and, before too, the walk of the assignments
+(`connection-string-password`). A detector not named took under 0.05 ms after. The text is prose with few of
+the words and prefixes the detectors look for; one full of them takes longer.
+
+| Row | Measure | Value | Before | Runs (range) | Date | Machine | Command |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| D1 | The 42 fixed key formats together (12.7 to 179.6 ms each before; after, all in the search the detectors share) | 48.2 ms | 1,365.6 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D2 | `high-entropy` | 41.3 ms | 404.7 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D3 | `connection-string-password`, with the walk that the `json-secret`, `yaml-secret`, `env-secret` and `secret-assignment` detectors share | under 0.05 ms | 298.8 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D4 | `api-key-header` | under 0.05 ms | 263.8 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D5 | `session-cookie` | under 0.05 ms | 261.8 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D6 | `authorization-header` | under 0.05 ms | 253.9 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D7 | `url-password` | under 0.05 ms | 33.8 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D8 | `jwt`, `gitlab-pat` and `private-key-block` together | under 0.05 ms each | 73.2 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D9 | Outside the detectors: merging, redaction, the search for placeholders | 34.9 ms | 22.5 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
+| D10 | The whole scan | 124.4 ms | 3,037.4 ms | median of 9 scans, before of 5, on a shared machine | 2026-12-25 | xeon-vm4b | `cargo run --release -p erk-scan --example scan_bench -- --mode detectors --mib 16 --rounds 9` |
 
 ### Many findings
+
+B5 to B10 and B12 to B18 were measured before #122 made the scan faster. None of them was slower after it in a
+check of old against new on xeon-vm4b, but they have not been redone on their own machines.
 
 `erk scan FILE` as a process, its report included, on a text with a made-up provider key on every line. The time
 grows with the text and its findings. The machine ran other builds meanwhile (load average about 14 before and after, on 16 cores).
@@ -86,12 +117,12 @@ small objects with a `name`, a `key` and a `value`, so that a name is looked up 
 
 ## Memory
 
-Each value is the process peak RSS from macOS `/usr/bin/time -l` `maximum resident set size`, reported in bytes by the tool and shown here in MiB where 1 MiB is 1,048,576 bytes. M1 to M3 include the example harness and its buffers, not only the scanner; M4 and M5 are of the whole `erk` process.
+Each value is the process peak RSS, from macOS `/usr/bin/time -l` `maximum resident set size` unless its row says otherwise, reported in bytes by the tool and shown here in MiB where 1 MiB is 1,048,576 bytes. M1 to M3 include the example harness and its buffers, not only the scanner; M4 and M5 are of the whole `erk` process.
 
 | Row | Measure | Value | Runs (range) | Date | Machine | Command |
 | --- | --- | --- | --- | --- | --- | --- |
 | M1 | Peak RSS, whole-input scan, 16 MiB input with 4 provider keys; includes 16 MiB input buffer, redacted output and harness (median of 3 runs) | 33.91 MiB | 3 runs (33.91-33.92 MiB; 35,553,280-35,569,664 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode whole --mib 16 --rounds 5` |
-| M2 | Peak RSS, streaming scan, 16 MiB input fed in 4 KiB chunks; includes 16 MiB input, the whole-input reference scan used to verify output equality, and harness; scanner carry is bounded at 512 KiB (median of 3 runs) | 36.23 MiB | 3 runs (36.19-36.67 MiB; 37,945,344-38,453,248 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example scan_bench -- --mode stream --mib 16 --chunk 4096 --rounds 5` |
+| M2 | Peak RSS, streaming scan, 16 MiB input fed in 4 KiB chunks; includes 16 MiB input, the whole-input reference scan used to verify output equality, and harness; scanner carry is bounded at 768 KiB (median of 3 runs, `ru_maxrss` on Linux) | 34.73 MiB | 3 runs (34.70-34.78 MiB; 36,384,768-36,466,688 bytes) | 2026-12-25 | xeon-vm4b | `cargo build --release -p erk-scan --example scan_bench && python3 -c 'import resource, subprocess, sys; subprocess.run(sys.argv[1:], check=True); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, "KiB")' target/release/examples/scan_bench --mode stream --mib 16 --chunk 4096 --rounds 5` |
 | M3 | Peak RSS, known-secret matcher, 1,000 entries, 16 MiB clean text; includes 16 MiB input, matcher and harness (median of 3 runs) | 19.20 MiB | 3 runs (19.17-19.20 MiB; 20,103,168-20,135,936 bytes) | 2026-12-15 | m3-max | `/usr/bin/time -l cargo run --release -p erk-scan --example known_matcher_bench -- --entries 1000 --mib 16 --secrets 0 --rounds 5` |
 | M4 | Peak RSS, `erk scan` of the text of B6, 8,000 findings (median of 3 runs) | 6.02 MiB | 3 runs (5.63-6.03 MiB; 5,898,240-6,324,224 bytes) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 8000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent /usr/bin/time -l target/release/erk scan target/findings` |
 | M5 | Peak RSS, `erk scan` of the text of B8, 64,000 findings (median of 3 runs) | 36.91 MiB | 3 runs (36.03-37.91 MiB; 37,781,504-39,747,584 bytes) | 2026-12-22 | m3-max | `cargo run --release -p erk-scan --example findings_input -- 64000 0 target/findings && cargo build --release -p erk && XDG_DATA_HOME=/nonexistent /usr/bin/time -l target/release/erk scan target/findings` |

@@ -398,7 +398,7 @@ fn carry_constants_cover_every_builtin_span_with_headroom() {
     let lead_plus_trail = WINDOW_LEAD_BYTES.saturating_add(WINDOW_TRAIL_BYTES);
     assert!(lead_plus_trail <= STREAM_CARRY_BYTES);
     assert!(lead_plus_trail < STREAM_CARRY_BYTES);
-    // About 179 KiB remains to emit after keeping the lead and trail margin.
+    // About 435 KiB remains to emit after keeping the lead and trail margin.
     let emit_room = STREAM_CARRY_BYTES.saturating_sub(lead_plus_trail);
     assert!(emit_room > MAX_MATCH_SPAN, "emit room {emit_room} should exceed one max span");
     assert!(emit_room >= 128 * 1024, "emit room {emit_room} should keep a useful batch");
@@ -599,7 +599,7 @@ fn fixed_point_merged_finding_below_bound_streams_across_carry_and_chunks() {
     let scanner = Scanner::default();
     let block = nested_block(2, 65_000);
     let mut input = block.into_bytes();
-    input.extend_from_slice(quiet(400_000).as_bytes());
+    input.extend_from_slice(quiet(STREAM_CARRY_BYTES).as_bytes());
     assert!(input.len() > STREAM_CARRY_BYTES);
     let expected = scanner.scan(&input).expect("whole scan succeeds");
     let span = expected.report.findings()[0].range().len();
@@ -624,7 +624,7 @@ fn fixed_point_overflow_stream_fails_closed_without_emitting() {
     assert_eq!(finish_err, ScanError::StreamCarryExceeded { limit: STREAM_CARRY_BYTES });
 
     let mut padded = block.into_bytes();
-    padded.extend_from_slice(quiet(350_000).as_bytes());
+    padded.extend_from_slice(quiet(STREAM_CARRY_BYTES).as_bytes());
     assert!(padded.len() > STREAM_CARRY_BYTES);
     for chunk_size in [4096usize, STREAM_CARRY_BYTES.saturating_add(64)] {
         let (emitted, error) = run_stream_until_error(&scanner, &padded, chunk_size);

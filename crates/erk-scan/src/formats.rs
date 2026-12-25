@@ -28,6 +28,7 @@
 
 use std::ops::Range;
 
+use crate::anchors::{Anchors, PrefixId};
 use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
@@ -163,13 +164,14 @@ fn follows_word(input: &[u8], at: usize) -> bool {
 }
 
 impl Format {
-    fn find(&self, input: &[u8], hits: &mut Hits) {
+    /// Pushes each key in `input`; `ids` are the numbers of the format's prefixes.
+    fn find(&self, input: &[u8], ids: &[PrefixId], anchors: &Anchors, hits: &mut Hits) {
         // Each prefix's next occurrence, so one that is far off is searched for once, not per hit.
-        let mut next = vec![Next::Unknown; self.prefixes.len()];
+        let mut next = vec![Next::Unknown; ids.len()];
         let mut at = 0;
         // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
         while at < input.len() && !hits.overflowed() {
-            let Some((start, prefix_len)) = self.next_prefix(input, at, &mut next) else { return };
+            let Some((start, prefix_len)) = self.next_prefix(input, at, ids, anchors, &mut next) else { return };
             at = start.saturating_add(1);
             let glues = self.glues(input.get(start..start.saturating_add(prefix_len)).unwrap_or_default());
             let after_word = follows_word(input, start);
@@ -206,13 +208,13 @@ impl Format {
     /// The start and length of the first prefix at or after `from`. `next` holds, per prefix, where
     /// it was last found; `from` never decreases between calls, so each prefix is searched once
     /// over the input in all.
-    fn next_prefix(&self, input: &[u8], from: usize, next: &mut [Next]) -> Option<(usize, usize)> {
+    fn next_prefix(&self, input: &[u8], from: usize, ids: &[PrefixId], anchors: &Anchors, next: &mut [Next]) -> Option<(usize, usize)> {
         let mut best: Option<(usize, usize)> = None;
-        for (prefix, cached) in self.prefixes.iter().zip(next.iter_mut()) {
+        for ((prefix, id), cached) in self.prefixes.iter().zip(ids).zip(next.iter_mut()) {
             let found = match *cached {
                 Next::Absent => None,
                 Next::At(start) if start >= from => Some(start),
-                Next::At(_) | Next::Unknown => find_from(input, from, prefix),
+                Next::At(_) | Next::Unknown => anchors.next_prefix(input, *id, from),
             };
             *cached = found.map_or(Next::Absent, Next::At);
             if let Some(start) = found
@@ -234,35 +236,36 @@ enum Next {
     At(usize),
 }
 
-/// The start of the first `prefix` at or after `from`.
-fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
-    let &first = prefix.first()?;
-    let mut at = from;
-    while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {
-        let start = at.saturating_add(offset);
-        crate::work::add(offset);
-        if input.get(start..).is_some_and(|rest| rest.starts_with(prefix)) {
-            return Some(start);
-        }
-        at = start.saturating_add(1);
-    }
-    None
+/// A [`Format`] as a [`Detector`].
+struct Fixed {
+    format: Format,
+    /// The number of each of the format's prefixes.
+    ids: Vec<PrefixId>,
 }
 
-/// A [`Format`] as a [`Detector`].
-struct Fixed(Format);
+impl Fixed {
+    fn new(format: Format) -> Self {
+        let ids = format.prefixes.iter().map(|p| PrefixId::of(p)).collect();
+        Self { format, ids }
+    }
+}
 
 impl Detector for Fixed {
     fn kind(&self) -> Kind {
-        self.0.kind
+        self.format.kind
     }
 
     fn detect(&self, input: &[u8], hits: &mut Hits) {
-        self.0.find(input, hits);
+        let pass = hits.pass();
+        pass.anchored(input, |anchors| {
+            if self.ids.iter().any(|id| anchors.has_prefix(*id)) {
+                self.format.find(input, &self.ids, anchors, hits);
+            }
+        });
     }
 
     fn shortest_text(&self) -> usize {
-        shortest(self.0.prefixes).saturating_add(self.0.body.start)
+        shortest(self.format.prefixes).saturating_add(self.format.body.start)
     }
 }
 
@@ -337,12 +340,14 @@ formats! {
 }
 
 /// A JSON Web Token: three dot-separated base64url parts, the first two starting `eyJ` (`{"`).
-pub(crate) struct Jwt;
+pub(crate) struct Jwt(PrefixId);
 
 impl KindName for Jwt {
     const NAME: &'static str = "jwt";
 }
 
+/// How a JWT starts.
+const JWT_PREFIX: &[u8] = b"eyJ";
 /// The longest part of a JWT the detector follows; a longer part is no hit.
 const JWT_PART_LIMIT: usize = 4096;
 const JWT_MIN_HEADER: usize = 8;
@@ -357,8 +362,7 @@ impl Detector for Jwt {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         let mut at = 0;
         while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, b"eyJ")) else { return };
-            let start = at.saturating_add(offset);
+            let Some(start) = hits.next_prefix(input, self.0, at) else { return };
             at = start.saturating_add(1);
             if start.checked_sub(1).and_then(|p| input.get(p)).is_some_and(|&b| is_url_safe(b)) {
                 continue;
@@ -393,13 +397,13 @@ impl Detector for Jwt {
 /// A PEM private key: `-----BEGIN ... PRIVATE KEY-----`, its body and, when present, the
 /// `-----END ... PRIVATE KEY-----` line. A header with no body (a mention in prose) is no hit. A key
 /// cut off before its END line is redacted to the end of its body.
-pub(crate) struct PrivateKeyBlock;
+pub(crate) struct PrivateKeyBlock(PrefixId);
 
 impl KindName for PrivateKeyBlock {
     const NAME: &'static str = "private-key-block";
 }
 
-const BEGIN: &[u8] = b"-----BEGIN ";
+pub(crate) const BEGIN: &[u8] = b"-----BEGIN ";
 const END: &[u8] = b"-----END ";
 const DASHES: &[u8] = b"-----";
 const PRIVATE_KEY: &[u8] = b"PRIVATE KEY";
@@ -468,8 +472,7 @@ impl Detector for PrivateKeyBlock {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         let mut at = 0;
         while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, BEGIN)) else { return };
-            let start = at.saturating_add(offset);
+            let Some(start) = hits.next_prefix(input, self.0, at) else { return };
             at = start.saturating_add(1);
             if let Some(end) = Self::block_end(input, start) {
                 hits.push(start..end);
@@ -486,7 +489,7 @@ impl Detector for PrivateKeyBlock {
 /// A GitLab personal access token: the classic `glpat-` plus 20 URL-safe bytes, or a routable token
 /// with a 27-300 byte payload and either a versioned `.<2 lower-alnum>.<9 lower-alnum>` suffix or an
 /// unversioned `.<9 lower-alnum>` suffix.
-pub(crate) struct GitlabPat;
+pub(crate) struct GitlabPat(PrefixId);
 
 impl KindName for GitlabPat {
     const NAME: &'static str = "gitlab-pat";
@@ -530,8 +533,7 @@ impl Detector for GitlabPat {
     fn detect(&self, input: &[u8], hits: &mut Hits) {
         let mut at = 0;
         while !hits.overflowed() {
-            let Some(offset) = input.get(at..).and_then(|rest| find(rest, GITLAB_PREFIX)) else { return };
-            let start = at.saturating_add(offset);
+            let Some(start) = hits.next_prefix(input, self.0, at) else { return };
             at = start.saturating_add(1);
             if follows_word(input, start) {
                 continue;
@@ -564,10 +566,20 @@ impl Detector for GitlabPat {
 /// Every provider-key detector, one per line of `formats!`, then the JWT, private key block and
 /// routable GitLab PAT ones.
 pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
-    let mut all: Vec<Box<dyn Detector>> = formats().into_iter().map(|f| Box::new(Fixed(f)) as Box<dyn Detector>).collect();
-    all.push(Box::new(Jwt));
-    all.push(Box::new(PrivateKeyBlock));
-    all.push(Box::new(GitlabPat));
+    let mut all: Vec<Box<dyn Detector>> = formats().into_iter().map(|f| Box::new(Fixed::new(f)) as Box<dyn Detector>).collect();
+    all.push(Box::new(Jwt(PrefixId::of(JWT_PREFIX))));
+    all.push(Box::new(PrivateKeyBlock(PrefixId::of(BEGIN))));
+    all.push(Box::new(GitlabPat(PrefixId::of(GITLAB_PREFIX))));
+    all
+}
+
+/// What the detectors of this file look for, each with the bytes a key goes on with after it: a
+/// prefix with none of them after it starts no key.
+pub(crate) fn prefixes() -> Vec<(&'static [u8], &'static [u8])> {
+    let mut all: Vec<_> = formats().iter().flat_map(|f| f.prefixes.iter().map(|p| (*p, f.class.alphabet()))).collect();
+    all.push((JWT_PREFIX, Class::UrlSafe.alphabet()));
+    all.push((BEGIN, Class::UpperAlnum.alphabet()));
+    all.push((GITLAB_PREFIX, Class::UrlSafe.alphabet()));
     all
 }
 
@@ -1007,7 +1019,7 @@ mod tests {
     fn a_gitlab_payload_with_no_dots_is_no_format_hit() {
         let text = format!("glpat-{}", quiet_gitlab_payload(27));
         let mut hits = Hits::new(16);
-        GitlabPat.detect(text.as_bytes(), &mut hits);
+        GitlabPat(PrefixId::of(GITLAB_PREFIX)).detect(text.as_bytes(), &mut hits);
         assert!(hits.into_ranges().is_empty(), "{text:?} was a format hit");
         let (redacted, kinds) = scan(&format!("x {text} y"));
         assert!(kinds.is_empty(), "{text:?} was a hit");

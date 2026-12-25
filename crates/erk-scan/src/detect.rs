@@ -3,6 +3,7 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use crate::anchors::{Anchors, PrefixId};
 use crate::classifier::{Classifier, DecisionPolicy};
 use crate::report::Kind;
 
@@ -50,10 +51,27 @@ pub struct Hits {
 /// that text.
 #[derive(Debug, Default)]
 pub(crate) struct Pass {
+    /// Where the literals the detectors start from are.
+    anchors: OnceLock<Anchors>,
     /// Every assignment of a secret-like key, sorted by syntax (`context::Walk`).
     pub(crate) assignments: OnceLock<crate::context::Walk>,
     /// The field the text is the whole value of, for a scan of one ([`crate::Scanner::scan_field`]).
     pub(crate) field: Option<crate::context::Field>,
+}
+
+impl Pass {
+    /// A pass over the value of `field`, if it is one.
+    pub(crate) fn of_field(field: Option<crate::context::Field>) -> Self {
+        Self { field, ..Self::default() }
+    }
+
+    /// Calls `read` with the anchors of `input`, those of the pass when it is the text of the pass.
+    pub(crate) fn anchored<T>(&self, input: &[u8], read: impl FnOnce(&Anchors) -> T) -> T {
+        match self.anchors.get_or_init(|| Anchors::of(input)) {
+            shared if shared.serves(input) => read(shared),
+            _ => read(&Anchors::of(input)),
+        }
+    }
 }
 
 impl Hits {
@@ -88,6 +106,11 @@ impl Hits {
     /// The work shared by the detectors of this pass.
     pub(crate) fn pass(&self) -> Arc<Pass> {
         Arc::clone(&self.pass)
+    }
+
+    /// Where `prefix` first starts at or after `from` in `input` ([`Anchors::next_prefix`]).
+    pub(crate) fn next_prefix(&self, input: &[u8], prefix: PrefixId, from: usize) -> Option<usize> {
+        self.pass.anchored(input, |anchors| anchors.next_prefix(input, prefix, from))
     }
 
     /// The field the text is the whole value of, if the scan was told one.

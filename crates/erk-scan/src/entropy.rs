@@ -60,6 +60,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::anchors::PrefixId;
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
 use crate::report::{Kind, KindName};
@@ -135,6 +136,8 @@ impl Thresholds {
 /// The entropy detector, under its [`Thresholds`].
 pub(crate) struct Entropy {
     thresholds: Thresholds,
+    /// The number of [`PEM_BEGIN`].
+    pem: PrefixId,
     /// Whether base64 of PEM text is decoded and read as text: false when reading text that was
     /// decoded, so decoding happens once and the scan stays linear.
     decodes: bool,
@@ -144,8 +147,8 @@ pub(crate) struct Entropy {
 }
 
 impl Entropy {
-    pub(crate) const fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds, decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT }
+    pub(crate) fn new(thresholds: Thresholds) -> Self {
+        Self { thresholds, pem: PrefixId::of(PEM_BEGIN), decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT }
     }
 
     /// Attaches a classifier and its policy; `Self::default()` and the other constructors build no
@@ -160,7 +163,8 @@ impl Entropy {
     fn finds_in_decoded(&self, text: &[u8]) -> bool {
         // Room for one hit: a second push overflows, and the detector stops.
         let mut found = Hits::after(1, 0, Vec::new());
-        let decoded = Self { thresholds: self.thresholds, decodes: false, classifier: self.classifier.clone(), policy: self.policy };
+        let decoded =
+            Self { thresholds: self.thresholds, pem: self.pem, decodes: false, classifier: self.classifier.clone(), policy: self.policy };
         decoded.detect(text, &mut found);
         found.len() > 0
     }
@@ -225,8 +229,20 @@ impl Detector for Entropy {
         // The run of printable bytes the word is in, and how many hits there were when it started.
         let mut chunk: Option<(usize, usize)> = None;
         let mut at = 0;
+        // Where the next PEM header is, which a skip must not pass.
+        let mut pem = hits.next_prefix(input, self.pem, 0).unwrap_or(input.len());
         // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
         while let Some(&b) = input.get(at) {
+            if word.is_none() && chunk.is_none() && shortest >= SKIP {
+                if at > pem {
+                    pem = hits.next_prefix(input, self.pem, at).unwrap_or(input.len());
+                }
+                let next = skip_short_runs(input, at, pem);
+                if next > at {
+                    at = next;
+                    continue;
+                }
+            }
             if word.is_none()
                 && b == b'-'
                 && let Some(end) = pem_block_end(input, at)
@@ -279,6 +295,35 @@ impl Detector for Entropy {
     fn shortest_text(&self) -> usize {
         self.thresholds.hex.min_len.min(self.thresholds.base64.min_len).min(self.thresholds.symbols.min_len)
     }
+}
+
+/// How many bytes [`skip_short_runs`] looks at together.
+const SKIP: usize = 16;
+
+/// Past the runs of printable bytes from `at` on that are shorter than [`SKIP`]: no word in one is long
+/// enough to be read, nor is the run itself. `at` is not inside a run. It stops at a run that may be
+/// longer, at a `\`, as an escape can carry a run on over a blank, and before a `-----BEGIN ` (`pem` is
+/// where the next is), as the text up to that block's end is not read.
+///
+/// Among any [`SKIP`] bytes with one that is not printable, no run that ends before it is longer than
+/// that. So it goes on after the last such byte of each [`SKIP`] bytes.
+fn skip_short_runs(input: &[u8], mut at: usize, pem: usize) -> usize {
+    let from = at;
+    while let Some(&window) = input.get(at..).and_then(<[u8]>::first_chunk::<SKIP>) {
+        // Read whole, with no early end, so it compiles to vector code.
+        let escaped = window.iter().fold(0, |any, &b| any | u8::from(b == b'\\')) != 0;
+        if escaped {
+            break;
+        }
+        let Some(last) = window.iter().rposition(|b| !b.is_ascii_graphic()) else { break };
+        let next = at.saturating_add(last).saturating_add(1);
+        if next > pem {
+            break;
+        }
+        at = next;
+    }
+    crate::work::add(at.saturating_sub(from));
+    at
 }
 
 /// The end of the escape that starts with the `\` at `at`: the character after it, and the hex
@@ -667,7 +712,7 @@ fn percent_decoded(bytes: &[u8]) -> Option<Vec<u8>> {
 
 // --- PEM and SSH -------------------------------------------------------------------------------------
 
-const PEM_BEGIN: &[u8] = b"-----BEGIN ";
+const PEM_BEGIN: &[u8] = crate::formats::BEGIN;
 const PEM_END: &[u8] = b"-----END ";
 const PEM_DASHES: &[u8] = b"-----";
 /// The longest label between `BEGIN ` and `-----`.
