@@ -107,3 +107,11 @@ pub use report_doc::{
 };
 pub use scan::{MAX_PASSES, Scan, Scanner};
 pub use stream::{STREAM_CARRY_BYTES, StreamScanner};
+
+/// The bytes the scanner's reading helpers looked at on this thread while `run` ran. For this
+/// repository's benchmarks, not part of the API: what is counted changes with the scanner's insides.
+#[cfg(feature = "work-count")]
+#[doc(hidden)]
+pub fn bytes_read(run: impl FnOnce()) -> usize {
+    work::of(run)
+}

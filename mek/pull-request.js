@@ -77,6 +77,7 @@ const { rust } = await plan({
         "scripts/ci/actionlint.sh",
         "scripts/ci/ci-setup.sh",
         "scripts/ci/flaky.sh",
+        "scripts/ci/perf.sh",
         "scripts/ci/pinned-binary.sh",
         "scripts/ci/stale-base.py",
         "scripts/ci/tools.sh",

@@ -7,7 +7,7 @@
 # (a change to this file runs every check).
 #
 # The checks:
-#   rust     CI's Rust jobs (lint, cross, test, eval); locally, the tests. Tests read README.md,
+#   rust     CI's Rust jobs (lint, cross, perf, test, eval); locally, the tests. Tests read README.md,
 #            AGENTS.md, CONTRIBUTING.md, docs/benchmarks.md and every Cargo.toml (e2e's license
 #            test); the eval reads the corpus, docs/evals-baseline.json, SECURITY.md and every
 #            docs/**/*.md.
@@ -96,6 +96,7 @@ paths = [
     "scripts/ci/actionlint.sh",
     "scripts/ci/ci-setup.sh",
     "scripts/ci/flaky.sh",
+    "scripts/ci/perf.sh",
     "scripts/ci/pinned-binary.sh",
     "scripts/ci/stale-base.py",
     "scripts/ci/tools.sh",
