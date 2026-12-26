@@ -3,7 +3,7 @@
 //!
 //! The adapter is compiled only with the `model` feature (`model = ["dep:tot-model"]`); default
 //! builds compile no `tot-model` dependency and no model ships in erk. With the feature enabled,
-//! `TotClassifier` loads and pins a tot linear string model once and implements
+//! `TotClassifier` loads and pins a tot string model (linear or trees) once and implements
 //! `erk_scan::Classifier` by forwarding to `tot_model::classify`, mapping scores, confidence and
 //! static feature contributions and returning static errors that never quote model, candidate or
 //! context bytes.

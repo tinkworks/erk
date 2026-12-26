@@ -1,4 +1,4 @@
-//! The real tot model adapter: load a pinned tot linear string model and answer erk's classifier
+//! The real tot model adapter: load a pinned tot string model and answer erk's classifier
 //! seam calls with it (see [`TotClassifier`]).
 #![deny(clippy::arithmetic_side_effects)]
 
@@ -14,7 +14,7 @@ use tot_model::{Limits, ModelId};
 
 use crate::config::ConfigError;
 
-/// A loaded, pinned tot linear string model that implements erk's [`Classifier`](erk_scan::Classifier) seam.
+/// A loaded, pinned tot string model, linear or trees, that implements erk's [`Classifier`](erk_scan::Classifier) seam.
 ///
 /// The model is loaded and checked once; [`Self::classify`] is pure, deterministic and does no
 /// I/O. The adapter maps erk's bounded context fields to tot's context unchanged and narrows tot's
@@ -177,6 +177,26 @@ mod tests {
         )
     }
 
+    /// Two trees that split on tot's `prefix_quote` and `prefix_secret_word`, in tot's format.
+    fn synthetic_trees() -> String {
+        let feature = |name: &str| tot_model::features::NAMES.iter().position(|known| *known == name).expect("tot has the feature");
+        let tree = |name: &str, below: f64, above: f64| {
+            format!(
+                "{{\"nodes\":[{{\"split\":{{\"feature\":{},\"threshold\":0.5,\"left\":1,\"right\":2,\"missing\":\"left\"}}}},{{\"leaf\":{below:?}}},{{\"leaf\":{above:?}}}]}}",
+                feature(name)
+            )
+        };
+        let names: Vec<String> = tot_model::features::NAMES.iter().map(|name| format!("\"{name}\"")).collect();
+        format!(
+            "{{\"format\":1,\"features\":{},\"input_precision\":\"f64\",\"feature_names\":[{}],\"margin_threshold\":0.0,\"meta\":{{\"features\":\"{}\"}},\"model\":{{\"trees\":{{\"base_score\":-0.5,\"trees\":[{},{}]}}}}}}",
+            names.len(),
+            names.join(","),
+            tot_model::features::TAG,
+            tree("prefix_quote", -1.0, 0.25),
+            tree("prefix_secret_word", -2.0, 1.5)
+        )
+    }
+
     fn scratch_model(bytes: &str) -> (Scratch, std::path::PathBuf, String) {
         let dir = Scratch::new("erk-tot-model");
         let path = dir.path().join("model.json");
@@ -189,8 +209,21 @@ mod tests {
 
     #[test]
     fn load_and_classify_match_tot_for_the_same_context() {
-        let bytes = synthetic_model(-2.0, &[("prefix_secret_word", 3.0), ("len_bytes", 0.1)]);
-        let (_dir, path, pin) = scratch_model(&bytes);
+        assert_answers_as_tot(&synthetic_model(-2.0, &[("prefix_secret_word", 3.0), ("len_bytes", 0.1)]));
+    }
+
+    /// tot's shipped secret model is trees since tinkworks/tot#215.
+    #[test]
+    fn a_tree_model_loads_and_answers_as_tot_does() {
+        let score = assert_answers_as_tot(&synthetic_trees());
+        // -0.5 + 0.25 + 1.5: the candidate is quoted, after a secret word.
+        assert!((score - 1.0 / (1.0 + (-1.25f32).exp())).abs() < 1e-6, "{score}");
+    }
+
+    /// Loads `bytes` through erk's adapter and through tot, and compares their answers for one
+    /// candidate. Returns the score.
+    fn assert_answers_as_tot(bytes: &str) -> f32 {
+        let (_dir, path, pin) = scratch_model(bytes);
         let ours = TotClassifier::load(&path, &pin).expect("load");
         assert_eq!(ours.model_id(), pin);
         assert_eq!(ours.model_version(), tot_model::features::TAG);
@@ -222,6 +255,7 @@ mod tests {
         }
         assert_eq!(decision, ours.classify(candidate, &context).expect("deterministic"));
         assert_send_sync::<TotClassifier>();
+        decision.score
     }
 
     #[test]
