@@ -367,7 +367,7 @@ fn line(input: &[u8], at: usize, stop: usize, blanks: bool) -> Line {
 }
 
 /// The length of the line break at `at`: a real one, or `\n` or `\r` escaped, however often.
-fn line_break(input: &[u8], at: usize) -> Option<usize> {
+pub(super) fn line_break(input: &[u8], at: usize) -> Option<usize> {
     match input.get(at)? {
         b'\n' | b'\r' => Some(1),
         b'\\' => {
@@ -381,7 +381,7 @@ fn line_break(input: &[u8], at: usize) -> Option<usize> {
 
 /// A byte that may stand after a line's base64: a blank, a quote, or what ends a string in code or a
 /// cell of a table.
-fn is_mark(b: u8) -> bool {
+pub(super) fn is_mark(b: u8) -> bool {
     b" \t\"'`,;\\)|".contains(&b)
 }
 
@@ -412,7 +412,7 @@ fn trailing_base64(line: &[u8]) -> usize {
         .count()
 }
 
-fn is_base64(b: u8) -> bool {
+pub(super) fn is_base64(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
 }
 
@@ -606,7 +606,7 @@ mod tests {
         // An item that is no text ends the block, and a list with no header is not read at all.
         let cut = [list[1], None, list[2]];
         assert_eq!(Scanner::default().blocks_of_list(&cut, crate::Field::NONE), vec![Blocks::default(); 3]);
-        assert_eq!(Scanner::default().blocks_of_list(&list[2..4], crate::Field::NONE), Vec::<Blocks>::new());
+        assert_eq!(Scanner::default().blocks_of_list(&list[3..5], crate::Field::NONE), Vec::<Blocks>::new());
     }
 
     #[test]

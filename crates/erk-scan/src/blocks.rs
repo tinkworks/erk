@@ -9,10 +9,10 @@ use std::ops::Range;
 
 use crate::anchors::find_from;
 use crate::context::Field;
-use crate::formats::{BEGIN, PrivateKeyBlock, key_lines};
+use crate::formats::{BEGIN, PrivateKeyBlock, blob, key_lines};
 use crate::scan::Scanner;
 
-/// Where the PEM blocks of a text are. The default has none.
+/// Where the PEM blocks of a text are, and its wrapped images and certificates ([`blob`]). The default has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Blocks {
     /// The lines of private keys: at most one range a line, without its line break or indent. Sorted
@@ -77,8 +77,16 @@ impl Parts<'_> {
 fn find(text: &[u8]) -> (Vec<Range<usize>>, Vec<Public>) {
     let (mut keys, mut public) = (Vec::new(), Vec::new());
     let mut at = 0;
-    while let Some(start) = find_from(text, at, BEGIN) {
+    let mut header = find_from(text, 0, BEGIN);
+    while let Some(start) = next_start(text, at, header) {
         at = start.saturating_add(1);
+        if header != Some(start) {
+            if let Some(end) = blob::end(text, start, crate::entropy::MAX_PEM_BLOCK) {
+                public.push((start..end, std::iter::once(start..end).collect()));
+                at = end;
+            }
+            continue;
+        }
         if let Some(end) = PrivateKeyBlock::block_end(text, start) {
             keys.extend(key_lines::parts(text, start..end));
             at = end;
@@ -89,8 +97,15 @@ fn find(text: &[u8]) -> (Vec<Range<usize>>, Vec<Public>) {
             }
             at = end;
         }
+        header = find_from(text, at, BEGIN);
     }
     (keys, public)
+}
+
+/// Where a block may start next: at the PEM `header`, or at base64 before it.
+fn next_start(text: &[u8], at: usize, header: Option<usize>) -> Option<usize> {
+    let before = text.get(at..header.unwrap_or(text.len())).unwrap_or_default();
+    blob::find(before).map(|i| at.saturating_add(i)).or(header)
 }
 
 impl Scanner {
@@ -114,8 +129,8 @@ impl Scanner {
     }
 
     /// The blocks of a text that comes as a list of its lines, for each line its own. The caller scans
-    /// each as the value of `field`. `None` is an item that is no text, which ends a block. Empty when no
-    /// line holds a header, so most lists cost one search.
+    /// each as the value of `field`. `None` is an item that is no text, which ends a block. Empty when none
+    /// starts in a line, so most lists cost one search.
     pub fn blocks_of_list(&self, lines: &[Option<&str>], field: Field) -> Vec<Blocks> {
         self.blocks_of_list_with(lines, field, &|_| false)
     }
@@ -124,7 +139,8 @@ impl Scanner {
     /// text escaped in it: `finds_more` says whether that has a hit. A public block with such a line is left
     /// out, as one with any other hit is. It is asked only about the lines of public blocks.
     pub fn blocks_of_list_with(&self, lines: &[Option<&str>], field: Field, finds_more: &dyn Fn(&str) -> bool) -> Vec<Blocks> {
-        if !lines.iter().flatten().any(|line| find_from(line.as_bytes(), 0, BEGIN).is_some()) {
+        let starts = |line: &&str| next_start(line.as_bytes(), 0, find_from(line.as_bytes(), 0, BEGIN)).is_some();
+        if !lines.iter().flatten().any(starts) {
             return Vec::new();
         }
         let mut text = Vec::new();

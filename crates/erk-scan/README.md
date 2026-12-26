@@ -372,7 +372,12 @@ test; each can also hide a secret of the same shape, which is the price:
 - **UUIDs** (`8-4-4-4-12` hex digits).
 - **Base64 images and data URIs**: a token right after `;base64,`, and base64 that starts like a
   PNG, JPEG, GIF, WebP, PDF, SVG, XML, ICO, WOFF, gzip or zip file. Any other token over 512 bytes
-  is skipped too: a blob, not a credential.
+  is skipped too: a blob, not a credential. A PNG or JPEG, and a certificate, certificate request or
+  CRL with no `-----BEGIN` line, is also skipped when its base64 is wrapped into lines, of at most 64 KiB:
+  in a file, a diff, a log, a list of lines, a string of code or an SVG (`&#10;`). Such a block has to be
+  whole: the format says where it ends, and the base64 must end right there. So a cut-off one is read line
+  by line, and so is a line right before or after a whole one. A line put between two lines of a JPEG is
+  not seen, as its data can be any bytes; in a PNG or a certificate it is.
 - **Certificates and public keys**: the body of a PEM block of public material (`CERTIFICATE`,
   `TRUSTED CERTIFICATE`, `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST`,
   `PUBLIC KEY`, `RSA PUBLIC KEY`, `PGP PUBLIC KEY BLOCK`, `PKCS7`, `CMS`, `PGP SIGNATURE`,
