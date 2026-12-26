@@ -52,7 +52,7 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "74fd1de97271b8ad0
 loom = { version = "0.7", default-features = false }
 # tot's model loader and classifier library, optional behind erk-tot's `model` feature
 # (docs/tot-classifier.md). Pinned to a commit (tot#111); default builds never compile it.
-tot-model = { git = "https://github.com/tinkworks/tot", rev = "4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833", default-features = false }
+tot-model = { git = "https://github.com/tinkworks/tot", rev = "e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

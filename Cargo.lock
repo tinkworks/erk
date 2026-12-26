@@ -591,7 +591,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 [[package]]
 name = "tot-core"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/tot?rev=4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833#4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833"
+source = "git+https://github.com/tinkworks/tot?rev=e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe#e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe"
 dependencies = [
  "base64",
  "ring",
@@ -602,7 +602,7 @@ dependencies = [
 [[package]]
 name = "tot-model"
 version = "0.1.0"
-source = "git+https://github.com/tinkworks/tot?rev=4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833#4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833"
+source = "git+https://github.com/tinkworks/tot?rev=e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe#e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe"
 dependencies = [
  "caseless",
  "ring",

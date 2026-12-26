@@ -162,8 +162,8 @@ let scanner = scanner.with_limits(limits); // the classifier stays attached
 ## Real adapter, configuration and failure semantics (#28)
 
 `crates/erk-tot` implements `erk_scan::Classifier` over `tot-model`, pinned in the root
-`Cargo.toml` to tinkworks/tot commit `4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833` (tot#215, the
-secret classifier as small trees) behind the optional `model` feature (`default = []`).
+`Cargo.toml` to tinkworks/tot commit `e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe` (tot#219, the
+secret classifier as small trees, on version 3 of tot's string features) behind the optional `model` feature (`default = []`).
 The default workspace and CLI builds compile no `tot-model` dependency and no model file ships in
 erk. `erk`'s `tot-classifier` feature forwards to `erk-tot/model`; `erk-eval` has the same
 optional feature for the corpus command below.
@@ -172,10 +172,11 @@ optional feature for the corpus command below.
   its expected tot model id in `tot_model::id_of`/`ModelId::parse` format: `sha256:` followed by
   64 lowercase hex digits. It is the SHA-256 of tot's canonical model form under the
   `tot-model-v1` domain tag, not the raw file SHA-256. For `models/secret.json` at that tot
-  commit, the raw file SHA-256 is `36091a987b7edd67f559cc1e51f6f30d9be6cc5befc23aaa2ea5b84d42f75716`
+  commit, the raw file SHA-256 is `bd1b6a0e9bd887f44eb75ef2647bf8a80d37cbd5e578791c941ff0e453619cba`
   and the tot model id (pin) is
-  `sha256:9c576f0897ff18009a3eafa01da1f9ff8f1bcfeed483a1fade73b6669808ceb9`. The linear model pinned
-  before (`sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`) still loads.
+  `sha256:6c2de1857e1ef0b584c0cb0dd67fe88d498b127f8f4a04dd1bc6823693dc7363`. The models pinned
+  before still load: the trees of tot#215 (`sha256:9c576f0897ff18009a3eafa01da1f9ff8f1bcfeed483a1fade73b6669808ceb9`)
+  and the linear one (`sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`).
 - **Absent both:** no classifier, unchanged scanning (`Scanner::default()`), no error.
 - **Explicitly configured:** `erk scan`, `erk redact` (including `--transcript`, `--diff` and
   `--log`) and `erk hook` load the model once before scanning and use it with the provisional
@@ -206,7 +207,7 @@ Without a classifier attached, erk does no classification at all:
 
 ## Evaluation on the #23 corpus
 
-Measured 2026-12-25 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
+Measured 2026-12-26 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
 `python3 scripts/corpus.py generate FILE`: 74 items, 32 secret and 42 not-secret, 10,351 bytes of
 negatives, not committed; ten negatives are entropy false-positive slices from #98.
 
@@ -216,7 +217,7 @@ env -u ERK_CLASSIFIER_MODEL -u ERK_CLASSIFIER_PIN \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
 # after: the pinned tot model; add `--margin-threshold -1.0` for tot's operating margin thresholds
 ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
-ERK_CLASSIFIER_PIN=sha256:9c576f0897ff18009a3eafa01da1f9ff8f1bcfeed483a1fade73b6669808ceb9 \
+ERK_CLASSIFIER_PIN=sha256:6c2de1857e1ef0b584c0cb0dd67fe88d498b127f8f4a04dd1bc6823693dc7363 \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
 ```
 
@@ -227,22 +228,25 @@ operating margin threshold: keep a candidate when `score >= logistic(M)`, i.e.
 | Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
 | --- | --- | --- | --- | --- | --- | --- |
 | none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| linear, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
-| linear, the pin before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
-| linear, the pin before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| linear, the first pin | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
+| linear, the first pin | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
+| linear, the first pin | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| trees, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin before | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin before | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
 | **trees, the pin now** | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
 | trees, the pin now | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
+| trees, the pin now | margin threshold 0.0 | 3 of 3 | 25.0% | 100.0% | 78.0% | 9 |
 
 With the trees no secret of the corpus is lost at any of the three policies; the linear model lost some
 at all three. But at the provisional policy the trees suppress none of the ten false positives here
-either, and 2 of them at margin threshold 0.0. The other 16 detectors stay at 100%.
+either, and at margin threshold 0.0 one of them (the trees before: 2). The other 16 detectors stay at 100%.
 
 Three entropy secrets and ten false positives are too few to choose a default from: one item is 33
 points of recall. So the default stays no model, and the wiring stays opt-in behind a feature build
 and the environment, until the larger held-out set of #120 says otherwise. On tot's own larger sets
-the trees suppress, at the provisional policy, 15% of the harmless strings erk flags in 52 public
-repositories (the linear model 3%) and lose fewer secrets (tot's `docs/recipes/secret.md`). The
+the trees suppress, at the provisional policy, 32% of the harmless strings erk flags in 52 public
+repositories (the trees before 15%, the linear model 3%) and lose fewer secrets than the linear model (tot's `docs/recipes/secret.md`). The
 operating point is left to tot#13.
 
 ## Local-only and safety
