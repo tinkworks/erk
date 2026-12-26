@@ -3790,8 +3790,8 @@ fn a_private_key_leaves_no_line_in_a_log_or_a_diff() {
 fn a_certificate_is_no_hit_in_a_log_a_diff_or_a_list_of_lines() {
     let [_, _, second, third, _] = private_key_lines();
     let mix = |line: &str, by: usize| line.chars().cycle().step_by(by).take(64).collect::<String>();
-    let secret = "q7Rk2ZpX9wLm4TfB8sVn3YcH6dJg5QaEu1oWtKzN0iPxCbMrSvGyFhDjUlAe".to_owned();
-    let body = [mix(&secret, 7), mix(&secret, 11), format!("{}{}", &second[..32], &third[..32])];
+    let letters: String = ('a'..='z').chain('0'..='9').chain('A'..='Z').collect();
+    let body = [mix(&letters, 17), mix(&letters, 23), format!("{}{}", &second[..32], &third[..32])];
     let cert: Vec<String> = std::iter::once("-----BEGIN CERTIFICATE-----")
         .chain(body.iter().map(String::as_str))
         .chain(["-----END CERTIFICATE-----"])

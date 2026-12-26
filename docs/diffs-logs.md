@@ -19,9 +19,10 @@ Both modes split input on `\n` and keep each line's original ending (`\n`, `\r\n
 the last line). Redaction never adds or removes a newline, so line counts and endings stay the same.
 Each line's content is scanned separately with the same scanner as plain `scan`/`redact` (built-in
 detectors plus any known secrets from `--state-dir`), so a secret cannot match across two lines. The one
-exception is a private key: its block is found in the whole input first, whatever stands before its lines
-(a diff's marker, an indent, a time stamp), and each of its lines is a `private-key-block` hit. A
-very long line is scanned on its own in linear time; it is never truncated, and a secret near its
+exception is a PEM block, which is found in the whole input first, whatever stands before its lines
+(a diff's marker, an indent, a time stamp). Each line of a private key is a `private-key-block` hit. The
+lines of a certificate or a public key are not read by the entropy detector, if the block has both its
+`-----BEGIN` and its `-----END` line on the same side of a diff; the other detectors read them. A very long line is scanned on its own in linear time; it is never truncated, and a secret near its
 end is still found.
 
 Columns are 1-based byte columns within the scanned line content (after the one-byte diff prefix for
@@ -31,7 +32,7 @@ in the redacted output or the placeholder.
 
 ## Logs (`--log`)
 
-Every physical line is scanned independently, but for those of a private key. With `scan --log`, each hit prints
+Every physical line is scanned independently, but for those of a PEM block. With `scan --log`, each hit prints
 `source:line:col kind placeholder`, plus ` label <label>` for a known-secret hit, where `source` is
 `-` for stdin; clean input prints nothing. With `redact --log`, stdout is the redacted bytes with the
 same lines and endings, and no report is printed to stderr. Exit status is `1` when at least one
