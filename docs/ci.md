@@ -30,7 +30,7 @@ How CI is laid out, what a red main means and how to forward-fix it.
   `contains` rules are content-based across paths, so a doc or script that names `cfg(loom)` reruns
   loom too (safe: it only runs the test).
 - **Left to main**: a pull request gets `static`, `lint`, `cross` and `test`
-  (Linux, default features). These run after the merge instead, and what they catch is fixed forward:
+  (Linux, default features, and the tests of `erk-tot` with its feature `model`). These run after the merge instead, and what they catch is fixed forward:
   - `features`: every feature combination
   - `coverage`
   - `build`: the release binary

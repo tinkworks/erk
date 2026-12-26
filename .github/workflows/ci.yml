@@ -526,7 +526,7 @@ jobs:
       # The adapter for tot's classifier is compiled only with its feature `model`, which the run above
       # leaves off as a release does. The profile isn't `ci`, so that run's junit.xml stays.
       - if: steps.changes.outputs.rust == 'true'
-        run: cargo nextest run --locked --cargo-profile ci -p erk-tot --features model
+        run: scripts/leak-check.sh scripts/ci/ci-setup.sh recover -- cargo nextest run --locked --cargo-profile ci -p erk-tot --features model
       # Saved from main's pushes only, after the build passed (docs/ci.md "Caches").
       - if: steps.changes.outputs.rust == 'true' && runner.environment == 'github-hosted' && github.event_name == 'push'
         run: scripts/ci/ci-setup.sh workspace-cache pack "$HOME/.cache/erk-workspace"
