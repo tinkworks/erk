@@ -247,16 +247,13 @@ fn a_private_key_is_still_caught_whatever_its_wrapping() {
     // One finding, from its own detector: the entropy detector skips a block that detector finds.
     let key = pem_block(48, "PRIVATE KEY", 4);
     check(&format!("x\n{key}y\n"), "x\n[ERK:private-key-block]\ny\n", &["private-key-block"]);
-    // A PGP private key and a key in a JSON string are no `private-key-block`; the entropy detector
-    // reads their bodies.
-    for text in [pem_block(49, "PGP PRIVATE KEY BLOCK", 4), pem_block(50, "PRIVATE KEY", 4).replace('\n', "\\n")] {
-        let (redacted, kinds) = scan_with(&entropy_only(), &text);
-        assert!(!kinds.is_empty(), "{text:?}");
-        assert!(
-            text.lines().chain(text.split("\\n")).filter(|l| l.len() >= 64 && !l.contains("--")).all(|l| !redacted.contains(l)),
-            "{redacted:?}"
-        );
-    }
+    let escaped = pem_block(50, "PRIVATE KEY", 4).replace('\n', "\\n");
+    check(&format!("\"k\": \"{escaped}\""), "\"k\": \"[ERK:private-key-block]\\n\"", &["private-key-block"]);
+    // A PGP private key is no `private-key-block`; the entropy detector reads its body.
+    let text = pem_block(49, "PGP PRIVATE KEY BLOCK", 4);
+    let (redacted, kinds) = scan_with(&entropy_only(), &text);
+    assert!(!kinds.is_empty(), "{text:?}");
+    assert!(text.lines().filter(|l| l.len() >= 64 && !l.contains("--")).all(|l| !redacted.contains(l)), "{redacted:?}");
 }
 
 #[test]

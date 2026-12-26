@@ -97,6 +97,7 @@ pub use classifier::{
 pub use context::Field;
 pub use detect::{Detector, Hits, builtin, builtin_with_classifier};
 pub use error::{Limits, ScanError};
+pub use formats::private_key_lines;
 pub use known::{
     EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
     RecordError, TAG_LEN, WINDOW_LEN, enroll,

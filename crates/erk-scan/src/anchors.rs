@@ -294,7 +294,7 @@ impl Anchors {
 }
 
 /// The start of the first `prefix` at or after `from`.
-fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
+pub(crate) fn find_from(input: &[u8], from: usize, prefix: &[u8]) -> Option<usize> {
     let &first = prefix.first()?;
     let mut at = from;
     while let Some(offset) = input.get(at..).and_then(|rest| rest.iter().position(|&b| b == first)) {

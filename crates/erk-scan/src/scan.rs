@@ -115,7 +115,7 @@ impl Scanner {
     /// joins the hits so far, and the scan returns the output of the first pass that finds nothing
     /// new. Each pass is linear, and there are at most [`MAX_PASSES`].
     pub fn scan(&self, input: &[u8]) -> Result<Scan, ScanError> {
-        self.scan_as(input, None)
+        self.scan_as(input, None, Vec::new())
     }
 
     /// Scans `value` as [`Self::scan`] does, knowing it is the whole value of `field` in a parsed
@@ -131,17 +131,33 @@ impl Scanner {
                 return Ok(scan);
             }
         }
-        self.scan_as(value, Some(field))
+        self.scan_as(value, Some(field), Vec::new())
     }
 
-    fn scan_as(&self, input: &[u8], field: Option<Field>) -> Result<Scan, ScanError> {
+    /// Scans `input` as [`Self::scan`] does, knowing that `keys` of it are parts of a private key: a line
+    /// of a text says nothing of the block it is in, so whoever scans line by line finds the blocks in the
+    /// whole text first ([`private_key_lines`](crate::private_key_lines)). They are redacted and reported as
+    /// `private-key-block`, and each takes a slot of the limit.
+    pub fn scan_with_keys(&self, input: &[u8], keys: &[Range<usize>]) -> Result<Scan, ScanError> {
+        let kind = Kind::of::<crate::formats::PrivateKeyBlock>();
+        if let Some(range) = keys.iter().find(|range| range.start >= range.end || range.end > input.len()) {
+            return Err(ScanError::InvalidHit { kind, range: range.clone(), input_len: input.len() });
+        }
+        if keys.len() > self.limits.max_hits {
+            return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
+        }
+        self.scan_as(input, None, keys.iter().map(|range| Hit { kind, range: widen_to_chars(input, range.clone()), label: None }).collect())
+    }
+
+    /// `hits` are the ones known before any detector runs.
+    fn scan_as(&self, input: &[u8], field: Option<Field>, mut hits: Vec<Hit>) -> Result<Scan, ScanError> {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
-        if input.len() < field.map_or(self.shortest, |_| 1) {
+        if hits.is_empty() && input.len() < field.map_or(self.shortest, |_| 1) {
             return Ok(Scan { redacted: input.to_vec(), report: Report::default() });
         }
-        let mut hits = self.detect(input, field, 0)?;
+        hits.extend(self.detect(input, field, hits.len())?);
         let mut passes: usize = 1;
         loop {
             let merged = merge(hits.clone());

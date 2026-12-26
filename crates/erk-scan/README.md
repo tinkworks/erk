@@ -383,8 +383,7 @@ test; each can also hide a secret of the same shape, which is the price:
   custom one) is read line by line, and so is a public one with no matching `-----END` line or with
   a line in its body that is no base64: a cut-off certificate hides nothing after it. A private key
   block that the `private-key-block` detector finds is skipped here too, so it takes one hit, not
-  one per line; any other private key (`PGP PRIVATE KEY BLOCK`, a key in a JSON string) is read
-  line by line. **Base64 of PEM text with a private key** (as kubeconfig `client-key-data:` and a
+  one per line; any other private key (`PGP PRIVATE KEY BLOCK`) is read line by line. **Base64 of PEM text with a private key** (as kubeconfig `client-key-data:` and a
   Kubernetes secret's `tls.key:` or `tls.pem:` hold it) is a hit whatever its length, wherever the
   key is in it: after a certificate, after `EC PARAMETERS` (`openssl ecparam -genkey`) or after
   `Bag Attributes` (`openssl pkcs12 -nodes`). A token that starts with `LS0tLS1CRUdJTi`

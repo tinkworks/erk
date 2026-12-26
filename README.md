@@ -221,7 +221,7 @@ erk redact --log --state-dir "$HOME/.local/share/erk" < build.log > redacted.log
 
 Both modes split lines on `\n` keeping line endings (CRLF and a missing final newline are preserved)
 and scan each line's content separately with the normal detectors and known-secret store, so a
-secret cannot cross lines and a very long line is scanned in linear time without being truncated.
+secret other than a private key cannot cross lines and a very long line is scanned in linear time without being truncated.
 Columns are 1-based byte columns within the line content (after the one-byte prefix for diff lines).
 `--log` scans every line independently: `scan --log` prints `source:line:col kind placeholder`
 (plus ` label <label>` for a known hit), clean input prints nothing, and `redact --log` writes only
