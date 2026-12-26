@@ -246,8 +246,10 @@ Three entropy secrets and ten false positives are too few to choose a default fr
 points of recall. So the default stays no model, and the wiring stays opt-in behind a feature build
 and the environment, until the larger held-out set of #120 says otherwise. On tot's own larger sets
 the trees suppress, at the provisional policy, 32% of the harmless strings erk flags in 52 public
-repositories (the trees before 15%, the linear model 3%) and lose fewer secrets than the linear model (tot's `docs/recipes/secret.md`). The
-operating point is left to tot#13.
+repositories (the trees before 15%, the linear model 3%) and lose fewer of the secrets planted there than
+the linear model (2 of 1,457, not 22). A known case goes the other way: the short last line of an RSA key file without
+a comment, alone in a diff, is lost 28 times of 30, and never by the linear model (tot's
+`docs/recipes/secret.md` has both). The operating point is left to tot#13.
 
 ## Local-only and safety
 
