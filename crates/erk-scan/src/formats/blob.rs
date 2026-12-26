@@ -6,7 +6,7 @@
 //! it. All its lines but the first and the last are equally wide, so one put between them is seen, unless it
 //! is as wide: a JPEG's data can be any bytes.
 
-use super::key_lines::{is_base64, is_mark, line_break};
+use super::key_lines::{is_base64, is_mark, line_break, trailing_base64};
 
 /// How many bytes [`find`] tests at once.
 const PIECE: usize = 64;
@@ -138,7 +138,8 @@ impl Widths {
     }
 }
 
-/// Whether the line before the one that starts at `at` ends with base64, so `at` is inside a block.
+/// Whether the line before the one that starts at `at` ends with base64, so `at` is inside a block. It has to
+/// go back over all that [`next_line`] goes on over: else each line of a block starts a walk of its own.
 fn goes_on(input: &[u8], at: usize) -> bool {
     let from = at.saturating_sub(MAX_GAP.saturating_add(MIN_LINE));
     let mut before = input.get(from..at).unwrap_or_default();
@@ -153,17 +154,20 @@ fn goes_on(input: &[u8], at: usize) -> bool {
                 return false;
             }
         }
+        // The marker of a diff's line, or a `+` that joins two strings.
+        let marker = matches!(last, b'+' | b'-') && (!broken || rest.last() == Some(&b'\n'));
+        let after = input.get(from.saturating_add(before.len()));
+        let joins =
+            last == b'+' && rest.last().is_some_and(|&b| is_mark(b)) && after.is_some_and(|&b| is_mark(b) || b == b'\n' || b == b'\r');
         broken |= escaped || entity.is_some() || matches!(last, b'\n' | b'\r');
         before = match entity {
             Some(at) => before.get(..at).unwrap_or_default(),
             None if escaped => rest.get(..rest.len().saturating_sub(1)).unwrap_or_default(),
-            None if is_mark(last) || matches!(last, b'\n' | b'\r') || (matches!(last, b'+' | b'-') && !broken) => rest,
+            None if is_mark(last) || matches!(last, b'\n' | b'\r') || marker || joins => rest,
             None => break,
         };
     }
-    // What joins two strings of code: `" +`.
-    let line = before.strip_suffix(b"\" +").or_else(|| before.strip_suffix(b"' +")).unwrap_or(before);
-    broken && line.iter().rev().take(MIN_LINE).take_while(|&&b| is_base64(b)).count() == MIN_LINE
+    broken && trailing_base64(before) >= MIN_LINE
 }
 
 /// The marker of the diff's line that `at` is on, if it is one.
@@ -566,6 +570,31 @@ pub(crate) mod tests {
         }
     }
 
+    /// A word goes on over these, so the token is in the word of the block.
+    #[test]
+    fn a_secret_in_the_word_of_a_block_on_one_line_is_redacted() {
+        let secret = base64(&noise(99, 30));
+        for block in blocks() {
+            for between in [":", "&x=", "&nonce=", ".", "_", "?", "#", "-"] {
+                // Base64url goes on over these. After a block with no `=`, both are one long run, which is no token.
+                if matches!(between, "_" | "-") && !block.ends_with('=') {
+                    continue;
+                }
+                for before in ["", "+", "data:image/png;base64,"] {
+                    for after in ["", "\n", " b\n", "\"\n"] {
+                        let text = format!("{before}{block}{between}{secret}{after}");
+                        let blocks = Scanner::default().blocks_of(text.as_bytes(), 0);
+                        let whole = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
+                        let line = Scanner::default().scan_part(Field::NONE, text.as_bytes(), &blocks).expect("scans").redacted;
+                        for out in [whole, line] {
+                            assert!(!String::from_utf8_lossy(&out).contains(&secret), "{text}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// PKCS#1 and SEC1, PKCS#8, an encrypted key, PKCS#12: what they start with is not a certificate's.
     #[test]
     fn a_private_key_is_no_certificate() {
@@ -633,6 +662,14 @@ pub(crate) mod tests {
             "iVBORw0KGgoAAAANSUhEUgAA&#10;",
             &format!("{image}\n"),
             &format!("{image}\n\n"),
+            // A PNG whose first chunk is longer than any block, so a walk ends only at the limit.
+            "iVBORw0KGgo/////SUhEUgAA\n",
+            "\"iVBORw0KGgo/////SUhEUgAA\"+\n",
+            "\"iVBORw0KGgo/////SUhEUgAA\"  +\n",
+            "\"iVBORw0KGgo/////SUhEUgAA\\n\"\n + ",
+            "\"iVBORw0KGgo/////SUhEUgAA\", + \n",
+            "iVBORw0KGgo\\/\\/\\/\\/\\/SUhEUgAA\n",
+            "+&#10;iVBORw0KGgo/////SUhEUgAA\n",
         ] {
             let text = piece.repeat((1 << 20) / piece.len());
             let _ = (Scanner::default().blocks_of(text.as_bytes(), 0), hits(&text));

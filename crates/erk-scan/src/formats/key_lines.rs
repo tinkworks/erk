@@ -400,7 +400,7 @@ fn trimmed(line: &[u8]) -> &[u8] {
 
 /// How many bytes of base64 end `line`, with `/` as `\/` and a character as `\u002b` too, as some
 /// writers of JSON have them.
-fn trailing_base64(line: &[u8]) -> usize {
+pub(super) fn trailing_base64(line: &[u8]) -> usize {
     let mut after = 0;
     line.iter()
         .rev()

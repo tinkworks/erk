@@ -298,14 +298,15 @@ impl Detector for Entropy {
             } else if let Some(start) = word.take()
                 && at.saturating_sub(start) >= shortest
             {
-                if let Some(end) = wrapped_block_end(input, start) {
+                // One that ends in this word is read with it: what follows it there may be a secret.
+                if let Some(end) = wrapped_block_end(input, start).filter(|&end| end > at) {
                     // What stands before it is read, up to the word.
                     if let Some((chunk_start, before)) = chunk.take()
                         && hits.len() == before
                     {
                         self.chunk(input, chunk_start..start, hits);
                     }
-                    at = end.max(at);
+                    at = end;
                     continue;
                 }
                 self.word(input, start..at, hits);
