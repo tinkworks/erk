@@ -547,7 +547,7 @@ mod tests {
             }
             // Between two lines of a block. The data of a JPEG can be any bytes, so there one that is as wide
             // as the lines is not seen.
-            for (secret, at) in [(&secret, 4), (&secret[..40], 1), (&secret[..40], 4), (&secret[..40], l.len() - 1)].map(|(s, at)| (&s[..], at)) {
+            for (secret, at) in [(&secret[..], 4), (&secret[..40], 1), (&secret[..40], 4), (&secret[..40], l.len() - 1)] {
                 let text = format!("{}\n{secret}\n{}\n", l[..at].join("\n"), l[at..].join("\n"));
                 let out = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
                 let missed = secret.len() == 64 && block.starts_with("/9j/");
