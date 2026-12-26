@@ -12,7 +12,7 @@ use crate::context::Field;
 use crate::formats::{BEGIN, PrivateKeyBlock, blob, key_lines};
 use crate::scan::Scanner;
 
-/// Where the PEM blocks of a text are, and its wrapped images and certificates ([`blob`]). The default has none.
+/// Where the PEM blocks of a text are, and its wrapped images and certificates. The default has none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Blocks {
     /// The lines of private keys: at most one range a line, without its line break or indent. Sorted
