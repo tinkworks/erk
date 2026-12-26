@@ -115,7 +115,22 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
         let scanner = if known.len() == 24 && rng.below(3) == 0 { knowing(&known) } else { Scanner::default() };
         let plain = Scanner::default();
         let mut tokens = Vec::new();
-        let layout = rng.below(6);
+        if rng.below(4) == 0 {
+            // Armor headers, with a token as wide as the body or not.
+            let label = "PGP PUBLIC KEY BLOCK";
+            certificate = certificate.iter().map(|line| line.replace("CERTIFICATE", label)).collect();
+            for _ in 0..=rng.below(2) {
+                let len = 32 + 4 * rng.below(9);
+                tokens.push(rng.text(BASE64, len));
+                let name = rng.one(&["Comment: ", "Version: ", "a: ", "X-Id: "]);
+                let more = rng.one(&["", "my key ", "----- ", "-----", "-----END ", "-----END X----- ", "b: "]);
+                certificate.insert(1, format!("{name}{more}{}", tokens.last().expect("just pushed")));
+            }
+            if rng.below(2) == 0 {
+                certificate.insert(tokens.len() + 1, String::new());
+            }
+        }
+        let layout = rng.below(8);
         for line in &mut certificate {
             let before = match layout {
                 0 => String::new(),
@@ -127,7 +142,13 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
                     tokens.push(rng.text(alphabet, len));
                     format!("{} ", tokens.last().expect("just pushed"))
                 }
-                _ => rng.one(&["+", "-", " "]).to_owned(),
+                5 => rng.one(&["+", "-", " "]).to_owned(),
+                // A name before each line, and one that holds dashes.
+                6 => "10:00:01 host app[12]: ".to_owned(),
+                _ => {
+                    tokens.push(rng.text(BASE64URL, 24));
+                    format!("-----END {}: ", tokens.last().expect("just pushed"))
+                }
             };
             *line = format!("{before}{line}");
         }
@@ -159,7 +180,7 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
             }
         }
     }
-    assert!(skipped > 300, "certificates with nothing else on their lines are no hits: {skipped}");
+    assert!(skipped > 200, "certificates with nothing else on their lines are no hits: {skipped}");
 }
 
 /// An armor header is no line of the body, even with a value as wide as one: a token in it is read.
@@ -171,7 +192,9 @@ fn a_token_in_an_armor_header_is_read() {
     for _ in 0..50 {
         let token = rng.text(BASE64, 64);
         let body = [rng.text(BASE64, 64), rng.text(BASE64, 64)];
-        for header in ["Comment: ", "Comment: my key "] {
+        for header in
+            ["Comment: ", "Comment: my key ", "Comment: ----- ", "Comment: -----END ", "Comment: a-----", "Comment: -----END X----- "]
+        {
             if by_line(&scanner, &format!("{header}{token}"), 0).contains(&token) {
                 continue;
             }
@@ -181,7 +204,7 @@ fn a_token_in_an_armor_header_is_read() {
                 let lines = ["-----BEGIN PGP PUBLIC KEY BLOCK-----", &format!("{header}{token}"), "", first, second];
                 lines.iter().chain(&["-----END PGP PUBLIC KEY BLOCK-----"]).map(|line| format!("{before}{line}\n")).collect::<String>()
             };
-            for before in ["", " ", "+", "10:00:01 ", "10:00:01 host app[12]: "] {
+            for before in ["", " ", "+", "10:00:01 ", "10:00:01 host app[12]: ", "----- a: ", "-----END a "] {
                 let text = block(before);
                 for out in [by_line(&scanner, &text, 0), by_line(&scanner, &text, 1), as_list(&scanner, &text)] {
                     assert!(!out.contains(&token), "{text}\n{out}");

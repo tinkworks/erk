@@ -147,7 +147,7 @@ pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool 
             text = text.get(1..).unwrap_or_default();
         }
         let text = trimmed(text);
-        let text = find(text, DASHES).map_or(text, |dashes| text.get(..dashes).unwrap_or_default());
+        let text = text.get(..end_line_at(text, next >= bytes.len())).unwrap_or_default();
         let (before, run) = text.split_at(text.len().saturating_sub(trailing_base64(text)));
         let header = is_armor_header(before, &own);
         if (marker != Some(b'+') && !old.takes(run, header)) || (marker != Some(b'-') && !new.takes(run, header)) {
@@ -219,21 +219,28 @@ pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<s
     while at < bytes.len() {
         let (end, next) = line_of(bytes, at);
         let text = trimmed(bytes.get(at..end).unwrap_or_default());
-        let dashes = if at == 0 { Some(0) } else { find(text, DASHES) };
-        let line = text.get(..dashes.unwrap_or(text.len())).unwrap_or_default();
+        let dashes = if at == 0 { 0 } else { end_line_at(text, next >= bytes.len()) };
+        let line = text.get(..dashes).unwrap_or_default();
         let run = trailing_base64(line);
         // The value of a header is read, however much it looks like a line of the body.
         let run = if is_armor_header(line.get(..line.len().saturating_sub(run)).unwrap_or_default(), &own) { 0 } else { run };
         // Before the first full line there are only headers.
         body |= run >= FULL;
         let from = line.len().saturating_sub(if body { run } else { 0 });
-        if from < text.len() && (body || dashes.is_some()) {
+        if from < text.len() && (body || dashes < text.len()) {
             let start = block.start.saturating_add(at);
             parts.push(start.saturating_add(from)..start.saturating_add(text.len()));
         }
         at = next;
     }
     parts
+}
+
+/// Where the END line starts in `text`, a line of a block, or else its length. Only the `last` line of a block
+/// holds it: dashes in a header or in what a log writes before a line are read like the rest of it.
+fn end_line_at(text: &[u8], last: bool) -> usize {
+    let at = if last { text.windows(END.len()).rposition(|part| part == END) } else { None };
+    at.unwrap_or(text.len())
 }
 
 /// Whether a line with `before` before its base64 is a header of the armor, `Name: value`, and not a line of the
