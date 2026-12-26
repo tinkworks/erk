@@ -161,3 +161,53 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
     }
     assert!(skipped > 300, "certificates with nothing else on their lines are no hits: {skipped}");
 }
+
+/// An armor header is no line of the body, even with a value as wide as one: a token in it is read.
+#[test]
+fn a_token_in_an_armor_header_is_read() {
+    let mut rng = Rng(0x0DDB_A115_0DDB_A115);
+    let scanner = Scanner::default();
+    let mut read = 0;
+    for _ in 0..50 {
+        let token = rng.text(BASE64, 64);
+        let body = [rng.text(BASE64, 64), rng.text(BASE64, 64)];
+        for header in ["Comment: ", "Comment: my key "] {
+            if by_line(&scanner, &format!("{header}{token}"), 0).contains(&token) {
+                continue;
+            }
+            read += 1;
+            let [first, second] = &body;
+            let block = |before: &str| {
+                let lines = ["-----BEGIN PGP PUBLIC KEY BLOCK-----", &format!("{header}{token}"), "", first, second];
+                lines.iter().chain(&["-----END PGP PUBLIC KEY BLOCK-----"]).map(|line| format!("{before}{line}\n")).collect::<String>()
+            };
+            for before in ["", " ", "+", "10:00:01 ", "10:00:01 host app[12]: "] {
+                let text = block(before);
+                for out in [by_line(&scanner, &text, 0), by_line(&scanner, &text, 1), as_list(&scanner, &text)] {
+                    assert!(!out.contains(&token), "{text}\n{out}");
+                }
+            }
+            // The header is on the new side only, below the old body.
+            let text = format!(
+                " -----BEGIN PGP PUBLIC KEY BLOCK-----\n-{first}\n+{header}{token}\n+{second}\n -----END PGP PUBLIC KEY BLOCK-----\n"
+            );
+            assert!(!by_line(&scanner, &text, 1).contains(&token), "{text}");
+        }
+    }
+    assert!(read > 50, "most random tokens are hits: {read}");
+}
+
+/// A name that a log writes before every line, with a number that may change, is no armor header.
+#[test]
+fn a_certificate_after_a_name_on_each_line_is_public() {
+    let mut rng = Rng(0x5EED_0BAD_5EED_0BAD);
+    let scanner = Scanner::default();
+    for _ in 0..50 {
+        let certificate = certificate(&mut rng);
+        for name in ["Dec 26 10:00:01 host app[12]: ", "ca.pem:N: ", "N: "] {
+            let text: String = (10..).zip(&certificate).map(|(n, line)| format!("{}{line}\n", name.replace('N', &n.to_string()))).collect();
+            assert_eq!(by_line(&scanner, &text, 0), text);
+            assert_eq!(as_list(&scanner, &text), text);
+        }
+    }
+}

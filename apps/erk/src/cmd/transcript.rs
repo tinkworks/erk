@@ -329,7 +329,10 @@ fn process_keyed(
             let mut out = Vec::with_capacity(items.len());
             // The items may be the lines of a text, as a patch's are.
             let none = Blocks::default();
-            let blocks = judge.scanner.blocks_of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>(), field.element());
+            let lines: Vec<_> = items.iter().map(Value::as_str).collect();
+            // An item is replaced for a hit below it too ([`scan_text`]). One that cannot be judged fails there.
+            let below = |item: &str| scan_below(item, judge).map_or(true, |found| !found.is_empty());
+            let blocks = judge.scanner.blocks_of_list_with(&lines, field.element(), &below);
             for (index, item) in items.iter().enumerate() {
                 let blocks = blocks.get(index).unwrap_or(&none);
                 out.push(process_keyed(item, field.element(), blocks, judge, line, &FieldPath::Index(path, index), hits)?);
@@ -451,6 +454,31 @@ mod tests {
         assert_eq!(FieldPath::Key(&FieldPath::Key(&dollar, "$"), "a").to_string(), "a");
         assert_eq!(FieldPath::Key(&FieldPath::Key(&FieldPath::Root, "a"), "$").to_string(), "a.$");
         assert_eq!(FieldPath::Key(&FieldPath::Key(&FieldPath::Index(&dollar, 1), "$"), "a").to_string(), "[1].$.a");
+    }
+
+    /// The lines of a certificate as a patch in a list has them, their `/` still escaped: an item with one is
+    /// a hit at the level below, so the items without one must be hits in the same run.
+    #[test]
+    fn a_list_with_an_escaped_certificate_is_redacted_the_same_twice() {
+        let alphabet: Vec<char> = ('A'..='Z').chain('a'..='z').chain('0'..='9').collect();
+        let body = |seed: usize| -> String { (0..64).map(|i| alphabet[(i * 23 + seed) % alphabet.len()]).collect() };
+        let slashed = |seed: usize| body(seed).replacen(['A', 'b'], "/", 2);
+        let certificate = |lines: [String; 3]| {
+            let line = |text: &str| Value::String(format!("+    \"{}\",", text.replace('/', "\\/")));
+            let mut items = vec![line("-----BEGIN CERTIFICATE-----")];
+            items.extend(lines.iter().map(|text| line(text)));
+            items.push(line("-----END CERTIFICATE-----"));
+            Value::Array(items)
+        };
+        let escaped = certificate([slashed(1), body(5), slashed(9)]);
+        let (once, _) = line(&escaped);
+        for item in &once.as_array().expect("a list")[1..4] {
+            assert!(item.as_str().is_some_and(|item| item.contains("[ERK:")), "with or without a slash: {once}");
+        }
+        assert_eq!(line(&once), (once.clone(), vec![]), "redacting twice");
+        // With nothing escaped the block is public.
+        let plain = certificate([body(1), body(5), body(9)]);
+        assert_eq!(line(&plain), (plain.clone(), vec![]));
     }
 
     #[test]

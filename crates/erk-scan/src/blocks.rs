@@ -31,6 +31,8 @@ struct Parts<'a> {
     text: &'a [u8],
     field: Field,
     spans: Vec<Range<usize>>,
+    /// Whether the caller finds more in a part, by its index, than a scan of it does.
+    finds_more: &'a dyn Fn(usize) -> bool,
 }
 
 impl Parts<'_> {
@@ -67,6 +69,7 @@ impl Parts<'_> {
         let Some((span, part)) = self.spans.get(index).and_then(|span| Some((span, self.text.get(span.clone())?))) else { return true };
         // A scan that fails here fails again when the caller scans the part.
         scanner.scan_part(self.field, part, &blocks.within(span.clone())).map_or(true, |scan| !scan.report.findings().is_empty())
+            || (self.finds_more)(index)
     }
 }
 
@@ -107,13 +110,20 @@ impl Scanner {
             at = end.saturating_add(1);
             span
         });
-        Parts { text, field: Field::NONE, spans: spans.collect() }.blocks(self, keys, public)
+        Parts { text, field: Field::NONE, spans: spans.collect(), finds_more: &|_| false }.blocks(self, keys, public)
     }
 
     /// The blocks of a text that comes as a list of its lines, for each line its own. The caller scans
     /// each as the value of `field`. `None` is an item that is no text, which ends a block. Empty when no
     /// line holds a header, so most lists cost one search.
     pub fn blocks_of_list(&self, lines: &[Option<&str>], field: Field) -> Vec<Blocks> {
+        self.blocks_of_list_with(lines, field, &|_| false)
+    }
+
+    /// [`Self::blocks_of_list`] for a caller that reads more of a line than [`Self::scan_part`] does, such as
+    /// text escaped in it: `finds_more` says whether that has a hit. A public block with such a line is left
+    /// out, as one with any other hit is. It is asked only about the lines of public blocks.
+    pub fn blocks_of_list_with(&self, lines: &[Option<&str>], field: Field, finds_more: &dyn Fn(&str) -> bool) -> Vec<Blocks> {
         if !lines.iter().flatten().any(|line| find_from(line.as_bytes(), 0, BEGIN).is_some()) {
             return Vec::new();
         }
@@ -126,7 +136,8 @@ impl Scanner {
             text.push(b'\n');
         }
         let (keys, public) = find(&text);
-        let blocks = Parts { text: &text, field, spans: spans.clone() }.blocks(self, keys, public);
+        let finds_more = |index: usize| lines.get(index).copied().flatten().is_some_and(finds_more);
+        let blocks = Parts { text: &text, field, spans: spans.clone(), finds_more: &finds_more }.blocks(self, keys, public);
         spans.into_iter().map(|span| blocks.within(span)).collect()
     }
 }

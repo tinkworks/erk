@@ -135,6 +135,7 @@ pub(crate) fn is_on_each_side(input: &[u8], block: &std::ops::Range<usize>) -> b
 pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool {
     let bytes = input.get(block.clone()).unwrap_or_default();
     let diff = first_of_line(input, block.start).is_some_and(|b| b" +-".contains(&b));
+    let own = name_before_header(input, block.start);
     let (mut old, mut new) = (Body::default(), Body::default());
     let mut at = 0;
     while at < bytes.len() {
@@ -147,8 +148,9 @@ pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool 
         }
         let text = trimmed(text);
         let text = find(text, DASHES).map_or(text, |dashes| text.get(..dashes).unwrap_or_default());
-        let run = text.get(text.len().saturating_sub(trailing_base64(text))..).unwrap_or_default();
-        if (marker != Some(b'+') && !old.takes(run)) || (marker != Some(b'-') && !new.takes(run)) {
+        let (before, run) = text.split_at(text.len().saturating_sub(trailing_base64(text)));
+        let header = is_armor_header(before, &own);
+        if (marker != Some(b'+') && !old.takes(run, header)) || (marker != Some(b'-') && !new.takes(run, header)) {
             return false;
         }
         at = next;
@@ -169,10 +171,13 @@ struct Body {
 }
 
 impl Body {
-    /// Whether a line with `run` at its end may come next.
-    fn takes(&mut self, run: &[u8]) -> bool {
+    /// Whether a line with `run` at its end may come next. A `header` may only stand above the body.
+    fn takes(&mut self, run: &[u8], header: bool) -> bool {
+        if header {
+            return self.width.is_none();
+        }
         if run.is_empty() || is_checksum(run) || (self.width.is_none() && run.len() < FULL) {
-            // An empty line, the checksum or a header.
+            // An empty line, the checksum or a short line above the body.
             return true;
         }
         let digits = run.strip_suffix(b"==").or_else(|| run.strip_suffix(b"=")).unwrap_or(run);
@@ -208,6 +213,7 @@ fn characters(run: &[u8]) -> usize {
 /// else is on a line, such as a time stamp or an armor header, may hold a secret.
 pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
     let bytes = input.get(block.clone()).unwrap_or_default();
+    let own = name_before_header(input, block.start);
     let mut parts = Vec::new();
     let (mut at, mut body) = (0, false);
     while at < bytes.len() {
@@ -216,6 +222,8 @@ pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<s
         let dashes = if at == 0 { Some(0) } else { find(text, DASHES) };
         let line = text.get(..dashes.unwrap_or(text.len())).unwrap_or_default();
         let run = trailing_base64(line);
+        // The value of a header is read, however much it looks like a line of the body.
+        let run = if is_armor_header(line.get(..line.len().saturating_sub(run)).unwrap_or_default(), &own) { 0 } else { run };
         // Before the first full line there are only headers.
         body |= run >= FULL;
         let from = line.len().saturating_sub(if body { run } else { 0 });
@@ -226,6 +234,30 @@ pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<s
         at = next;
     }
     parts
+}
+
+/// Whether a line with `before` before its base64 is a header of the armor, `Name: value`, and not a line of the
+/// body. A log may write a name before every line (`host app[12]: `): `own` is the one before BEGIN.
+fn is_armor_header(before: &[u8], own: &[u8]) -> bool {
+    let name = name_letters(before);
+    !name.is_empty() && name != own
+}
+
+/// The letters of the last name with a `: ` after it in `before`. Its digits may count the lines, and a
+/// diff's marker may stand before it.
+fn name_letters(before: &[u8]) -> Vec<u8> {
+    let Some(colon) = before.windows(2).rposition(|two| two == b": ") else { return Vec::new() };
+    let name = before.get(..colon).unwrap_or_default().rsplit(|&b| b == b' ' || b == b'\t').next().unwrap_or_default();
+    name.iter().copied().filter(u8::is_ascii_alphabetic).collect()
+}
+
+/// [`name_letters`] of what stands before the BEGIN at `begin` on its line.
+fn name_before_header(input: &[u8], begin: usize) -> Vec<u8> {
+    let Some(own) = before_header(input, begin) else { return Vec::new() };
+    let before = input.get(begin.saturating_sub(own)..begin).unwrap_or_default();
+    // A line break may be an escaped one.
+    let start = (0..before.len()).rev().find_map(|at| line_break(before, at).map(|len| at.saturating_add(len))).unwrap_or(0);
+    name_letters(before.get(start..).unwrap_or_default())
 }
 
 /// Whether `run` is the checksum line of PGP armor, after the marker of an added line if it is one.
