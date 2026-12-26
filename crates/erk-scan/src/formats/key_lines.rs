@@ -129,34 +129,52 @@ pub(crate) fn is_on_each_side(input: &[u8], block: &std::ops::Range<usize>) -> b
     first.is_some() && text.split(|&b| b == b'\n').skip(1).all(|line| line.first().copied() == first)
 }
 
-/// Whether the lines of `block`, a block of `input` with its END line, are those of one body: base64 and
-/// not `NAME=` and a value, all of one width but for the last, and complete. In a diff each side has its own body. Text
-/// after the base64 already ends the walk of [`end`].
-pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool {
-    let bytes = input.get(block.clone()).unwrap_or_default();
+/// The parts of `block`, a public block of `input` from its BEGIN to its END line, that hold nothing but the
+/// block: its BEGIN, the base64 of each line of its body, and its END. What else is on a line, such as a time
+/// stamp or an armor header, may hold a secret.
+///
+/// `None` if its lines are not those of one body, on each side of a diff: base64 and not `NAME=` and a value,
+/// all of one width but for the last, and complete. A line counts as one of the body here or its base64 is no
+/// part of the block, so nothing is skipped that was not looked at.
+pub(crate) fn public_parts(input: &[u8], block: &std::ops::Range<usize>) -> Option<Vec<std::ops::Range<usize>>> {
+    let bytes = input.get(block.clone())?;
+    let label = find(bytes.get(BEGIN.len()..)?, DASHES)?;
+    let mut at = BEGIN.len().saturating_add(label).saturating_add(DASHES.len());
+    let footer = bytes.windows(END.len()).rposition(|part| part == END)?;
+    let blanks = is_flat(bytes.get(at..)?);
     let diff = first_of_line(input, block.start).is_some_and(|b| b" +-".contains(&b));
-    let own = names_before_header(input, block.start);
+    let own = own_of_header(input, block.start);
+    let mut parts = Vec::new();
+    parts.push(0..at);
     let (mut old, mut new) = (Body::default(), Body::default());
-    let mut at = 0;
-    while at < bytes.len() {
-        let (end, next) = line_of(bytes, at);
-        let mut text = bytes.get(at..end).unwrap_or_default();
-        let starts = at.checked_sub(1).and_then(|before| bytes.get(before)) == Some(&b'\n');
+    let body = bytes.get(..footer)?;
+    while at < footer {
+        let (end, next) = line_of(body, at, blanks);
+        let mut text = body.get(at..end)?;
+        let starts = at.checked_sub(1).and_then(|before| body.get(before)) == Some(&b'\n');
         let marker = text.first().copied().filter(|_| diff && starts);
         if marker.is_some() {
-            text = text.get(1..).unwrap_or_default();
+            text = text.get(1..)?;
+            at = at.saturating_add(1);
         }
-        let text = trimmed(text);
-        let text = text.get(..end_line_at(text, next >= bytes.len())).unwrap_or_default();
+        // What stands before the END on its line ends with no marks of its own.
+        let text = if end == footer { text } else { trimmed(text) };
         let (before, run) = text.split_at(text.len().saturating_sub(trailing_base64(text)));
-        let header = is_armor_header(before, &own);
-        if (marker != Some(b'+') && !old.takes(run, header)) || (marker != Some(b'-') && !new.takes(run, header)) {
-            return false;
+        let of_body = is_of_body(before, &own);
+        // A line with no marker is on both sides.
+        let in_old = marker == Some(b'+') || old.takes(run, of_body)?;
+        let in_new = marker == Some(b'-') || new.takes(run, of_body)?;
+        if in_old && in_new {
+            let from = at.saturating_add(before.len());
+            parts.push(from..from.saturating_add(run.len()));
         }
         at = next;
     }
+    parts.push(footer..bytes.len());
     // Four characters hold three bytes, and `=` fills the last four.
-    old.characters.is_multiple_of(4) && new.characters.is_multiple_of(4)
+    let whole = old.characters.is_multiple_of(4) && new.characters.is_multiple_of(4);
+    let moved = |part: std::ops::Range<usize>| block.start.saturating_add(part.start)..block.start.saturating_add(part.end);
+    whole.then(|| parts.into_iter().map(moved).collect())
 }
 
 /// The lines of a body so far.
@@ -171,24 +189,23 @@ struct Body {
 }
 
 impl Body {
-    /// Whether a line with `run` at its end may come next. A `header` may only stand above the body.
-    fn takes(&mut self, run: &[u8], header: bool) -> bool {
-        if header {
-            return self.width.is_none();
-        }
-        if run.is_empty() || is_checksum(run) || (self.width.is_none() && run.len() < FULL) {
-            // An empty line, the checksum or a short line above the body.
-            return true;
+    /// Whether the line with `run` at its end is one of the body, or `None` if no such line may come next.
+    /// `of_body` says whether what stands before the run may stand before a line of the body.
+    fn takes(&mut self, run: &[u8], of_body: bool) -> Option<bool> {
+        let above = self.width.is_none();
+        if run.is_empty() || (is_checksum(run) && of_body) || (above && (!of_body || run.len() < FULL)) {
+            // An empty line, the checksum, or a line above the body.
+            return Some(false);
         }
         let digits = run.strip_suffix(b"==").or_else(|| run.strip_suffix(b"=")).unwrap_or(run);
         let len = characters(run);
         let width = *self.width.get_or_insert(len);
-        if self.ended || len > width || digits.contains(&b'=') {
-            return false;
+        if !of_body || self.ended || len > width || digits.contains(&b'=') {
+            return None;
         }
         self.ended = len < width;
         self.characters = self.characters.saturating_add(len);
-        true
+        Some(true)
     }
 }
 
@@ -209,75 +226,26 @@ fn characters(run: &[u8]) -> usize {
     run.len().saturating_sub(escapes).saturating_sub(long.saturating_mul(4))
 }
 
-/// The BEGIN line, the base64 of each line and the END line of `block`, a public block of `input`. What
-/// else is on a line, such as a time stamp or an armor header, may hold a secret.
-pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
-    let bytes = input.get(block.clone()).unwrap_or_default();
-    let own = names_before_header(input, block.start);
-    let mut parts = Vec::new();
-    let (mut at, mut body) = (0, false);
-    while at < bytes.len() {
-        let (end, next) = line_of(bytes, at);
-        let text = trimmed(bytes.get(at..end).unwrap_or_default());
-        let dashes = if at == 0 { 0 } else { end_line_at(text, next >= bytes.len()) };
-        let line = text.get(..dashes).unwrap_or_default();
-        let run = trailing_base64(line);
-        // The value of a header is read, however much it looks like a line of the body.
-        let run = if is_armor_header(line.get(..line.len().saturating_sub(run)).unwrap_or_default(), &own) { 0 } else { run };
-        // Before the first full line there are only headers.
-        body |= run >= FULL;
-        let from = line.len().saturating_sub(if body { run } else { 0 });
-        if from < text.len() && (body || dashes < text.len()) {
-            let start = block.start.saturating_add(at);
-            parts.push(start.saturating_add(from)..start.saturating_add(text.len()));
-        }
-        at = next;
-    }
-    parts
+/// Whether the base64 after `before` on a line is the body's, and not the value of an armor header or anything
+/// else: only marks, blanks and digits stand before it, or the same as before BEGIN (`own`), as a log has it.
+fn is_of_body(before: &[u8], own: &[u8]) -> bool {
+    let before = without_marks(before);
+    before.is_empty() || before == own
 }
 
-/// Where the END line starts in `text`, a line of a block, or else its length. Only the `last` line of a block
-/// holds it: dashes in a header or in what a log writes before a line are read like the rest of it.
-fn end_line_at(text: &[u8], last: bool) -> usize {
-    let at = if last { text.windows(END.len()).rposition(|part| part == END) } else { None };
-    at.unwrap_or(text.len())
+/// `before` without its digits, which may count the lines or tell the time, its blanks, and the marks of a
+/// diff, a comment or a string.
+fn without_marks(before: &[u8]) -> Vec<u8> {
+    before.iter().copied().filter(|b| !b.is_ascii_digit() && !is_mark(*b) && !b"+-/*#;%".contains(b)).collect()
 }
 
-/// Whether a line with `before` before its base64 is a header of the armor, `Name: value`, and not a line of the
-/// body. A log may write a name before every line (`host app[12]: `): `own` are the ones before BEGIN.
-fn is_armor_header(before: &[u8], own: &Names) -> bool {
-    let names = names(before);
-    names.count > 0 && names != *own
-}
-
-/// The names with a `: ` after them that stand before something on a line.
-#[derive(Default, PartialEq, Eq)]
-struct Names {
-    /// How many there are: a header after a log's own name has one more, whatever its letters.
-    count: usize,
-    /// The letters of the last one, maybe none. Its digits may count the lines, and a diff's marker may stand
-    /// before it.
-    last: Vec<u8>,
-}
-
-/// The [`Names`] in `before`.
-fn names(before: &[u8]) -> Names {
-    let is_end = |two: &[u8]| two == b": ";
-    let Some(colon) = before.windows(2).rposition(is_end) else { return Names::default() };
-    let name = before.get(..colon).unwrap_or_default().rsplit(|&b| b == b' ' || b == b'\t').next().unwrap_or_default();
-    Names {
-        count: before.windows(2).filter(|two| is_end(two)).count(),
-        last: name.iter().copied().filter(u8::is_ascii_alphabetic).collect(),
-    }
-}
-
-/// The [`Names`] that stand before the BEGIN at `begin` on its line.
-fn names_before_header(input: &[u8], begin: usize) -> Names {
-    let Some(own) = before_header(input, begin) else { return Names::default() };
+/// [`without_marks`] of what stands before the BEGIN at `begin` on its line.
+fn own_of_header(input: &[u8], begin: usize) -> Vec<u8> {
+    let Some(own) = before_header(input, begin) else { return Vec::new() };
     let before = input.get(begin.saturating_sub(own)..begin).unwrap_or_default();
     // A line break may be an escaped one.
     let start = (0..before.len()).rev().find_map(|at| line_break(before, at).map(|len| at.saturating_add(len))).unwrap_or(0);
-    names(before.get(start..).unwrap_or_default())
+    without_marks(before.get(start..).unwrap_or_default())
 }
 
 /// Whether `run` is the checksum line of PGP armor, after the marker of an added line if it is one.
@@ -287,10 +255,11 @@ fn is_checksum(run: &[u8]) -> bool {
 }
 
 /// Where the line of `block` that starts at `at` ends and the next one starts, whatever is on it.
-fn line_of(block: &[u8], at: usize) -> (usize, usize) {
+fn line_of(block: &[u8], at: usize, blanks: bool) -> (usize, usize) {
     let mut end = at;
     while end < block.len() {
-        if let Some(len) = line_break(block, end) {
+        let len = if blanks && block.get(end) == Some(&b' ') { Some(1) } else { line_break(block, end) };
+        if let Some(len) = len {
             return (end, end.saturating_add(len));
         }
         end = end.saturating_add(1);

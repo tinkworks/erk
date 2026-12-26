@@ -279,7 +279,7 @@ impl Detector for Entropy {
                         word = None;
                         chunk = None;
                     }
-                    PemEnd::Lines(end) => public = key_lines::public_parts(input, at..end),
+                    PemEnd::Lines(parts) => public = parts,
                 }
                 continue;
             }
@@ -812,7 +812,7 @@ fn pem_block_end(input: &[u8], at: usize) -> Option<PemEnd> {
     if contains(label, b"PRIVATE") {
         return crate::formats::PrivateKeyBlock::block_end(input, at).map(PemEnd::Whole);
     }
-    public_block_end(input, at).map(|(end, bare)| if bare { PemEnd::Whole(end) } else { PemEnd::Lines(end) })
+    public_block_end(input, at).map(|(end, parts)| parts.map_or(PemEnd::Whole(end), PemEnd::Lines))
 }
 
 /// Where a PEM block ends that the detector skips.
@@ -820,11 +820,12 @@ enum PemEnd {
     /// All of it is skipped.
     Whole(usize),
     /// Only its own part of each line is ([`key_lines::public_parts`]).
-    Lines(usize),
+    Lines(Vec<Range<usize>>),
 }
 
-/// Where the public block ends that starts at `at`, and whether its lines are bare or indented.
-pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<(usize, bool)> {
+/// Where the public block ends that starts at `at`, and its own part of each line if they are not just bare
+/// or indented ([`key_lines::public_parts`]).
+pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<(usize, Option<Vec<Range<usize>>>)> {
     let label_start = at.saturating_add(PEM_BEGIN.len());
     let label = pem_label(input.get(label_start..)?)?;
     if !PUBLIC_PEM_LABELS.contains(&label) {
@@ -832,15 +833,13 @@ pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<(usize, bool)>
     }
     let marked = matches!(at.checked_sub(1).and_then(|before| input.get(before)), Some(b'+' | b'-'));
     if !marked && let Some(end) = bare_block_end(input, at, label) {
-        return Some((end, true));
+        return Some((end, None));
     }
     let body = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
     let end = key_lines::end(input, at, body, MAX_PEM_BLOCK)?;
-    let whole = end.label == Some(label)
-        && end.at <= at.saturating_add(MAX_PEM_BLOCK)
-        && key_lines::is_on_each_side(input, &(at..end.at))
-        && key_lines::is_one_body(input, &(at..end.at));
-    whole.then_some((end.at, false))
+    let whole = end.label == Some(label) && end.at <= at.saturating_add(MAX_PEM_BLOCK) && key_lines::is_on_each_side(input, &(at..end.at));
+    let parts = whole.then(|| key_lines::public_parts(input, &(at..end.at))).flatten()?;
+    Some((end.at, Some(parts)))
 }
 
 /// [`pem_block_end`] for a public block whose lines are bare or indented, through its END line.

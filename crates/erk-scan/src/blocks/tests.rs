@@ -131,7 +131,25 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
             }
         }
         let layout = rng.below(9);
+        let mut replaced = false;
+        if layout == 5 && certificate.len() > 5 && tokens.is_empty() {
+            // A line of the body on the old side, and a token in its place on the new one. The token is not as
+            // wide as a line, and a full line follows, or it could be one.
+            replaced = true;
+            let at = 1 + rng.below(certificate.len() - 4);
+            let len = rng.one(&[20, 24, 32, 36, 40, 44, 60, 68, 96]);
+            tokens.push(rng.text(BASE64, len));
+            let new = format!("+{}", tokens.last().expect("just pushed"));
+            certificate[at].insert(0, '-');
+            certificate.insert(at + usize::from(rng.below(3) > 0), new);
+        }
         for line in &mut certificate {
+            if replaced {
+                if !line.starts_with(['+', '-']) || line.starts_with("-----") {
+                    line.insert(0, ' ');
+                }
+                continue;
+            }
             let before = match layout {
                 0 => String::new(),
                 1 => "+".to_owned(),
@@ -182,6 +200,30 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
         }
     }
     assert!(skipped > 200, "certificates with nothing else on their lines are no hits: {skipped}");
+}
+
+/// A block with blanks for its line breaks, as in an environment variable, is read like one with lines.
+#[test]
+fn a_token_in_a_block_on_one_line_is_read() {
+    let mut rng = Rng(0x0F1A_7000_0F1A_7000);
+    let scanner = Scanner::default();
+    let (mut public, mut read) = (0, 0);
+    for _ in 0..40 {
+        let mut words = certificate(&mut rng);
+        let line = |words: &[String]| format!("CERT=\"{}\"\n", words.join(" "));
+        for out in [by_line(&scanner, &line(&words), 0), whole(&scanner, &line(&words))] {
+            public += usize::from(out == line(&words));
+        }
+        let token = rng.text(BASE64, 44);
+        let at = 2 + rng.below(words.len() - 3);
+        words.insert(at, token.clone());
+        if words.len() > 5 && !whole(&scanner, &token).contains(&token) {
+            read += 1;
+            assert!(!by_line(&scanner, &line(&words), 0).contains(&token), "{words:?}");
+            assert!(!whole(&scanner, &line(&words)).contains(&token), "{words:?}");
+        }
+    }
+    assert!(public > 70 && read > 10, "{public} {read}");
 }
 
 /// An armor header is no line of the body, even with a value as wide as one: a token in it is read.

@@ -82,10 +82,10 @@ fn find(text: &[u8]) -> (Vec<Range<usize>>, Vec<Public>) {
         if let Some(end) = PrivateKeyBlock::block_end(text, start) {
             keys.extend(key_lines::parts(text, start..end));
             at = end;
-        } else if let Some((end, _)) = crate::entropy::public_block_end(text, start) {
+        } else if let Some((end, parts)) = crate::entropy::public_block_end(text, start) {
             // Read line by line, a line that is not like the others is a hit.
-            if key_lines::is_one_body(text, &(start..end)) {
-                public.push((start..end, key_lines::public_parts(text, start..end)));
+            if let Some(parts) = parts.or_else(|| key_lines::public_parts(text, &(start..end))) {
+                public.push((start..end, parts));
             }
             at = end;
         }
