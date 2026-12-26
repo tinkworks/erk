@@ -497,6 +497,32 @@ pub fn private_key_lines(input: &[u8]) -> Vec<Range<usize>> {
     lines
 }
 
+/// [`private_key_lines`] of a text that comes as a list of its lines, as a patch in JSON does: for each of
+/// `lines` the ranges of it that belong to a key. An empty list when none holds a header, so most lists
+/// cost one search. `None` is an item that is no text, which ends a block.
+pub fn private_keys_in_list(lines: &[Option<&str>]) -> Vec<Vec<Range<usize>>> {
+    if !lines.iter().flatten().any(|line| find_from(line.as_bytes(), 0, BEGIN).is_some()) {
+        return Vec::new();
+    }
+    let mut text = Vec::new();
+    let mut spans = Vec::with_capacity(lines.len());
+    for line in lines {
+        let start = text.len();
+        text.extend_from_slice(line.map_or(b"\0".as_slice(), str::as_bytes));
+        spans.push(start..text.len());
+        text.push(b'\n');
+    }
+    let mut keys = private_key_lines(&text).into_iter().peekable();
+    let mut in_line = |span: Range<usize>| {
+        let mut found = Vec::new();
+        while let Some(key) = keys.next_if(|key| key.start < span.end) {
+            found.push(key.start.saturating_sub(span.start)..key.end.min(span.end).saturating_sub(span.start));
+        }
+        found
+    };
+    spans.into_iter().map(&mut in_line).collect()
+}
+
 impl Detector for PrivateKeyBlock {
     fn kind(&self) -> Kind {
         Kind::of::<Self>()

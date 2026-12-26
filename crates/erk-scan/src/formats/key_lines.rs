@@ -407,16 +407,35 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_key_in_a_list_are_found_item_by_item() {
+        let k = key(8);
+        let marked: Vec<String> = k.iter().map(|line| format!("+{line}")).collect();
+        let list: Vec<Option<&str>> = std::iter::once(Some(" key: |")).chain(marked.iter().map(|line| Some(line.as_str()))).collect();
+        let found = crate::private_keys_in_list(&list);
+        assert_eq!(found[0], []);
+        for (line, ranges) in marked.iter().zip(&found[1..]) {
+            assert_eq!(ranges.iter().map(|range| line[range.clone()].trim_start_matches('+')).collect::<Vec<_>>(), [&line[1..]]);
+        }
+        // An item that is no text ends the block, and a list with no header is not read at all.
+        let cut = [list[1], None, list[2]];
+        assert_eq!(crate::private_keys_in_list(&cut), [vec![], vec![], vec![]]);
+        assert_eq!(crate::private_keys_in_list(&list[2..4]), Vec::<Vec<std::ops::Range<usize>>>::new());
+    }
+
+    #[test]
     fn a_scan_with_keys_redacts_them_and_checks_them() {
         let scanner = Scanner::default();
-        let scan = scanner.scan_with_keys(b"  AAAA x", std::slice::from_ref(&(2..6))).expect("scans");
+        let scan = scanner.scan_with_keys(crate::Field::NONE, b"  AAAA x", std::slice::from_ref(&(2..6))).expect("scans");
         assert_eq!(crate::report::without_digests(&scan.redacted), "  [ERK:private-key-block] x");
         assert_eq!(scan.report.findings().len(), 1);
         for bad in [2..2, 2..9] {
-            assert!(matches!(scanner.scan_with_keys(b"  AAAA x", &[bad]), Err(crate::ScanError::InvalidHit { .. })));
+            assert!(matches!(scanner.scan_with_keys(crate::Field::NONE, b"  AAAA x", &[bad]), Err(crate::ScanError::InvalidHit { .. })));
         }
         let one = Scanner::default().with_limits(crate::Limits { max_hits: 1, ..crate::Limits::default() });
-        assert!(matches!(one.scan_with_keys(b"  AAAA x", &[2..3, 4..5]), Err(crate::ScanError::TooManyHits { limit: 1 })));
+        assert!(matches!(
+            one.scan_with_keys(crate::Field::NONE, b"  AAAA x", &[2..3, 4..5]),
+            Err(crate::ScanError::TooManyHits { limit: 1 })
+        ));
     }
 
     #[test]

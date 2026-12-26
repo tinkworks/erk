@@ -3785,6 +3785,29 @@ fn a_private_key_leaves_no_line_in_a_log_or_a_diff() {
     }
 }
 
+/// A patch in a transcript, and in the hook's input, is a list of lines.
+#[test]
+fn a_private_key_leaves_no_line_in_a_list_of_lines() {
+    let key = private_key_lines();
+    let lines: Vec<String> = key.iter().map(|line| format!("+{line}")).collect();
+    let entry = serde_json::json!({"toolUseResult": {"structuredPatch": [{"oldStart": 1, "lines": lines}]}});
+    let (code, out, err) = run_erk(&["redact", "--transcript"], format!("{entry}\n").as_bytes());
+    assert_eq!(code, Some(1), "{}", String::from_utf8_lossy(&err));
+    let out: serde_json::Value = serde_json::from_slice(&out).expect("JSON");
+    let redacted = out["toolUseResult"]["structuredPatch"][0]["lines"].as_array().expect("lines").clone();
+    assert_eq!(redacted.len(), 5);
+    for line in &redacted {
+        assert!(line.as_str().is_some_and(|line| line.contains("[ERK:private-key-block:")), "{redacted:?}");
+    }
+
+    let input = serde_json::json!({"hook_event_name": "PostToolUse", "tool_response": {"lines": lines}});
+    let (code, out, err) = run_erk(&["hook", "--redact"], input.to_string().as_bytes());
+    assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
+    let out = String::from_utf8(out).expect("UTF-8");
+    assert_eq!(out.matches("[ERK:private-key-block:").count(), 5, "{out}");
+    assert!(key.iter().all(|line| !out.contains(line.as_str())), "{out}");
+}
+
 /// Both sides of a key that was replaced are redacted, each marker kept.
 #[test]
 fn a_private_key_replaced_in_a_diff_leaves_no_line_of_either() {

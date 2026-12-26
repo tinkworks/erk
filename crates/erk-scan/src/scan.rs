@@ -134,11 +134,14 @@ impl Scanner {
         self.scan_as(value, Some(field), Vec::new())
     }
 
-    /// Scans `input` as [`Self::scan`] does, knowing that `keys` of it are parts of a private key: a line
+    /// Scans `input` as [`Self::scan_field`] does, knowing that `keys` of it are parts of a private key: a line
     /// of a text says nothing of the block it is in, so whoever scans line by line finds the blocks in the
     /// whole text first ([`private_key_lines`](crate::private_key_lines)). They are redacted and reported as
     /// `private-key-block`, and each takes a slot of the limit.
-    pub fn scan_with_keys(&self, input: &[u8], keys: &[Range<usize>]) -> Result<Scan, ScanError> {
+    pub fn scan_with_keys(&self, field: Field, input: &[u8], keys: &[Range<usize>]) -> Result<Scan, ScanError> {
+        if keys.is_empty() {
+            return self.scan_field(field, input);
+        }
         let kind = Kind::of::<crate::formats::PrivateKeyBlock>();
         if let Some(range) = keys.iter().find(|range| range.start >= range.end || range.end > input.len()) {
             return Err(ScanError::InvalidHit { kind, range: range.clone(), input_len: input.len() });
@@ -146,7 +149,8 @@ impl Scanner {
         if keys.len() > self.limits.max_hits {
             return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
         }
-        self.scan_as(input, None, keys.iter().map(|range| Hit { kind, range: widen_to_chars(input, range.clone()), label: None }).collect())
+        let hits = keys.iter().map(|range| Hit { kind, range: widen_to_chars(input, range.clone()), label: None }).collect();
+        self.scan_as(input, (field != Field::NONE).then_some(field), hits)
     }
 
     /// `hits` are the ones known before any detector runs.

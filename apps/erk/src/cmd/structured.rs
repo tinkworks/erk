@@ -29,7 +29,7 @@ use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::Path;
 
-use erk_scan::{DocFinding, Kind, Position, ReportDoc, ScanError, Scanner, private_key_lines};
+use erk_scan::{DocFinding, Field, Kind, Position, ReportDoc, ScanError, Scanner, private_key_lines};
 
 use super::io::{read_input, scanner};
 use super::place::{FilePath, Place};
@@ -124,7 +124,7 @@ impl KeyLines {
 }
 
 fn scan_line(scanner: &Scanner, content: &[u8], key: Option<Range<usize>>) -> Result<(Vec<u8>, Vec<LineHit>), ScanError> {
-    let scan = scanner.scan_with_keys(content, key.as_slice())?;
+    let scan = scanner.scan_with_keys(Field::NONE, content, key.as_slice())?;
     let hits = scan
         .report
         .findings()
