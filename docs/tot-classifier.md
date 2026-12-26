@@ -298,8 +298,8 @@ finite maps to `ClassifyError` or an invalid `Decision`, which keeps the hit.
 - **Context is bounded raw text.** A model sees at most `CONTEXT_BYTES` on each side and the
   candidate; it cannot see earlier or later text, and context may hold other secrets. It must stay
   local and must not echo bytes in decisions or errors.
-- **No measurement yet.** The performance figures above are budgets to verify in tot#12/#26; no
-  number is published here before it is measured.
+- **The throughput budget is not met on text full of candidates.** [evals.md](evals.md#23-corpus-with-the-tot-classifier)
+  has the measurement. The p99 budget has none yet.
 
 ## Open questions for the owner
 

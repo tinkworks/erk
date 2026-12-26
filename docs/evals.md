@@ -133,9 +133,9 @@ The commands, the policies and what follows from the numbers are in
 
 The model's cost, measured the same day with a release build (`cargo build --release -p erk
 --features tot-classifier`): `erk scan` of the corpus texts repeated 100 times (1,910,400 bytes, 13
-entropy candidates in each 19 KB), median of 9 runs taken in turn on a busy machine, took 43 ms
-without a model, 55 ms with the linear one and 75 ms with trees of the same number and depth as the pinned ones. Loading the trees is about 5 ms
-of that, once per process, and a candidate about 20 µs. That is over the 10% budget of
+entropy candidates in each 19 KB), median of 9 runs taken in turn on a busy machine, took 53 ms
+without a model, 64 ms with the linear one and 97 ms with the pinned trees. Loading the trees is about 5 ms
+of that, once per process, and a candidate about 30 µs. That is over the 10% budget of
 [tot-classifier.md](tot-classifier.md#performance-budget) on this text, which has far more candidates
 than [real text](#real-text): 10 findings in 52.7 MB there.
 
