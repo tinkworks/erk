@@ -147,7 +147,7 @@ fn process_log(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome,
     let max_hits = scanner.limits().max_hits;
     let mut redacted = Vec::with_capacity(input.len());
     let mut hits = Vec::new();
-    let blocks = Blocks::of(&input);
+    let blocks = scanner.blocks_of(&input, 0);
     let mut next = 0usize;
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
         let (content, ending) = split_ending(chunk);
@@ -335,7 +335,7 @@ fn process_diff(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome
     let mut hunk: Option<Hunk> = None;
     let mut saw_hunk = false;
     let mut last_line = 0usize;
-    let blocks = Blocks::of(&input);
+    let blocks = scanner.blocks_of(&input, 1);
     let mut next = 0usize;
 
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {

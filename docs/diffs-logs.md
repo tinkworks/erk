@@ -21,9 +21,11 @@ Each line's content is scanned separately with the same scanner as plain `scan`/
 detectors plus any known secrets from `--state-dir`), so a secret cannot match across two lines. The one
 exception is a PEM block, which is found in the whole input first, whatever stands before its lines
 (a diff's marker, an indent, a time stamp). Each line of a private key is a `private-key-block` hit. The
-lines of a certificate or a public key are not read by the entropy detector, if the block has both its
-`-----BEGIN` and its `-----END` line on the same side of a diff; the other detectors read them. A very long line is scanned on its own in linear time; it is never truncated, and a secret near its
-end is still found.
+base64 of a certificate or a public key is not read by the entropy detector, if the block has both its
+`-----BEGIN` and its `-----END` line on the same side of a diff, its lines are of one width but for the
+last, and none of them holds a hit. The other detectors read it, and all of them read what stands before
+it on a line. A very long line is scanned on its own in linear time; it is never truncated, and a secret
+near its end is still found.
 
 Columns are 1-based byte columns within the scanned line content (after the one-byte diff prefix for
 diff content lines), matching plain `scan`'s byte column convention. A known-secret hit has kind

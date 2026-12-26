@@ -329,7 +329,7 @@ fn process_keyed(
             let mut out = Vec::with_capacity(items.len());
             // The items may be the lines of a text, as a patch's are.
             let none = Blocks::default();
-            let blocks = Blocks::of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>());
+            let blocks = judge.scanner.blocks_of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>(), field.element());
             for (index, item) in items.iter().enumerate() {
                 let blocks = blocks.get(index).unwrap_or(&none);
                 out.push(process_keyed(item, field.element(), blocks, judge, line, &FieldPath::Index(path, index), hits)?);

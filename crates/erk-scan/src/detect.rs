@@ -62,6 +62,12 @@ pub(crate) struct Pass {
     pub(crate) public: Vec<Range<usize>>,
 }
 
+/// Where the one of `ranges` ends that `at` is in. They are sorted and disjoint.
+pub(crate) fn end_of_range_at(ranges: &[Range<usize>], at: usize) -> Option<usize> {
+    let after = ranges.partition_point(|range| range.start <= at);
+    ranges.get(after.checked_sub(1)?).filter(|range| at < range.end).map(|range| range.end)
+}
+
 impl Pass {
     /// A pass over the value of `field`, if it is one, `public` parts of which are public.
     pub(crate) fn knowing(field: Option<crate::context::Field>, public: Vec<Range<usize>>) -> Self {
@@ -131,8 +137,7 @@ impl Hits {
 
     /// Where the public part of the text that `at` is in ends, if the scan was told of one.
     pub(crate) fn public_until(&self, at: usize) -> Option<usize> {
-        let after = self.pass.public.partition_point(|part| part.start <= at);
-        self.pass.public.get(after.checked_sub(1)?).filter(|part| at < part.end).map(|part| part.end)
+        end_of_range_at(&self.pass.public, at)
     }
 
     /// The most pushes this sink takes before [`overflowed`](Self::overflowed) is true: each push

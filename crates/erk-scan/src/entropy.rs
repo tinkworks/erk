@@ -230,6 +230,8 @@ impl Detector for Entropy {
         // The run of printable bytes the word is in, and how many hits there were when it started.
         let mut chunk: Option<(usize, usize)> = None;
         let mut at = 0;
+        // The lines of the last public block that has something around them.
+        let mut public: Vec<Range<usize>> = Vec::new();
         // Where the next PEM header is, which a skip must not pass.
         let mut pem = hits.next_prefix(input, self.pem, 0).unwrap_or(input.len());
         // Stops only once a hit was refused: the scan then fails, so no secret is left unredacted.
@@ -244,10 +246,22 @@ impl Detector for Entropy {
                     continue;
                 }
             }
-            if let Some(end) = hits.public_until(at) {
+            if let Some(end) = hits.public_until(at).or_else(|| crate::detect::end_of_range_at(&public, at)) {
+                // What stands right before it is read.
+                if let Some(start) = word.take()
+                    && at.saturating_sub(start) >= shortest
+                {
+                    self.word(input, start..at, hits);
+                }
+                if let Some((start, before)) = chunk.take()
+                    && hits.len() == before
+                {
+                    self.chunk(input, start..at, hits);
+                }
+                if hits.overflowed() {
+                    return;
+                }
                 at = end;
-                word = None;
-                chunk = None;
                 continue;
             }
             // The marker of a diff's line may stand right before a header.
@@ -257,11 +271,16 @@ impl Detector for Entropy {
             };
             if b == b'-'
                 && (word.is_none() || marked())
-                && let Some(end) = pem_block_end(input, at)
+                && let Some(block) = pem_block_end(input, at)
             {
-                at = end.max(at.saturating_add(1));
-                word = None;
-                chunk = None;
+                match block {
+                    PemEnd::Whole(end) => {
+                        at = end.max(at.saturating_add(1));
+                        word = None;
+                        chunk = None;
+                    }
+                    PemEnd::Lines(end) => public = key_lines::public_parts(input, at..end),
+                }
                 continue;
             }
             // A placeholder is part of the word it is in, as the secret it replaced was: so the
@@ -784,20 +803,28 @@ const PEM_HEADER_LIMIT: usize = 256;
 /// Linear: the body is read line by line and the walk stops at the first byte that is neither base64
 /// nor a line break; no body or header line holds `-----BEGIN `, so walks from two headers never
 /// cross.
-fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
+fn pem_block_end(input: &[u8], at: usize) -> Option<PemEnd> {
     let label_start = at.saturating_add(PEM_BEGIN.len());
     if !input.get(at..)?.starts_with(PEM_BEGIN) {
         return None;
     }
     let label = pem_label(input.get(label_start..)?)?;
     if contains(label, b"PRIVATE") {
-        return crate::formats::PrivateKeyBlock::block_end(input, at);
+        return crate::formats::PrivateKeyBlock::block_end(input, at).map(PemEnd::Whole);
     }
-    public_block_end(input, at)
+    public_block_end(input, at).map(|(end, bare)| if bare { PemEnd::Whole(end) } else { PemEnd::Lines(end) })
 }
 
-/// [`pem_block_end`] for public blocks alone.
-pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<usize> {
+/// Where a PEM block ends that the detector skips.
+enum PemEnd {
+    /// All of it is skipped.
+    Whole(usize),
+    /// Only its own part of each line is ([`key_lines::public_parts`]).
+    Lines(usize),
+}
+
+/// Where the public block ends that starts at `at`, and whether its lines are bare or indented.
+pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<(usize, bool)> {
     let label_start = at.saturating_add(PEM_BEGIN.len());
     let label = pem_label(input.get(label_start..)?)?;
     if !PUBLIC_PEM_LABELS.contains(&label) {
@@ -805,15 +832,15 @@ pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<usize> {
     }
     let marked = matches!(at.checked_sub(1).and_then(|before| input.get(before)), Some(b'+' | b'-'));
     if !marked && let Some(end) = bare_block_end(input, at, label) {
-        return Some(end);
+        return Some((end, true));
     }
     let body = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
     let end = key_lines::end(input, at, body, MAX_PEM_BLOCK)?;
     let whole = end.label == Some(label)
         && end.at <= at.saturating_add(MAX_PEM_BLOCK)
         && key_lines::is_on_each_side(input, &(at..end.at))
-        && key_lines::is_body_only(input.get(body..end.at)?);
-    whole.then_some(end.at)
+        && key_lines::is_one_body(input, &(at..end.at));
+    whole.then_some((end.at, false))
 }
 
 /// [`pem_block_end`] for a public block whose lines are bare or indented, through its END line.

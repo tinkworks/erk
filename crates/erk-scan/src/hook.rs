@@ -196,7 +196,7 @@ fn redact_value(value: &Value, field: Field, scanner: &Scanner, summary: &mut Su
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
             // The items may be the lines of a text: a patch, or a file read line by line.
-            let mut blocks = Blocks::of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>()).into_iter();
+            let mut blocks = scanner.blocks_of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>(), field.element()).into_iter();
             for item in items {
                 out.push(match (item, blocks.next()) {
                     (Value::String(text), Some(blocks)) => Value::String(redact_string(text, field.element(), &blocks, scanner, summary)?),
