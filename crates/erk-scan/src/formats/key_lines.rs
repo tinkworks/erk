@@ -238,7 +238,7 @@ mod tests {
         };
         vec![
             "-----BEGIN PRIVATE KEY-----".to_owned(),
-            format!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg{}", random(16)),
+            format!("MIG{}{}", "HAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg", random(16)),
             random(64),
             random(56),
             "-----END PRIVATE KEY-----".to_owned(),

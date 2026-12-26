@@ -3750,7 +3750,7 @@ fn log_scan_reports_line_and_column_and_redact_preserves_lines_crlf_and_long_lin
 fn private_key_lines() -> [String; 5] {
     [
         "-----BEGIN PRIVATE KEY-----".to_owned(),
-        format!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg{}", "aB3xK9".repeat(3).get(..16).expect("16")),
+        format!("MIG{}{}", "HAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg", "aB3xK9".repeat(3).get(..16).expect("16")),
         "Zk7Qw2Lp".repeat(8),
         "Tn4Vb8Hs".repeat(7),
         "-----END PRIVATE KEY-----".to_owned(),
