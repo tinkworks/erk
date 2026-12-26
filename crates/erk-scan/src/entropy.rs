@@ -63,7 +63,7 @@ use std::sync::Arc;
 use crate::anchors::PrefixId;
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
-use crate::formats::key_lines;
+use crate::formats::{blob, key_lines};
 use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
@@ -298,6 +298,17 @@ impl Detector for Entropy {
             } else if let Some(start) = word.take()
                 && at.saturating_sub(start) >= shortest
             {
+                // One that ends in this word is read with it: what follows it there may be a secret.
+                if let Some(end) = wrapped_block_end(input, start).filter(|&end| end > at) {
+                    // What stands before it is read, up to the word.
+                    if let Some((chunk_start, before)) = chunk.take()
+                        && hits.len() == before
+                    {
+                        self.chunk(input, chunk_start..start, hits);
+                    }
+                    at = end;
+                    continue;
+                }
                 self.word(input, start..at, hits);
                 if hits.overflowed() {
                     return;
@@ -760,7 +771,7 @@ const BASE64_PEM_SCAN: usize = 64 * 1024;
 const MAX_BASE64_PEM_SPAN: usize = BASE64_PEM_SCAN;
 /// The longest public PEM block skipped as public material; a longer block (or one with no matching
 /// `-----END` line within it) is read line by line, so the skip never needs unbounded lookahead.
-const MAX_PEM_BLOCK: usize = BASE64_PEM_SCAN;
+pub(crate) const MAX_PEM_BLOCK: usize = BASE64_PEM_SCAN;
 
 /// The label of a PEM header whose `-----BEGIN ` ends just before `rest`: upper case letters, digits,
 /// dots (`X9.42`) and spaces, then `-----`.
@@ -813,6 +824,13 @@ fn pem_block_end(input: &[u8], at: usize) -> Option<PemEnd> {
         return crate::formats::PrivateKeyBlock::block_end(input, at).map(PemEnd::Whole);
     }
     public_block_end(input, at).map(|(end, parts)| parts.map_or(PemEnd::Whole(end), PemEnd::Lines))
+}
+
+/// Where a whole image or certificate ends whose base64 is the word at `start`, after the marker of a diff
+/// if there is one, and goes on in the next lines ([`blob`]).
+fn wrapped_block_end(input: &[u8], start: usize) -> Option<usize> {
+    let marked = matches!(input.get(start), Some(b'+' | b'-'));
+    blob::end(input, start.saturating_add(usize::from(marked)), MAX_PEM_BLOCK)
 }
 
 /// Where a PEM block ends that the detector skips.

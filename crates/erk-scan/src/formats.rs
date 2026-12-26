@@ -26,6 +26,7 @@
 //!
 //! Scanning does no more than linear work per prefix found and never reads past the input.
 
+pub(crate) mod blob;
 pub(crate) mod key_lines;
 
 use std::ops::Range;

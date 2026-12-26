@@ -24,8 +24,10 @@ exception is a PEM block, which is found in the whole input first, whatever stan
 base64 of a certificate or a public key is not read by the entropy detector, if the block has both its
 `-----BEGIN` and its `-----END` line on the same side of a diff, its lines are of one width but for the
 last, and none of them holds a hit. The other detectors read it, and all of them read what stands before
-it on a line, and the armor headers above it (`Comment: …`). A very long line is scanned on its own in
-linear time; it is never truncated, and a secret near its end is still found.
+it on a line, and the armor headers above it (`Comment: …`). A wrapped image, or a certificate with no
+`-----BEGIN` line, is skipped under the same rules if it is whole (`crates/erk-scan/README.md`). A very
+long line is scanned on its own in linear time; it is never truncated, and a secret near its end is still
+found.
 
 Columns are 1-based byte columns within the scanned line content (after the one-byte diff prefix for
 diff content lines), matching plain `scan`'s byte column convention. A known-secret hit has kind
