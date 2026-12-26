@@ -501,6 +501,73 @@ fn certificates_and_public_keys_are_no_hit() {
     );
 }
 
+/// The lines of a certificate, each with `before` and `after` around it.
+fn certificate(seed: u64, before: &str, after: &str) -> String {
+    pem_block(seed, "CERTIFICATE", 6).lines().map(|line| format!("{before}{line}{after}")).collect()
+}
+
+#[test]
+fn a_certificate_is_no_hit_whatever_stands_around_its_lines() {
+    for seed in 150..170 {
+        for (before, after) in [
+            ("+", "\n"),
+            ("-", "\n"),
+            (" ", "\n"),
+            ("+    ", "\n"),
+            ("-\t", "\r\n"),
+            ("# ", "\n"),
+            ("> ", "\n"),
+            ("  \"", "\\n\"\n"),
+            ("  '", "\\n' +\n"),
+            ("    \"", "\",\n"),
+            ("2026-12-26T10:00:00Z INFO ", "\n"),
+            ("", "  \n"),
+        ] {
+            clean(&format!("start\n{}end\n", certificate(seed, before, after)));
+        }
+        // Both sides of one that was replaced, between the lines they share.
+        let (old, new) = (certificate(seed, "-", "\n"), certificate(seed + 100, "+", "\n"));
+        let body = |text: &str| text.lines().filter(|line| !line.contains("-----")).map(|line| format!("{line}\n")).collect::<String>();
+        clean(&format!(" -----BEGIN CERTIFICATE-----\n{}{} -----END CERTIFICATE-----\n", body(&old), body(&new)));
+    }
+    let pgp = pem_block(171, "PGP PUBLIC KEY BLOCK", 6)
+        .replacen("-----\n", "-----\nVersion: GnuPG v2\n\n", 1)
+        .replace("\n-----END", "\n=aB3x\n-----END");
+    clean(&pgp.lines().map(|line| format!("+{line}\n")).collect::<String>());
+}
+
+/// What only looks like a part of a certificate is read.
+#[test]
+fn a_line_that_may_not_be_a_certificates_is_read() {
+    let t = token(172, BASE64, 64);
+    let (begin, end) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+    let line = token(173, BASE64, 64);
+    for text in [
+        // In a diff, the line is on a side where the certificate has no BEGIN or no END line.
+        format!(" {begin}\n+{t}\n-{end}\n"),
+        format!("-{begin}\n {line}\n+{t}\n {end}\n"),
+        format!("+{begin}\n+{line}\n {t}\n+{end}\n"),
+        format!("+{begin}\n+{line}\n-{t}\n+{end}\n"),
+        format!("-{begin}\n+{t}\n-{end}\n"),
+        // Something may be named before it, or stand after it.
+        format!("# {begin}\n# KEY={t}\n# {end}\n"),
+        format!("# {begin}\n# {line}\n# KEY: {t}\n# {end}\n"),
+        format!("# {begin}\n# {line} {t} x\n# {end}\n"),
+        // The END line is missing, is another block's, or follows another BEGIN line.
+        format!("# {begin}\n# {t}\n"),
+        format!("# {begin}\n# {t}\n# -----END PUBLIC KEY-----\n"),
+        format!("# {begin}\n# {t}\n# -----BEGIN API KEY-----\n# {line}\n# {end}\n"),
+        format!("# -----BEGIN API KEY-----\n# {t}\n# {end}\n"),
+    ] {
+        let (redacted, _) = scan_with(&entropy_only(), &text);
+        assert!(!redacted.contains(&t), "{text:?}: {redacted:?}");
+    }
+    // The start of a log's line may hold a token.
+    let id = token(174, ALNUM, 32);
+    let (redacted, _) = scan_with(&entropy_only(), &certificate(175, &format!("{id} "), "\n"));
+    assert!(!redacted.contains(&id), "{redacted:?}");
+}
+
 #[test]
 fn a_pem_block_of_any_label_but_a_public_one_is_read() {
     for (seed, label) in [(134, "EC PARAMETERS"), (135, "ENCRYPTED"), (136, "OPENSSH KEY"), (137, "PGP SECRET KEY BLOCK"), (138, "API KEY")]

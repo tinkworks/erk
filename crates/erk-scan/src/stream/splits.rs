@@ -299,6 +299,28 @@ fn entropy_streams_like_a_whole_scan_at_every_split() {
     }
 }
 
+/// Whether a public block is skipped depends on its first line and its last one.
+#[test]
+fn certificates_with_something_around_their_lines_stream_like_a_whole_scan() {
+    let scanner = Scanner::default();
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut line = || (0..64usize).map(|_| char::from(rng.byte(ALNUM))).collect::<String>();
+    let body: Vec<String> = (0..4).map(|_| line()).collect();
+    for (before, last) in [("+", "+"), ("+", " "), ("-  ", "-  "), ("# ", "# "), ("10:00:01 INFO ", "10:00:01 INFO ")] {
+        let mut text = format!("x\n{before}-----BEGIN CERTIFICATE-----\n");
+        for line in &body {
+            text.push_str(&format!("{before}{line}\n"));
+        }
+        text.push_str(&format!("{last}-----END CERTIFICATE-----\ny\n"));
+        let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+        assert_eq!(whole == text.as_bytes(), before == last, "{before:?} {last:?}");
+        for split in 0..=text.len() {
+            assert_eq!(stream_sizes(&scanner, text.as_bytes(), &[split, text.len() - split]), whole, "{before:?} {last:?} at {split}");
+        }
+        assert_eq!(stream_sizes(&scanner, text.as_bytes(), &small_chunks(text.len())), whole, "{before:?} {last:?}");
+    }
+}
+
 #[test]
 fn known_matcher_streams_like_a_whole_scan_at_every_split() {
     for len in [MIN_SECRET_LEN, 19, 24] {

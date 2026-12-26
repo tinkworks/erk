@@ -6,8 +6,8 @@
 //! same, and a very long line is scanned on its own in linear time instead of limiting or
 //! truncating the rest of the input.
 //!
-//! The lines of a private key are found in the whole input first ([`KeyLines`]), as a line alone does
-//! not show that it is in one.
+//! PEM blocks are found in the whole input first ([`Blocks`]), as a line alone does not show that it is
+//! in one: a private key's lines are all redacted, and a certificate's are no secrets.
 //!
 //! With `--log`, every physical line is scanned independently and reported by 1-based line and
 //! byte column. With `--diff`, a unified diff is parsed (file headers, hunk headers and content
@@ -26,10 +26,9 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 use std::fmt::Write as _;
-use std::ops::Range;
 use std::path::Path;
 
-use erk_scan::{DocFinding, Kind, Position, ReportDoc, ScanError, Scanner, private_key_lines};
+use erk_scan::{Blocks, DocFinding, Field, Kind, Position, ReportDoc, ScanError, Scanner};
 
 use super::io::{read_input, scanner};
 use super::place::{FilePath, Place};
@@ -99,32 +98,8 @@ struct LineHit {
     label: Option<String>,
 }
 
-/// The lines of the input's private keys. A line scanned alone does not show that it is in one: its
-/// first and last often look too regular for the entropy detector.
-struct KeyLines {
-    ranges: Vec<Range<usize>>,
-    next: usize,
-}
-
-impl KeyLines {
-    fn of(input: &[u8]) -> Self {
-        Self { ranges: private_key_lines(input), next: 0 }
-    }
-
-    /// The part of a key in `content`, a range of the input after those asked for before, as a range of
-    /// `content`.
-    fn within(&mut self, content: Range<usize>) -> Option<Range<usize>> {
-        while self.ranges.get(self.next).is_some_and(|key| key.end <= content.start) {
-            self.next = self.next.saturating_add(1);
-        }
-        let key = self.ranges.get(self.next)?;
-        let (start, end) = (key.start.max(content.start), key.end.min(content.end));
-        (start < end).then(|| start.saturating_sub(content.start)..end.saturating_sub(content.start))
-    }
-}
-
-fn scan_line(scanner: &Scanner, content: &[u8], key: Option<Range<usize>>) -> Result<(Vec<u8>, Vec<LineHit>), ScanError> {
-    let scan = scanner.scan_with_keys(content, key.as_slice())?;
+fn scan_line(scanner: &Scanner, content: &[u8], blocks: &Blocks) -> Result<(Vec<u8>, Vec<LineHit>), ScanError> {
+    let scan = scanner.scan_part(Field::NONE, content, blocks)?;
     let hits = scan
         .report
         .findings()
@@ -172,15 +147,15 @@ fn process_log(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome,
     let max_hits = scanner.limits().max_hits;
     let mut redacted = Vec::with_capacity(input.len());
     let mut hits = Vec::new();
-    let mut keys = KeyLines::of(&input);
+    let blocks = scanner.blocks_of(&input, 0);
     let mut next = 0usize;
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
         let (content, ending) = split_ending(chunk);
         let start = next;
         next = start.saturating_add(chunk.len());
-        let key = keys.within(start..start.saturating_add(content.len()));
+        let around = blocks.within(start..start.saturating_add(content.len()));
         let (redacted_line, line_hits) =
-            scan_line(&scanner, content, key).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
+            scan_line(&scanner, content, &around).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
         if line_hits.is_empty() {
             redacted.extend_from_slice(chunk);
             continue;
@@ -360,8 +335,7 @@ fn process_diff(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome
     let mut hunk: Option<Hunk> = None;
     let mut saw_hunk = false;
     let mut last_line = 0usize;
-    // The markers of a hunk's lines may stand before a key's.
-    let mut keys = KeyLines::of(&input);
+    let blocks = scanner.blocks_of(&input, 1);
     let mut next = 0usize;
 
     for (line, chunk) in (1usize..).zip(input.split_inclusive(|&b| b == b'\n')) {
@@ -432,9 +406,9 @@ fn process_diff(file: Option<&Path>, state_dir: Option<&Path>) -> Result<Outcome
             };
             h.had_content = true;
             let line_content = content.get(1..).unwrap_or_default();
-            let key = keys.within(start.saturating_add(1)..start.saturating_add(content.len()));
+            let around = blocks.within(start.saturating_add(1)..start.saturating_add(content.len()));
             let (redacted_line, line_hits) =
-                scan_line(&scanner, line_content, key).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
+                scan_line(&scanner, line_content, &around).map_err(|err| format!("erk: {source_label}: line {line}: {err}"))?;
             if line_hits.is_empty() {
                 redacted.extend_from_slice(chunk);
             } else {

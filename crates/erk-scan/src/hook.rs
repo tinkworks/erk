@@ -41,7 +41,7 @@ use std::fmt;
 
 use serde_json::{Map, Value, json};
 
-use crate::{Field, Report, ScanError, Scanner};
+use crate::{Blocks, Field, Report, ScanError, Scanner};
 
 /// Why hook JSON processing failed. It never holds any byte of the input: messages name only the
 /// error kind, a line/column from the parser, or a scan error, and always start with `erk: `.
@@ -187,16 +187,21 @@ impl Summary {
 /// secret becomes a string, its placeholder; other numbers, booleans and null pass through unchanged.
 fn redact_value(value: &Value, field: Field, scanner: &Scanner, summary: &mut Summary) -> Result<Value, HookJsonError> {
     Ok(match value {
-        Value::String(text) => Value::String(redact_string(text, field, scanner, summary)?),
+        Value::String(text) => Value::String(redact_string(text, field, &Blocks::default(), scanner, summary)?),
         Value::Number(number) if field.reads_number(&number.to_string()) => {
             let text = number.to_string();
-            let redacted = redact_string(&text, field, scanner, summary)?;
+            let redacted = redact_string(&text, field, &Blocks::default(), scanner, summary)?;
             if redacted == text { value.clone() } else { Value::String(redacted) }
         }
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
+            // The items may be the lines of a text: a patch, or a file read line by line.
+            let mut blocks = scanner.blocks_of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>(), field.element()).into_iter();
             for item in items {
-                out.push(redact_value(item, field.element(), scanner, summary)?);
+                out.push(match (item, blocks.next()) {
+                    (Value::String(text), Some(blocks)) => Value::String(redact_string(text, field.element(), &blocks, scanner, summary)?),
+                    _ => redact_value(item, field.element(), scanner, summary)?,
+                });
             }
             Value::Array(out)
         }
@@ -214,7 +219,7 @@ fn redact_map(
     let mut out = Map::new();
     for (key, value) in map {
         let field = parent.member(key, |member| map.get(member).and_then(Value::as_str));
-        let redacted_key = redact_string(key, Field::NONE, scanner, summary)?;
+        let redacted_key = redact_string(key, Field::NONE, &Blocks::default(), scanner, summary)?;
         let redacted_value = redact_value(value, field, scanner, summary)?;
         let unique = unique_key(&out, redacted_key);
         out.insert(unique, redacted_value);
@@ -241,8 +246,9 @@ fn unique_key(out: &Map<String, Value>, key: String) -> String {
     }
 }
 
-fn redact_string(text: &str, field: Field, scanner: &Scanner, summary: &mut Summary) -> Result<String, HookJsonError> {
-    let scan = scanner.scan_field(field, text.as_bytes()).map_err(HookJsonError::Scan)?;
+/// `blocks` are those of the list that `text` is in.
+fn redact_string(text: &str, field: Field, blocks: &Blocks, scanner: &Scanner, summary: &mut Summary) -> Result<String, HookJsonError> {
+    let scan = scanner.scan_part(field, text.as_bytes(), blocks).map_err(HookJsonError::Scan)?;
     summary.record(&scan.report);
     if scan.report.is_empty() {
         return Ok(text.to_owned());

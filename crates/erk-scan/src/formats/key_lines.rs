@@ -15,13 +15,21 @@ use super::{BEGIN, DASHES, END, KEY_LABEL_LIMIT, find};
 const FULL: usize = 40;
 /// The most bytes before a line's base64 that are looked at.
 const BEFORE: usize = 128;
+/// The characters of the checksum line of PGP armor: `=` and four of base64.
+const CHECKSUM: usize = 5;
 /// How much the length of what stands before two lines may differ when it holds letters: a line number
 /// that gets a digit more.
 const DRIFT: usize = 2;
 
-/// Where the block ends whose header line ends at `body`, if it is a key: its BEGIN is at `begin`, and
+/// Where a block ends, and the label of its END line if it has one.
+pub(crate) struct End<'a> {
+    pub(crate) at: usize,
+    pub(crate) label: Option<&'a [u8]>,
+}
+
+/// Where the block ends whose header line ends at `body`, if it has a body: its BEGIN is at `begin`, and
 /// at most `limit` bytes are read. Linear over all headers of a text: no walk passes a `-----BEGIN `.
-pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Option<usize> {
+pub(crate) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Option<End<'_>> {
     let stop = body.saturating_add(limit).min(input.len());
     let blanks = is_flat(input.get(body..stop)?);
     let mut at = if blanks { body } else { after_header(input, body, stop)? };
@@ -41,7 +49,8 @@ pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Opti
                 if let Some(close) = close
                     && (glued || last.is_some())
                 {
-                    return Some(label.saturating_add(close).saturating_add(DASHES.len()));
+                    let at = label.saturating_add(close).saturating_add(DASHES.len());
+                    return Some(End { at, label: after.get(..close) });
                 }
                 break;
             }
@@ -53,6 +62,10 @@ pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Opti
         let start = std::mem::replace(&mut at, next);
         if text.is_empty() || (last.is_none() && run < FULL && find(text, b": ").is_some()) {
             // A blank line, one with marks only, or `Proc-Type: 4,ENCRYPTED` above the body.
+            continue;
+        }
+        if short && is_checksum(text.get(before..)?) {
+            // The checksum of PGP armor.
             continue;
         }
         // In a diff the new body follows the old one, between the same BEGIN and END lines.
@@ -85,20 +98,167 @@ pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Opti
             }
         }
     }
-    last.map(|(end, _)| end)
+    last.map(|(at, _)| End { at, label: None })
+}
+
+/// Whether `block`, a block of `input` from its BEGIN to its END line, is one on each side of a diff that
+/// shows it: a line with a marker is on one side only, so either both ends have none, or every line has
+/// the same. Else a line between may belong to something else, on the side where the block has no
+/// BEGIN or END. Text that is no diff has no such markers and passes, but for a list in YAML or Markdown.
+pub(crate) fn is_on_each_side(input: &[u8], block: &std::ops::Range<usize>) -> bool {
+    let text = input.get(block.clone()).unwrap_or_default();
+    // A block on one line, as in a JSON string, is on the side of that line.
+    let Some(last) = text.iter().rposition(|&b| b == b'\n') else { return true };
+    let marker = |line: &[u8]| {
+        // `-----END` with no marker, not `------END`.
+        let bare = line.starts_with(DASHES) && line.get(DASHES.len()) != Some(&b'-');
+        line.first().copied().filter(|b| b"+-".contains(b) && !bare)
+    };
+    let from = block.start.saturating_sub(BEFORE);
+    let before = input.get(from..block.start).unwrap_or_default();
+    let first = match before.iter().rposition(|&b| b == b'\n') {
+        Some(at) => marker(input.get(from.saturating_add(at).saturating_add(1)..block.end).unwrap_or_default()),
+        None if from == 0 => marker(input),
+        // The line is longer than any that a marker and an indent start.
+        None => return false,
+    };
+    let footer = marker(text.get(last.saturating_add(1)..).unwrap_or_default());
+    if first.is_none() && footer.is_none() {
+        return true;
+    }
+    first.is_some() && text.split(|&b| b == b'\n').skip(1).all(|line| line.first().copied() == first)
+}
+
+/// Whether the lines of `block`, a block of `input` with its END line, are those of one body: base64 and
+/// not `NAME=` and a value, all of one width but for the last, and complete. In a diff each side has its own body. Text
+/// after the base64 already ends the walk of [`end`].
+pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool {
+    let bytes = input.get(block.clone()).unwrap_or_default();
+    let diff = first_of_line(input, block.start).is_some_and(|b| b" +-".contains(&b));
+    let (mut old, mut new) = (Body::default(), Body::default());
+    let mut at = 0;
+    while at < bytes.len() {
+        let (end, next) = line_of(bytes, at);
+        let mut text = bytes.get(at..end).unwrap_or_default();
+        let starts = at.checked_sub(1).and_then(|before| bytes.get(before)) == Some(&b'\n');
+        let marker = text.first().copied().filter(|_| diff && starts);
+        if marker.is_some() {
+            text = text.get(1..).unwrap_or_default();
+        }
+        let text = trimmed(text);
+        let text = find(text, DASHES).map_or(text, |dashes| text.get(..dashes).unwrap_or_default());
+        let run = text.get(text.len().saturating_sub(trailing_base64(text))..).unwrap_or_default();
+        if (marker != Some(b'+') && !old.takes(run)) || (marker != Some(b'-') && !new.takes(run)) {
+            return false;
+        }
+        at = next;
+    }
+    // Four characters hold three bytes, and `=` fills the last four.
+    old.characters.is_multiple_of(4) && new.characters.is_multiple_of(4)
+}
+
+/// The lines of a body so far.
+#[derive(Default)]
+struct Body {
+    /// The characters of a full line.
+    width: Option<usize>,
+    /// Whether a shorter line ended it.
+    ended: bool,
+    /// The characters of all lines.
+    characters: usize,
+}
+
+impl Body {
+    /// Whether a line with `run` at its end may come next.
+    fn takes(&mut self, run: &[u8]) -> bool {
+        if run.is_empty() || is_checksum(run) || (self.width.is_none() && run.len() < FULL) {
+            // An empty line, the checksum or a header.
+            return true;
+        }
+        let digits = run.strip_suffix(b"==").or_else(|| run.strip_suffix(b"=")).unwrap_or(run);
+        let len = characters(run);
+        let width = *self.width.get_or_insert(len);
+        if self.ended || len > width || digits.contains(&b'=') {
+            return false;
+        }
+        self.ended = len < width;
+        self.characters = self.characters.saturating_add(len);
+        true
+    }
+}
+
+/// The first byte of the line that `at` is on, if that is near and before `at`.
+fn first_of_line(input: &[u8], at: usize) -> Option<u8> {
+    let from = at.saturating_sub(BEFORE);
+    let before = input.get(from..at)?;
+    match before.iter().rposition(|&b| b == b'\n') {
+        Some(newline) => before.get(newline.saturating_add(1)).copied(),
+        None => before.first().copied().filter(|_| from == 0),
+    }
+}
+
+/// How many characters of base64 `run` holds, with `\/` and `\u002b` as one.
+fn characters(run: &[u8]) -> usize {
+    let escapes = run.split(|&b| b == b'\\').count().saturating_sub(1);
+    let long = run.windows(2).filter(|two| two == b"\\u").count();
+    run.len().saturating_sub(escapes).saturating_sub(long.saturating_mul(4))
+}
+
+/// The BEGIN line, the base64 of each line and the END line of `block`, a public block of `input`. What
+/// else is on a line, such as a time stamp or an armor header, may hold a secret.
+pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
+    let bytes = input.get(block.clone()).unwrap_or_default();
+    let mut parts = Vec::new();
+    let (mut at, mut body) = (0, false);
+    while at < bytes.len() {
+        let (end, next) = line_of(bytes, at);
+        let text = trimmed(bytes.get(at..end).unwrap_or_default());
+        let dashes = if at == 0 { Some(0) } else { find(text, DASHES) };
+        let line = text.get(..dashes.unwrap_or(text.len())).unwrap_or_default();
+        let run = trailing_base64(line);
+        // Before the first full line there are only headers.
+        body |= run >= FULL;
+        let from = line.len().saturating_sub(if body { run } else { 0 });
+        if from < text.len() && (body || dashes.is_some()) {
+            let start = block.start.saturating_add(at);
+            parts.push(start.saturating_add(from)..start.saturating_add(text.len()));
+        }
+        at = next;
+    }
+    parts
+}
+
+/// Whether `run` is the checksum line of PGP armor, after the marker of an added line if it is one.
+fn is_checksum(run: &[u8]) -> bool {
+    let run = run.strip_prefix(b"+").unwrap_or(run);
+    run.len() == CHECKSUM && run.first() == Some(&b'=')
+}
+
+/// Where the line of `block` that starts at `at` ends and the next one starts, whatever is on it.
+fn line_of(block: &[u8], at: usize) -> (usize, usize) {
+    let mut end = at;
+    while end < block.len() {
+        if let Some(len) = line_break(block, end) {
+            return (end, end.saturating_add(len));
+        }
+        end = end.saturating_add(1);
+    }
+    (end, end)
 }
 
 /// The part of each line of `block`, a range of `input`, that belongs to the key: without the blanks and
 /// marks around it, and from the first full run of base64 when it has one.
-pub(super) fn parts(input: &[u8], block: std::ops::Range<usize>) -> impl Iterator<Item = std::ops::Range<usize>> {
+pub(crate) fn parts(input: &[u8], block: std::ops::Range<usize>) -> impl Iterator<Item = std::ops::Range<usize>> {
     let mut next = block.start;
     input.get(block).unwrap_or_default().split_inclusive(|&b| b == b'\n').filter_map(move |line| {
         let start = next;
         next = start.saturating_add(line.len());
         let text = trimmed(line.trim_ascii_end());
         let mut run = 0usize;
-        let full = text.iter().position(|&b| {
-            run = if is_base64(b) { run.saturating_add(1) } else { 0 };
+        let full = text.iter().enumerate().position(|(i, &b)| {
+            // With `/` as `\/` and `+` as `\u002b`, as [`trailing_base64`] reads them.
+            let escape = b == b'\\' && matches!(text.get(i.saturating_add(1)), Some(b'/' | b'u'));
+            run = if is_base64(b) || escape { run.saturating_add(1) } else { 0 };
             run == FULL
         });
         let full = full.map(|at| at.saturating_add(1).saturating_sub(FULL));
@@ -237,7 +397,7 @@ fn is_base64(b: u8) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::{Scanner, private_key_lines};
+    use crate::{Blocks, Scanner};
 
     /// The lines of a made-up P-256 key in PKCS#8. The first is mostly the same in every such key, so the
     /// entropy detector alone lets it pass, though its end is a part of the secret number.
@@ -305,6 +465,12 @@ mod tests {
         for (plain, escaped) in [("/", "\\/"), ("+", "\\u002b")] {
             let text = format!("\"{}\"", each(&k, |l| format!("{}\\n", l.replace(plain, escaped))));
             assert_eq!(scan(&text).0, "\"[ERK:private-key-block]\\n\"", "{escaped}");
+            // One string for each line: the start of each is in its line's range too.
+            let list = each(&k, |l| format!("    \"{}\",\n", l.replace(plain, escaped)));
+            for (range, line) in Scanner::default().blocks_of(list.as_bytes(), 0).keys.into_iter().zip(&k) {
+                let found = list[range].trim_start_matches([' ', '"']);
+                assert_eq!(found, line.replace(plain, escaped), "{escaped}");
+            }
         }
     }
 
@@ -339,7 +505,7 @@ mod tests {
             "`-----BEGIN PRIVATE KEY-----` and `-----END PRIVATE KEY-----` stand around it\n".to_owned(),
         ] {
             assert_eq!(scan(&text), (text.clone(), vec![]));
-            assert!(private_key_lines(text.as_bytes()).is_empty(), "{text}");
+            assert!(Scanner::default().blocks_of(text.as_bytes(), 0).keys.is_empty(), "{text}");
         }
     }
 
@@ -355,7 +521,7 @@ mod tests {
     fn the_lines_of_a_key_are_found_one_by_one() {
         let k = key(7);
         let text = format!("first line\n{}last line\n", each(&k, |l| format!("+  {l}\n")));
-        let lines: Vec<&str> = private_key_lines(text.as_bytes()).into_iter().map(|range| &text[range]).collect();
+        let lines: Vec<&str> = Scanner::default().blocks_of(text.as_bytes(), 0).keys.into_iter().map(|range| &text[range]).collect();
         assert_eq!(lines, k);
     }
 
@@ -375,7 +541,7 @@ mod tests {
                 lines.push(format!(" {indent}{}", old[4]));
                 let text = lines.join("\n");
                 assert_eq!(scan(&text), (format!(" {indent}[ERK:private-key-block]"), vec!["private-key-block"]), "{short} {indent:?}");
-                let found = private_key_lines(text.as_bytes());
+                let found = Scanner::default().blocks_of(text.as_bytes(), 0).keys;
                 assert_eq!(found.len(), lines.len(), "{short} {indent:?}");
                 for (range, line) in found.into_iter().zip(&lines) {
                     let rest = text[range].trim_start_matches(['+', '-', ' ', '\t']);
@@ -397,7 +563,7 @@ mod tests {
                 format!("k = \"{}\\n{}\\n\" \\\n    \"{}\\n{}{}\"\n", k[0], k[1], k[2], k[3], k[4]),
             ] {
                 let mut left = text.clone().into_bytes();
-                for range in private_key_lines(text.as_bytes()) {
+                for range in Scanner::default().blocks_of(text.as_bytes(), 0).keys {
                     left[range].fill(b'*');
                 }
                 let left = String::from_utf8(left).expect("UTF-8");
@@ -407,16 +573,36 @@ mod tests {
     }
 
     #[test]
+    fn the_lines_of_a_key_in_a_list_are_found_item_by_item() {
+        let k = key(8);
+        let marked: Vec<String> = k.iter().map(|line| format!("+{line}")).collect();
+        let list: Vec<Option<&str>> = std::iter::once(Some(" key: |")).chain(marked.iter().map(|line| Some(line.as_str()))).collect();
+        let found = Scanner::default().blocks_of_list(&list, crate::Field::NONE);
+        assert_eq!(found[0], Blocks::default());
+        for (line, blocks) in marked.iter().zip(&found[1..]) {
+            assert_eq!(blocks.keys.iter().map(|range| line[range.clone()].trim_start_matches('+')).collect::<Vec<_>>(), [&line[1..]]);
+        }
+        // An item that is no text ends the block, and a list with no header is not read at all.
+        let cut = [list[1], None, list[2]];
+        assert_eq!(Scanner::default().blocks_of_list(&cut, crate::Field::NONE), vec![Blocks::default(); 3]);
+        assert_eq!(Scanner::default().blocks_of_list(&list[2..4], crate::Field::NONE), Vec::<Blocks>::new());
+    }
+
+    #[test]
     fn a_scan_with_keys_redacts_them_and_checks_them() {
+        let keys = |keys: &[std::ops::Range<usize>]| Blocks { keys: keys.to_vec(), ..Blocks::default() };
         let scanner = Scanner::default();
-        let scan = scanner.scan_with_keys(b"  AAAA x", std::slice::from_ref(&(2..6))).expect("scans");
+        let scan = scanner.scan_part(crate::Field::NONE, b"  AAAA x", &keys(std::slice::from_ref(&(2..6)))).expect("scans");
         assert_eq!(crate::report::without_digests(&scan.redacted), "  [ERK:private-key-block] x");
         assert_eq!(scan.report.findings().len(), 1);
         for bad in [2..2, 2..9] {
-            assert!(matches!(scanner.scan_with_keys(b"  AAAA x", &[bad]), Err(crate::ScanError::InvalidHit { .. })));
+            assert!(matches!(scanner.scan_part(crate::Field::NONE, b"  AAAA x", &keys(&[bad])), Err(crate::ScanError::InvalidHit { .. })));
         }
         let one = Scanner::default().with_limits(crate::Limits { max_hits: 1, ..crate::Limits::default() });
-        assert!(matches!(one.scan_with_keys(b"  AAAA x", &[2..3, 4..5]), Err(crate::ScanError::TooManyHits { limit: 1 })));
+        assert!(matches!(
+            one.scan_part(crate::Field::NONE, b"  AAAA x", &keys(&[2..3, 4..5])),
+            Err(crate::ScanError::TooManyHits { limit: 1 })
+        ));
     }
 
     #[test]
@@ -428,7 +614,7 @@ mod tests {
             ["-----BEGIN PRIVATE KEY-----\"", "-----BEGIN PRIVATE KEY-----\n ", &format!("-----BEGIN PRIVATE KEY-----\n {body}\n ")]
         {
             let text = piece.repeat((1 << 20) / piece.len());
-            let _ = private_key_lines(text.as_bytes());
+            let _ = Scanner::default().blocks_of(text.as_bytes(), 0).keys;
         }
         assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
     }

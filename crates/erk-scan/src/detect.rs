@@ -57,12 +57,21 @@ pub(crate) struct Pass {
     pub(crate) assignments: OnceLock<crate::context::Walk>,
     /// The field the text is the whole value of, for a scan of one ([`crate::Scanner::scan_field`]).
     pub(crate) field: Option<crate::context::Field>,
+    /// The parts of the text known to be public before it is read ([`crate::Blocks`]): the entropy
+    /// detector skips them. Sorted and disjoint.
+    pub(crate) public: Vec<Range<usize>>,
+}
+
+/// Where the one of `ranges` ends that `at` is in. They are sorted and disjoint.
+pub(crate) fn end_of_range_at(ranges: &[Range<usize>], at: usize) -> Option<usize> {
+    let after = ranges.partition_point(|range| range.start <= at);
+    ranges.get(after.checked_sub(1)?).filter(|range| at < range.end).map(|range| range.end)
 }
 
 impl Pass {
-    /// A pass over the value of `field`, if it is one.
-    pub(crate) fn of_field(field: Option<crate::context::Field>) -> Self {
-        Self { field, ..Self::default() }
+    /// A pass over the value of `field`, if it is one, `public` parts of which are public.
+    pub(crate) fn knowing(field: Option<crate::context::Field>, public: Vec<Range<usize>>) -> Self {
+        Self { field, public, ..Self::default() }
     }
 
     /// Calls `read` with the anchors of `input`, those of the pass when it is the text of the pass.
@@ -124,6 +133,11 @@ impl Hits {
     /// The field the text is the whole value of, if the scan was told one.
     pub(crate) fn field(&self) -> Option<crate::context::Field> {
         self.pass.field
+    }
+
+    /// Where the public part of the text that `at` is in ends, if the scan was told of one.
+    pub(crate) fn public_until(&self, at: usize) -> Option<usize> {
+        end_of_range_at(&self.pass.public, at)
     }
 
     /// The most pushes this sink takes before [`overflowed`](Self::overflowed) is true: each push

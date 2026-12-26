@@ -31,7 +31,7 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use erk_scan::{DocFinding, Field, Kind, Position, ReportDoc, ScanError, Scanner};
+use erk_scan::{Blocks, DocFinding, Field, Kind, Position, ReportDoc, ScanError, Scanner};
 use serde_json::{Map, Value};
 
 use super::io::{read_input, scanner};
@@ -145,9 +145,10 @@ struct OwnedFinding {
 /// string is replaced whole by the placeholders of everything found in it. A string that still
 /// holds an escape at the last level cannot be judged and fails its line, as an invalid one does.
 /// `field` is what the string's own name says about it; a string that is a secret by its name is
-/// replaced whole, with nothing below it left to judge.
-fn scan_text(text: &str, field: Field, judge: &Judge) -> Result<(String, Vec<OwnedFinding>), String> {
-    let (redacted, mut findings) = scan_level(text, field, judge.scanner)?;
+/// replaced whole, with nothing below it left to judge. `blocks` are those of the list that
+/// `text` is in.
+fn scan_text(text: &str, field: Field, blocks: &Blocks, judge: &Judge) -> Result<(String, Vec<OwnedFinding>), String> {
+    let (redacted, mut findings) = scan_level(text, field, blocks, judge.scanner)?;
     if field != Field::NONE
         && let [only] = findings.as_slice()
         && only.placeholder == redacted
@@ -188,7 +189,7 @@ fn scan_below(text: &str, judge: &Judge) -> Result<Vec<OwnedFinding>, String> {
     let mut seen = HashSet::new();
     let mut scan = |level: &str| {
         judge.take(level)?;
-        let findings = scan_level(level, Field::NONE, judge.scanner)?.1;
+        let findings = scan_level(level, Field::NONE, &Blocks::default(), judge.scanner)?.1;
         found.extend(findings.into_iter().filter(|finding| seen.insert(finding.placeholder.clone())));
         Ok::<_, String>(())
     };
@@ -208,8 +209,8 @@ fn scan_below(text: &str, judge: &Judge) -> Result<Vec<OwnedFinding>, String> {
 }
 
 /// Scans one level of a string: its redacted form (the text itself when clean) and its findings.
-fn scan_level(text: &str, field: Field, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>), String> {
-    let scan = scanner.scan_field(field, text.as_bytes()).map_err(|err| err.to_string())?;
+fn scan_level(text: &str, field: Field, blocks: &Blocks, scanner: &Scanner) -> Result<(String, Vec<OwnedFinding>), String> {
+    let scan = scanner.scan_part(field, text.as_bytes(), blocks).map_err(|err| err.to_string())?;
     let findings = scan
         .report
         .findings()
@@ -299,8 +300,21 @@ fn process_value(
     path: &FieldPath<'_>,
     hits: &mut Vec<Hit>,
 ) -> Result<Value, String> {
+    process_keyed(value, field, &Blocks::default(), judge, line, path, hits)
+}
+
+/// [`process_value`] for an item of a list, whose `blocks` are given.
+fn process_keyed(
+    value: &Value,
+    field: Field,
+    blocks: &Blocks,
+    judge: &Judge,
+    line: usize,
+    path: &FieldPath<'_>,
+    hits: &mut Vec<Hit>,
+) -> Result<Value, String> {
     let mut scan = |text: &str| {
-        let (redacted, findings) = scan_text(text, field, judge)?;
+        let (redacted, findings) = scan_text(text, field, blocks, judge)?;
         let found = !findings.is_empty();
         record_findings(findings, line, path, judge.scanner.limits().max_hits, hits)?;
         Ok::<_, String>((redacted, found))
@@ -313,8 +327,12 @@ fn process_value(
         },
         Value::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
+            // The items may be the lines of a text, as a patch's are.
+            let none = Blocks::default();
+            let blocks = judge.scanner.blocks_of_list(&items.iter().map(Value::as_str).collect::<Vec<_>>(), field.element());
             for (index, item) in items.iter().enumerate() {
-                out.push(process_value(item, field.element(), judge, line, &FieldPath::Index(path, index), hits)?);
+                let blocks = blocks.get(index).unwrap_or(&none);
+                out.push(process_keyed(item, field.element(), blocks, judge, line, &FieldPath::Index(path, index), hits)?);
             }
             Value::Array(out)
         }
@@ -333,7 +351,7 @@ fn process_object(
 ) -> Result<Map<String, Value>, String> {
     let mut out = Map::new();
     for (key, value) in map {
-        let (redacted_key, key_findings) = scan_text(key, Field::NONE, judge)?;
+        let (redacted_key, key_findings) = scan_text(key, Field::NONE, &Blocks::default(), judge)?;
         let unique = unique_key(&out, redacted_key);
         let field = parent.member(key, |member| map.get(member).and_then(Value::as_str));
         let below = FieldPath::Key(path, &unique);
@@ -538,10 +556,13 @@ mod tests {
         let scanner = Scanner::default();
         for case in 0..=2 {
             let (kind, _, text) = planted(case);
-            let (_, at_depth_0) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan depth 0");
+            let (_, at_depth_0) = scan_text(&text, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("scan depth 0");
             let held = serde_json::to_string(&serde_json::json!({"output": text})).expect("encode").replace('a', "\\u0061");
-            assert!(scan_level(&held, Field::NONE, &scanner).expect("scan").1.is_empty(), "{kind}: missed at the top, as in #135");
-            let (redacted, findings) = scan_text(&held, Field::NONE, &judge(&scanner)).expect("scan");
+            assert!(
+                scan_level(&held, Field::NONE, &Blocks::default(), &scanner).expect("scan").1.is_empty(),
+                "{kind}: missed at the top, as in #135"
+            );
+            let (redacted, findings) = scan_text(&held, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("scan");
             assert_eq!(
                 findings.iter().map(|f| (f.kind.to_string(), f.placeholder.clone())).collect::<Vec<_>>(),
                 [(kind.to_owned(), at_depth_0[0].placeholder.clone())]
@@ -600,7 +621,7 @@ mod tests {
         let plain = format!("password = \"{made_up}\"\n");
         let held = serde_json::json!({ (plain.as_str()): 1 }).to_string();
         let text = format!("{}\n{plain}", serde_json::json!({ "output": held }));
-        let (redacted, findings) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan");
+        let (redacted, findings) = scan_text(&text, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("scan");
         assert!(!findings.is_empty());
         assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{redacted}");
     }
@@ -613,7 +634,7 @@ mod tests {
         for (name, escaped) in [("password", "pass\\u0077ord"), ("DB_PASSWORD", "DB\\u005fPASSWORD"), ("X-Api-Key", "X-Api\\u002dKey")] {
             let mut text = serde_json::json!({ (name): made_up }).to_string().replace(name, escaped);
             for depth in 1..=3 {
-                let (redacted, findings) = scan_text(&text, Field::NONE, &judge(&scanner)).expect("scan");
+                let (redacted, findings) = scan_text(&text, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("scan");
                 assert_eq!(findings.len(), 1, "{name} at depth {depth}");
                 assert!(levels(&redacted).iter().all(|level| !level.contains(&made_up)), "{name} at depth {depth}");
                 text = serde_json::json!({ "output": text }).to_string();
@@ -629,12 +650,12 @@ mod tests {
             let (kind, secret, text) = planted(case);
             let nested = nest(&text, depth, true);
             assert!(levels(&nested).len() > depth, "{kind}: {depth} levels");
-            let (redacted, findings) = scan_text(&nested, Field::NONE, &judge(&scanner)).expect("judged");
+            let (redacted, findings) = scan_text(&nested, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("judged");
             assert!(findings.iter().any(|finding| finding.kind.to_string() == kind), "{kind} at depth {depth}");
             assert!(levels(&redacted).iter().all(|level| !level.contains(&secret[..8])), "{kind} at depth {depth}");
         }
         let clean = nest("nothing here\n", 10, true);
-        assert!(scan_text(&clean, Field::NONE, &judge(&scanner)).expect("judged").1.is_empty());
+        assert!(scan_text(&clean, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("judged").1.is_empty());
     }
 
     /// Text escaped once more than the levels scanned is not passed as clean: its line fails.
@@ -643,9 +664,9 @@ mod tests {
         let scanner = Scanner::default();
         let deepest = chain(nested::MAX_DEPTH);
         assert_eq!(levels(&deepest).len(), nested::MAX_DEPTH + 1);
-        assert!(scan_text(&deepest, Field::NONE, &judge(&scanner)).expect("judged").1.is_empty());
+        assert!(scan_text(&deepest, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("judged").1.is_empty());
         let too_deep = chain(nested::MAX_DEPTH + 1);
-        let err = scan_text(&too_deep, Field::NONE, &judge(&scanner)).map(|_| ()).expect_err("too deep");
+        let err = scan_text(&too_deep, Field::NONE, &Blocks::default(), &judge(&scanner)).map(|_| ()).expect_err("too deep");
         assert_eq!(err, "a string holds text escaped more than 24 times over, too deep to be scanned");
         let mut map = Map::new();
         map.insert("text".to_owned(), Value::String(too_deep));
@@ -688,8 +709,9 @@ mod tests {
             "\\u0041".repeat(mib / 6),
             format!("{}x", "\\".repeat(mib - 1)),
         ] {
-            let (result, decoded) =
-                super::super::work::of(|| scan_text(&text, Field::NONE, &judge(&scanner)).map(|(_, findings)| findings.len()));
+            let (result, decoded) = super::super::work::of(|| {
+                scan_text(&text, Field::NONE, &Blocks::default(), &judge(&scanner)).map(|(_, findings)| findings.len())
+            });
             assert!(decoded <= 2 * text.len(), "{decoded} bytes decoded for {}", text.len());
             assert!(result.is_ok(), "{:?}", result.map_err(|_| ()));
         }
@@ -703,7 +725,7 @@ mod tests {
         let cost = |len: usize, max_decoded| {
             let text = chain(len / 5);
             let judge = Judge::new(&scanner, max_decoded);
-            let (result, decoded) = super::super::work::of(|| scan_text(&text, Field::NONE, &judge).map(|_| ()));
+            let (result, decoded) = super::super::work::of(|| scan_text(&text, Field::NONE, &Blocks::default(), &judge).map(|_| ()));
             (result.expect_err("too deep"), decoded)
         };
         let len = 20_000;
@@ -908,7 +930,7 @@ mod tests {
     fn a_redacted_key_that_collides_gets_a_suffix_and_keeps_both_fields() {
         let value = format!("ghp_{}", "aB3".repeat(12));
         let scanner = Scanner::default();
-        let (placeholder, findings) = scan_text(&value, Field::NONE, &judge(&scanner)).expect("scan value");
+        let (placeholder, findings) = scan_text(&value, Field::NONE, &Blocks::default(), &judge(&scanner)).expect("scan value");
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].kind.to_string(), "github-pat");
         let mut map = Map::new();
