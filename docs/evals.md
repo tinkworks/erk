@@ -115,7 +115,7 @@ eval compares the other sources. To replace it, put a newer run in the manifest,
 
 ### #23 corpus with the tot classifier
 
-Measured 2026-12-25 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
+Measured 2026-12-26 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
 `python3 scripts/corpus.py generate FILE`: 74 items, 32 secret and 42 not-secret, 10,351 bytes of
 negatives, not committed; ten negatives are entropy false-positive slices from #98.
 The commands, the policies and what follows from the numbers are in
@@ -124,18 +124,21 @@ The commands, the policies and what follows from the numbers are in
 | Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
 | --- | --- | --- | --- | --- | --- | --- |
 | none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| linear, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
-| linear, the pin before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
-| linear, the pin before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| linear, two pins before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
+| linear, two pins before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
+| linear, two pins before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| trees, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin before | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin before | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
 | **trees, the pin now** | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
 | trees, the pin now | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
+| trees, the pin now | margin threshold 0.0 | 3 of 3 | 25.0% | 100.0% | 78.0% | 9 |
 
 The model's cost, measured the same day with a release build (`cargo build --release -p erk
 --features tot-classifier`): `erk scan` of the corpus texts repeated 100 times (1,910,400 bytes, 13
-entropy candidates in each 19 KB), median of 9 runs taken in turn on a busy machine, took 53 ms
-without a model, 64 ms with the linear one and 97 ms with the pinned trees. Loading the trees is about 5 ms
-of that, once per process, and a candidate about 30 µs. That is over the 10% budget of
+entropy candidates in each 19 KB), median of 9 runs taken in turn on a busy machine, took 44 ms
+without a model, 55 ms with the linear one, 72 ms with the trees pinned before and 70 ms with the pinned trees. Loading the trees is about 5 ms
+of that, once per process, and a candidate about 16 µs. That is over the 10% budget of
 [tot-classifier.md](tot-classifier.md#performance-budget) on this text, which has far more candidates
 than [real text](#real-text): 10 findings in 52.7 MB there.
 
