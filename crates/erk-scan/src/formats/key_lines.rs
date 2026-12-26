@@ -29,6 +29,7 @@ pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Opti
     // The end of the last line of the body, and what stood before it.
     let mut last: Option<(usize, usize)> = None;
     let mut short = false;
+    let mut marker = None;
     while at < stop {
         let (line_end, next) = match line(input, at, stop, blanks) {
             Line::Text { end, next } => (end, next),
@@ -53,6 +54,11 @@ pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Opti
         if text.is_empty() || (last.is_none() && run < FULL && find(text, b": ").is_some()) {
             // A blank line, one with marks only, or `Proc-Type: 4,ENCRYPTED` above the body.
             continue;
+        }
+        // In a diff the new body follows the old one, between the same BEGIN and END lines.
+        let changed = std::mem::replace(&mut marker, text.first().copied().filter(|b| b"+-".contains(b))) != marker;
+        if changed && run >= FULL {
+            short = false;
         }
         if run == 0 || short || !stands_before(text.get(..before)?, own) {
             // The string the key is in may end before its line does: `...", "b": 1`.
@@ -95,13 +101,24 @@ pub(super) fn parts(input: &[u8], block: std::ops::Range<usize>) -> impl Iterato
             run = if is_base64(b) { run.saturating_add(1) } else { 0 };
             run == FULL
         });
-        let from = match (find(text, BEGIN).or_else(|| find(text, END)), full) {
-            (Some(at), _) => at,
-            (None, Some(at)) => at.saturating_add(1).saturating_sub(FULL),
-            (None, None) => text.iter().take_while(|b| b.is_ascii_whitespace()).count(),
+        let full = full.map(|at| at.saturating_add(1).saturating_sub(FULL));
+        let from = match (find(text, BEGIN), find(text, END), full) {
+            (Some(at), ..) => at,
+            (None, Some(footer), full) => full.unwrap_or(footer).min(before_footer(text, footer)),
+            (None, None, Some(at)) => at,
+            (None, None, None) => text.iter().take_while(|b| b.is_ascii_whitespace()).count(),
         };
         (from < text.len()).then(|| start.saturating_add(from)..start.saturating_add(text.len()))
     })
+}
+
+/// Where the key starts on a line of code that holds the `-----END ` at `footer`: before it when an
+/// escaped line break or base64 stands right there, so the end of the body is on the line too.
+fn before_footer(text: &[u8], footer: usize) -> usize {
+    let start = text.iter().take_while(|&&b| is_mark(b) || b == b'+' || b == b'-').count();
+    let body = text.get(start..footer).unwrap_or_default();
+    let broken = body.iter().rposition(|&b| b == b'\\').is_some_and(|at| line_break(body, at) == Some(body.len().saturating_sub(at)));
+    if broken || body.last().is_some_and(|&b| is_base64(b)) { start } else { footer }
 }
 
 /// Whether the body follows its header on the same line, after blanks or nothing.
@@ -341,6 +358,53 @@ mod tests {
         let text = format!("first line\n{}last line\n", each(&k, |l| format!("+  {l}\n")));
         let lines: Vec<&str> = private_key_lines(text.as_bytes()).into_iter().map(|range| &text[range]).collect();
         assert_eq!(lines, k);
+    }
+
+    /// A key replaced by another: the old body and the new one stand between the same two lines, and the
+    /// last line of each is short, as in most keys.
+    #[test]
+    fn both_bodies_of_a_replaced_key_are_redacted() {
+        for short in [4, 24, 36, 56] {
+            let [old, new] = [key(9), key(10)].map(|mut k| {
+                k[3].truncate(short);
+                k
+            });
+            for indent in ["", "  ", "\t"] {
+                let mut lines = vec![format!(" {indent}{}", old[0])];
+                lines.extend(old[1..4].iter().map(|line| format!("-{indent}{line}")));
+                lines.extend(new[1..4].iter().map(|line| format!("+{indent}{line}")));
+                lines.push(format!(" {indent}{}", old[4]));
+                let text = lines.join("\n");
+                assert_eq!(scan(&text), (format!(" {indent}[ERK:private-key-block]"), vec!["private-key-block"]), "{short} {indent:?}");
+                let found = private_key_lines(text.as_bytes());
+                assert_eq!(found.len(), lines.len(), "{short} {indent:?}");
+                for (range, line) in found.into_iter().zip(&lines) {
+                    let rest = text[range].trim_start_matches(['+', '-', ' ', '\t']);
+                    assert_eq!(rest, line.trim_start_matches(['+', '-', ' ', '\t']), "{short} {indent:?}");
+                }
+            }
+        }
+    }
+
+    /// Several lines of a key in one line of code: no part of the body is outside the ranges.
+    #[test]
+    fn a_line_of_code_with_several_lines_of_a_key_is_covered_from_the_first() {
+        for short in [4, 24, 56] {
+            let mut k = key(11);
+            k[3].truncate(short);
+            for text in [
+                format!("\"{}\\n\" +\n  \"{}\\n\"\n", k[0], k[1..].join("\\n")),
+                format!("\"{}\\n{}\\n{}\\n\" +\n  \"{}\\n{}\\n\"\n", k[0], k[1], k[2], k[3], k[4]),
+                format!("k = \"{}\\n{}\\n\" \\\n    \"{}\\n{}{}\"\n", k[0], k[1], k[2], k[3], k[4]),
+            ] {
+                let mut left = text.clone().into_bytes();
+                for range in private_key_lines(text.as_bytes()) {
+                    left[range].fill(b'*');
+                }
+                let left = String::from_utf8(left).expect("UTF-8");
+                assert!(k.iter().all(|line| !left.contains(line.as_str())), "{left}");
+            }
+        }
     }
 
     #[test]
