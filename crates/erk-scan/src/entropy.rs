@@ -63,6 +63,7 @@ use std::sync::Arc;
 use crate::anchors::PrefixId;
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
+use crate::formats::key_lines;
 use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
@@ -243,11 +244,23 @@ impl Detector for Entropy {
                     continue;
                 }
             }
-            if word.is_none()
-                && b == b'-'
+            if let Some(end) = hits.public_until(at) {
+                at = end;
+                word = None;
+                chunk = None;
+                continue;
+            }
+            // The marker of a diff's line may stand right before a header.
+            let marked = || {
+                word.is_some_and(|start| start.saturating_add(1) == at)
+                    && matches!(at.checked_sub(1).and_then(|i| input.get(i)), Some(b'+' | b'-'))
+            };
+            if b == b'-'
+                && (word.is_none() || marked())
                 && let Some(end) = pem_block_end(input, at)
             {
                 at = end.max(at.saturating_add(1));
+                word = None;
                 chunk = None;
                 continue;
             }
@@ -764,7 +777,8 @@ const PEM_HEADER_LIMIT: usize = 256;
 
 /// Where to resume after a PEM block that starts at `at`, if the detector skips it: a block of
 /// public material ([`PUBLIC_PEM_LABELS`]) through its matching `-----END` line, and a private key
-/// block the `private-key-block` detector finds. A block of any other label is read, and so is a
+/// block the `private-key-block` detector finds. The lines of either may have something around them, as
+/// in a diff or a string of code ([`key_lines`]). A block of any other label is read, and so is a
 /// public one whose body is cut by a line that is no base64 before a matching `-----END` line.
 ///
 /// Linear: the body is read line by line and the walk stops at the first byte that is neither base64
@@ -779,9 +793,32 @@ fn pem_block_end(input: &[u8], at: usize) -> Option<usize> {
     if contains(label, b"PRIVATE") {
         return crate::formats::PrivateKeyBlock::block_end(input, at);
     }
+    public_block_end(input, at)
+}
+
+/// [`pem_block_end`] for public blocks alone.
+pub(crate) fn public_block_end(input: &[u8], at: usize) -> Option<usize> {
+    let label_start = at.saturating_add(PEM_BEGIN.len());
+    let label = pem_label(input.get(label_start..)?)?;
     if !PUBLIC_PEM_LABELS.contains(&label) {
         return None;
     }
+    let marked = matches!(at.checked_sub(1).and_then(|before| input.get(before)), Some(b'+' | b'-'));
+    if !marked && let Some(end) = bare_block_end(input, at, label) {
+        return Some(end);
+    }
+    let body = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
+    let end = key_lines::end(input, at, body, MAX_PEM_BLOCK)?;
+    let whole = end.label == Some(label)
+        && end.at <= at.saturating_add(MAX_PEM_BLOCK)
+        && key_lines::is_on_each_side(input, &(at..end.at))
+        && key_lines::is_body_only(input.get(body..end.at)?);
+    whole.then_some(end.at)
+}
+
+/// [`pem_block_end`] for a public block whose lines are bare or indented, through its END line.
+fn bare_block_end(input: &[u8], at: usize, label: &[u8]) -> Option<usize> {
+    let label_start = at.saturating_add(PEM_BEGIN.len());
     let limit = at.saturating_add(MAX_PEM_BLOCK).min(input.len());
     let mut pos = label_start.saturating_add(label.len()).saturating_add(PEM_DASHES.len());
     // Armor headers come right after the BEGIN line, before the body.

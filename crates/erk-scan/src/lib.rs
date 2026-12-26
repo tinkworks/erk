@@ -76,6 +76,7 @@
 #![deny(clippy::arithmetic_side_effects)]
 
 mod anchors;
+mod blocks;
 mod classifier;
 mod context;
 mod detect;
@@ -91,13 +92,13 @@ mod scan;
 mod stream;
 mod work;
 
+pub use blocks::Blocks;
 pub use classifier::{
     CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution, Verdict, classify_decision,
 };
 pub use context::Field;
 pub use detect::{Detector, Hits, builtin, builtin_with_classifier};
 pub use error::{Limits, ScanError};
-pub use formats::{private_key_lines, private_keys_in_list};
 pub use known::{
     EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
     RecordError, TAG_LEN, WINDOW_LEN, enroll,

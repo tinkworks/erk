@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 
+use crate::blocks::Blocks;
 use crate::classifier::{Classifier, DecisionPolicy};
 use crate::context::Field;
 use crate::detect::{Detector, Hits, builtin, builtin_with_classifier};
@@ -115,7 +116,7 @@ impl Scanner {
     /// joins the hits so far, and the scan returns the output of the first pass that finds nothing
     /// new. Each pass is linear, and there are at most [`MAX_PASSES`].
     pub fn scan(&self, input: &[u8]) -> Result<Scan, ScanError> {
-        self.scan_as(input, None, Vec::new())
+        self.scan_as(input, None, Vec::new(), Vec::new())
     }
 
     /// Scans `value` as [`Self::scan`] does, knowing it is the whole value of `field` in a parsed
@@ -131,37 +132,36 @@ impl Scanner {
                 return Ok(scan);
             }
         }
-        self.scan_as(value, Some(field), Vec::new())
+        self.scan_as(value, Some(field), Vec::new(), Vec::new())
     }
 
-    /// Scans `input` as [`Self::scan_field`] does, knowing that `keys` of it are parts of a private key: a line
-    /// of a text says nothing of the block it is in, so whoever scans line by line finds the blocks in the
-    /// whole text first ([`private_key_lines`](crate::private_key_lines)). They are redacted and reported as
-    /// `private-key-block`, and each takes a slot of the limit.
-    pub fn scan_with_keys(&self, field: Field, input: &[u8], keys: &[Range<usize>]) -> Result<Scan, ScanError> {
-        if keys.is_empty() {
+    /// Scans `input`, a part of a text, as [`Self::scan_field`] does, knowing which of it is in the text's
+    /// PEM `blocks`. The lines of a private key are redacted and reported as `private-key-block`, and each
+    /// takes a slot of the limit; the entropy detector reads no public block.
+    pub fn scan_part(&self, field: Field, input: &[u8], blocks: &Blocks) -> Result<Scan, ScanError> {
+        if blocks.is_empty() {
             return self.scan_field(field, input);
         }
         let kind = Kind::of::<crate::formats::PrivateKeyBlock>();
-        if let Some(range) = keys.iter().find(|range| range.start >= range.end || range.end > input.len()) {
+        if let Some(range) = blocks.keys.iter().find(|range| range.start >= range.end || range.end > input.len()) {
             return Err(ScanError::InvalidHit { kind, range: range.clone(), input_len: input.len() });
         }
-        if keys.len() > self.limits.max_hits {
+        if blocks.keys.len() > self.limits.max_hits {
             return Err(ScanError::TooManyHits { limit: self.limits.max_hits });
         }
-        let hits = keys.iter().map(|range| Hit { kind, range: widen_to_chars(input, range.clone()), label: None }).collect();
-        self.scan_as(input, (field != Field::NONE).then_some(field), hits)
+        let hits = blocks.keys.iter().map(|range| Hit { kind, range: widen_to_chars(input, range.clone()), label: None }).collect();
+        self.scan_as(input, (field != Field::NONE).then_some(field), hits, blocks.public.clone())
     }
 
-    /// `hits` are the ones known before any detector runs.
-    fn scan_as(&self, input: &[u8], field: Option<Field>, mut hits: Vec<Hit>) -> Result<Scan, ScanError> {
+    /// `hits` are the ones known before any detector runs, and `public` the parts known to be public.
+    fn scan_as(&self, input: &[u8], field: Option<Field>, mut hits: Vec<Hit>, public: Vec<Range<usize>>) -> Result<Scan, ScanError> {
         if input.len() > self.limits.max_input_bytes {
             return Err(ScanError::InputTooLarge { len: input.len(), limit: self.limits.max_input_bytes });
         }
         if hits.is_empty() && input.len() < field.map_or(self.shortest, |_| 1) {
             return Ok(Scan { redacted: input.to_vec(), report: Report::default() });
         }
-        hits.extend(self.detect(input, field, hits.len())?);
+        hits.extend(self.detect(input, field, hits.len(), public)?);
         let mut passes: usize = 1;
         loop {
             let merged = merge(hits.clone());
@@ -177,7 +177,8 @@ impl Scanner {
                 return Err(ScanError::Unsettled { passes });
             }
             passes = passes.saturating_add(1);
-            let found = self.detect(&redacted, field, hits.len())?;
+            // The public parts are elsewhere now. Reading them can only redact more.
+            let found = self.detect(&redacted, field, hits.len(), Vec::new())?;
             if found.is_empty() {
                 return Ok(Scan { redacted, report: Report::new(findings) });
             }
@@ -192,11 +193,11 @@ impl Scanner {
     /// no secret; one of any other kind (`[ERK:key-<hex>]`) is read like any other text, since a key
     /// fits in its kind. The hits are ranges of `text`, widened to whole characters and to whole
     /// opaque placeholders.
-    fn detect(&self, text: &[u8], field: Option<Field>, earlier: usize) -> Result<Vec<Hit>, ScanError> {
+    fn detect(&self, text: &[u8], field: Option<Field>, earlier: usize, public: Vec<Range<usize>>) -> Result<Vec<Hit>, ScanError> {
         let opaque: std::sync::Arc<[Range<usize>]> = placeholder_spans(text, |kind| self.kinds.binary_search(&kind).is_ok()).into();
         let mut covered: Vec<Range<usize>> = Vec::new();
         let mut hits: Vec<Hit> = Vec::new();
-        let pass = std::sync::Arc::new(crate::detect::Pass::of_field(field));
+        let pass = std::sync::Arc::new(crate::detect::Pass::knowing(field, public));
         // The shortest text of a detector counts the name in, which a field's value comes without.
         for (_, detector) in self.detectors.iter().filter(|(shortest, _)| field.is_some() || text.len() >= *shortest) {
             // A fresh, capped, append-only sink per detector: it cannot touch earlier hits.

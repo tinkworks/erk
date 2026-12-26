@@ -3785,6 +3785,41 @@ fn a_private_key_leaves_no_line_in_a_log_or_a_diff() {
     }
 }
 
+/// Its lines look like secrets one by one. A line of it on the other side of a diff is read as before.
+#[test]
+fn a_certificate_is_no_hit_in_a_log_a_diff_or_a_list_of_lines() {
+    let [_, _, second, third, _] = private_key_lines();
+    let mix = |line: &str, by: usize| line.chars().cycle().step_by(by).take(64).collect::<String>();
+    let secret = "q7Rk2ZpX9wLm4TfB8sVn3YcH6dJg5QaEu1oWtKzN0iPxCbMrSvGyFhDjUlAe".to_owned();
+    let body = [mix(&secret, 7), mix(&secret, 11), format!("{}{}", &second[..32], &third[..32])];
+    let cert: Vec<String> = std::iter::once("-----BEGIN CERTIFICATE-----")
+        .chain(body.iter().map(String::as_str))
+        .chain(["-----END CERTIFICATE-----"])
+        .map(str::to_owned)
+        .collect();
+    let all = |before: &str| cert.iter().map(|line| format!("{before}{line}\n")).collect::<String>();
+    let header = "diff --git a/c.yml b/c.yml\n--- a/c.yml\n+++ b/c.yml\n";
+    for (flag, text) in [
+        ("--log", all("")),
+        ("--log", all("10:00:01 ")),
+        ("--diff", format!("{header}@@ -1 +1,6 @@\n ca: |\n{}", all("+  "))),
+        ("--diff", format!("{header}@@ -1,5 +0,0 @@\n{}", all("-"))),
+        ("--diff", format!("{header}@@ -1,5 +1,6 @@\n+ca: |\n{}", all(" "))),
+    ] {
+        let (code, out, _) = run_erk(&["redact", flag], text.as_bytes());
+        assert_eq!((code, String::from_utf8_lossy(&out).as_ref()), (Some(0), text.as_str()), "{flag}");
+    }
+    let lines: Vec<String> = cert.iter().map(|line| format!("+{line}")).collect();
+    let entry = format!("{}\n", serde_json::json!({"toolUseResult": {"structuredPatch": [{"oldStart": 1, "lines": lines}]}}));
+    let (code, out, _) = run_erk(&["redact", "--transcript"], entry.as_bytes());
+    assert_eq!((code, String::from_utf8_lossy(&out).as_ref()), (Some(0), entry.as_str()));
+
+    let cut = format!("{header}@@ -1,2 +1,2 @@\n {}\n+{}\n-{}\n", cert[0], cert[1], cert[4]);
+    let (code, out, _) = run_erk(&["redact", "--diff"], cut.as_bytes());
+    assert_eq!(code, Some(1));
+    assert!(!String::from_utf8_lossy(&out).contains(&cert[1]));
+}
+
 /// A patch in a transcript, and in the hook's input, is a list of lines.
 #[test]
 fn a_private_key_leaves_no_line_in_a_list_of_lines() {
