@@ -3,8 +3,8 @@
 //! Its first line starts like one, but the lines after it look like secrets one by one. A block is only
 //! taken when it is whole: a PNG, a JPEG and a certificate each say where they end, and the base64 has to
 //! end right there. So a block that was cut off hides nothing after it, and a line of base64 right after
-//! a whole one is read as usual. One put between two lines of a JPEG is not seen: its data can be any
-//! bytes.
+//! a whole one is read as usual. All its lines but the first and the last are equally wide, so one put
+//! between them is seen, unless it is as wide: a JPEG's data can be any bytes.
 
 use super::key_lines::{is_base64, is_mark, line_break};
 
@@ -60,19 +60,18 @@ pub(crate) fn end(input: &[u8], at: usize, limit: usize) -> Option<usize> {
     let marker = marker(input, at);
     let input = input.get(..at.saturating_add(limit).min(input.len()))?;
     let (mut group, mut bits, mut chars) = (0u32, 0u32, 0usize);
+    let mut widths = Widths::default();
     let mut pos = at;
-    let mut line = at;
     loop {
         let Some(value) = input.get(pos).copied().and_then(value) else {
             if input.get(pos..)?.starts_with(b"\\/") {
                 pos = pos.saturating_add(1);
                 continue;
             }
-            if pos.saturating_sub(line) < MIN_LINE {
+            if !widths.breaks(chars) {
                 return None;
             }
             pos = next_line(input, pos, marker)?;
-            line = pos;
             continue;
         };
         pos = pos.saturating_add(1);
@@ -90,12 +89,43 @@ pub(crate) fn end(input: &[u8], at: usize, limit: usize) -> Option<usize> {
             Next::End => break,
         }
     }
+    if !widths.ends(chars) {
+        return None;
+    }
     // The base64 ends with the last byte: the rest of its group is empty.
     let padding = chars.wrapping_neg() % 4;
     let padded = input.get(pos..)?.iter().take(padding).take_while(|&&b| b == b'=').count();
     let end = pos.saturating_add(padded);
     let open = input.get(end).is_some_and(|&b| is_base64(b)) && !input.get(end..)?.starts_with(b"+ ");
     (group == 0 && (padded == padding || padded == 0) && !open).then_some(end)
+}
+
+/// How wide the lines of a block are, in characters of base64. The first may be shorter than the others, as in
+/// a URI that is wrapped as a whole, and so may the last.
+#[derive(Default)]
+struct Widths {
+    /// The characters before this line.
+    before: usize,
+    first: Option<usize>,
+    others: Option<usize>,
+}
+
+impl Widths {
+    /// Whether a line may break after `chars` characters of the block.
+    fn breaks(&mut self, chars: usize) -> bool {
+        let width = chars.saturating_sub(self.before);
+        self.before = chars;
+        let Some(first) = self.first else {
+            self.first = Some(width);
+            return width >= MIN_LINE;
+        };
+        width >= MIN_LINE && width >= first && *self.others.get_or_insert(width) == width
+    }
+
+    /// Whether the block may end after `chars` characters.
+    fn ends(&self, chars: usize) -> bool {
+        self.others.or(self.first).is_none_or(|width| chars.saturating_sub(self.before) <= width)
+    }
 }
 
 /// Whether the line before the one that starts at `at` ends with base64, so `at` is inside a block.
@@ -515,10 +545,14 @@ mod tests {
                 let out = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
                 assert!(!String::from_utf8_lossy(&out).contains(&secret), "{text}");
             }
-            // Between two lines of a block. The data of a JPEG can be any bytes, so there it is not seen.
-            let text = format!("{}\n{secret}\n{}\n", l[..4].join("\n"), l[4..].join("\n"));
-            let out = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
-            assert_eq!(String::from_utf8_lossy(&out).contains(&secret), block.starts_with("/9j/"), "{text}");
+            // Between two lines of a block. The data of a JPEG can be any bytes, so there one that is as wide
+            // as the lines is not seen.
+            for (secret, at) in [(&secret, 4), (&secret[..40], 1), (&secret[..40], 4), (&secret[..40], l.len() - 1)].map(|(s, at)| (&s[..], at)) {
+                let text = format!("{}\n{secret}\n{}\n", l[..at].join("\n"), l[at..].join("\n"));
+                let out = Scanner::default().scan(text.as_bytes()).expect("scans").redacted;
+                let missed = secret.len() == 64 && block.starts_with("/9j/");
+                assert_eq!(String::from_utf8_lossy(&out).contains(secret), missed, "{at}: {text}");
+            }
         }
     }
 
@@ -537,6 +571,28 @@ mod tests {
                 assert!(key.starts_with("MI"));
                 let text = lines(&key, 64).join("\n");
                 assert_eq!(end(text.as_bytes(), 0, 1 << 16), None, "{i} {len}");
+            }
+        }
+    }
+
+    /// Whether a block is skipped depends on its first line and its last one.
+    #[test]
+    fn a_block_streams_like_a_whole_scan_at_every_split() {
+        let scanner = Scanner::default();
+        let secret = base64(&noise(99, 48));
+        for block in blocks().iter().take(5) {
+            let l = lines(block, 64);
+            for text in [format!("a\n+{}\n+{secret}\n", l.join("\n+")), format!("a\n{}\n{secret}\n", l[..6].join("\n"))] {
+                let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+                for split in 0..=text.len() {
+                    let mut stream = scanner.stream();
+                    let mut out = Vec::new();
+                    for part in [&text.as_bytes()[..split], &text.as_bytes()[split..]] {
+                        out.extend(stream.feed(part).expect("feeds"));
+                    }
+                    out.extend(stream.finish().expect("finishes"));
+                    assert_eq!(out, whole, "at {split}: {text}");
+                }
             }
         }
     }

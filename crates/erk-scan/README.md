@@ -377,7 +377,7 @@ test; each can also hide a secret of the same shape, which is the price:
   in a file, a diff, a log, a list of lines, a string of code or an SVG (`&#10;`). Such a block has to be
   whole: the format says where it ends, and the base64 must end right there. So a cut-off one is read line
   by line, and so is a line right before or after a whole one. A line put between two lines of a JPEG is
-  not seen, as its data can be any bytes; in a PNG or a certificate it is.
+  not seen if it is as wide as they are, as the data can be any bytes; in a PNG or a certificate it is.
 - **Certificates and public keys**: the body of a PEM block of public material (`CERTIFICATE`,
   `TRUSTED CERTIFICATE`, `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST`,
   `PUBLIC KEY`, `RSA PUBLIC KEY`, `PGP PUBLIC KEY BLOCK`, `PKCS7`, `CMS`, `PGP SIGNATURE`,
