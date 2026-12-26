@@ -103,9 +103,8 @@ pub(super) fn parts(input: &[u8], block: std::ops::Range<usize>) -> impl Iterato
         });
         let full = full.map(|at| at.saturating_add(1).saturating_sub(FULL));
         let from = match (find(text, BEGIN), find(text, END), full) {
-            (Some(at), ..) => at,
+            (Some(at), ..) | (None, None, Some(at)) => at,
             (None, Some(footer), full) => full.unwrap_or(footer).min(before_footer(text, footer)),
-            (None, None, Some(at)) => at,
             (None, None, None) => text.iter().take_while(|b| b.is_ascii_whitespace()).count(),
         };
         (from < text.len()).then(|| start.saturating_add(from)..start.saturating_add(text.len()))
