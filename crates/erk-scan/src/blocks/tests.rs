@@ -287,3 +287,70 @@ fn a_certificate_after_a_name_on_each_line_is_public() {
         }
     }
 }
+
+/// The same for wrapped images and certificates with no BEGIN line: a token that is a hit when its line is
+/// scanned alone is one here too, and redacting again changes nothing.
+#[test]
+fn what_stands_around_a_wrapped_image_is_read_and_redacting_twice_changes_nothing() {
+    let mut rng = Rng(0x1A6E_0BAD_5EED_0001);
+    let scanner = Scanner::default();
+    let all = crate::formats::blob::tests::blocks();
+    let (mut skipped, mut read) = (0, 0);
+    for round in 0..400 {
+        let block = &all[rng.below(all.len())];
+        let width = rng.one(&[60, 64, 70, 76, 100]);
+        // The first line is shorter when a URI is wrapped as a whole.
+        let first = if rng.below(3) == 0 { 20 + rng.below(40) } else { width };
+        let mut lines: Vec<String> = vec![block[..first].to_owned()];
+        lines.extend(block.as_bytes()[first..].chunks(width).map(|line| String::from_utf8_lossy(line).into_owned()));
+        let mut tokens = Vec::new();
+        let len = rng.one(&[24, 32, 40, 44, 56, 61, 68, 88, 120]);
+        let token = rng.text(BASE64, len);
+        let marker = rng.one(&["", "+", "-", " ", "  \"", "# "]);
+        for line in &mut lines {
+            line.insert_str(0, marker);
+        }
+        let at = rng.below(lines.len());
+        match rng.below(7) {
+            // As its own line, with the same marker or another.
+            0 | 1 => lines.insert(at + rng.below(2), format!("{}{token}", rng.one(&[marker, "+", "-", ""]))),
+            // In place of a line.
+            // One as long as the last line could be it.
+            2 if lines[at].len() != marker.len() + token.len() => lines[at] = format!("{marker}{token}"),
+            // Before or after what a line holds.
+            3 => lines[at].insert_str(0, &format!("{token} ")),
+            4 => lines[at].push_str(&format!(" {token}")),
+            // Right before the block, as a name or a value.
+            5 => lines[0].insert_str(0, &format!("{token}{}", rng.one(&[":", ",", "=", "\"", "."]))),
+            _ => {}
+        }
+        if lines.iter().any(|line| line.contains(&token)) {
+            tokens.push(token);
+        }
+        let text = format!("start\n{}\nend\n", lines.join("\n"));
+        for (name, redact) in [
+            ("log", &(|text: &str| by_line(&scanner, text, 0)) as &dyn Fn(&str) -> String),
+            ("diff", &|text| by_line(&scanner, text, 1)),
+            ("list", &|text| as_list(&scanner, text)),
+            ("whole", &|text| whole(&scanner, text)),
+        ] {
+            let marked = name == "diff" && !matches!(marker, "+" | "-" | " ");
+            let text = if marked { text.replace('\n', "\n+") } else { text.clone() };
+            let out = redact(&text);
+            assert_eq!(redact(&out), out, "{round} {name}: redacting twice\n{text}");
+            skipped += usize::from(out == text);
+            for token in &tokens {
+                let line = text.lines().find(|line| line.contains(token.as_str())).expect("a line has it");
+                if name == "diff" && !line.starts_with(['+', '-', ' ']) {
+                    // No line of a diff: its first letter would be taken for the marker.
+                    continue;
+                }
+                if !whole(&scanner, &line[usize::from(name == "diff")..]).contains(token.as_str()) {
+                    read += 1;
+                    assert!(!out.contains(token.as_str()), "{round} {name}: {token}\n{text}\n{out}");
+                }
+            }
+        }
+    }
+    assert!(skipped > 100 && read > 500, "{skipped} {read}");
+}

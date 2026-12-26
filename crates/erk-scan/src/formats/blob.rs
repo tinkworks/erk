@@ -2,9 +2,9 @@
 //!
 //! Its first line starts like one, but the lines after it look like secrets one by one. A block is only
 //! taken when it is whole: a PNG, a JPEG and a certificate each say where they end, and the base64 has to
-//! end right there. So a block that was cut off hides nothing after it, and a line of base64 right after
-//! a whole one is read as usual. All its lines but the first and the last are equally wide, so one put
-//! between them is seen, unless it is as wide: a JPEG's data can be any bytes.
+//! end right there, with no other line of base64 after it. So a block that was cut off hides nothing after
+//! it. All its lines but the first and the last are equally wide, so one put between them is seen, unless it
+//! is as wide: a JPEG's data can be any bytes.
 
 use super::key_lines::{is_base64, is_mark, line_break};
 
@@ -96,8 +96,18 @@ pub(crate) fn end(input: &[u8], at: usize, limit: usize) -> Option<usize> {
     let padding = chars.wrapping_neg() % 4;
     let padded = input.get(pos..)?.iter().take(padding).take_while(|&&b| b == b'=').count();
     let end = pos.saturating_add(padded);
-    let open = input.get(end).is_some_and(|&b| is_base64(b)) && !input.get(end..)?.starts_with(b"+ ");
+    // More base64 after it, on the line or the next one, may be the real end, and this something else in its place.
+    let after = input.get(end..)?;
+    let blanks = after.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+    let after = after.get(blanks..)?;
+    let open = after.first().is_some_and(|&b| is_base64(b)) && !after.starts_with(b"+ ");
+    let open = open || next_line(input, end, marker).is_some_and(|next| is_line_of_none(input.get(next..).unwrap_or_default()));
     (group == 0 && (padded == padding || padded == 0) && !open).then_some(end)
+}
+
+/// Whether `text` starts with a line of base64 that is not the first of another block.
+fn is_line_of_none(text: &[u8]) -> bool {
+    text.iter().take(MIN_LINE).take_while(|&&b| is_base64(b)).count() == MIN_LINE && Format::of(text).is_none()
 }
 
 /// How wide the lines of a block are, in characters of base64. The first may be shorter than the others, as in
@@ -400,7 +410,7 @@ fn sequence(der: &[u8], at: usize) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 #[expect(clippy::arithmetic_side_effects, reason = "small numbers, and a panic fails the test")]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{Blocks, Field, Scanner};
 
@@ -479,7 +489,7 @@ mod tests {
     const VERSIONS: [&[u8]; 3] = [&[0xa0, 0x03, 0x02, 0x01, 0x02], &[0x02, 0x01, 0x00, 0x30], &[0x02, 0x01, 0x01, 0x30]];
 
     /// A block of each format, in three lengths each so that its base64 ends with no, one and two `=`.
-    fn blocks() -> Vec<String> {
+    pub(crate) fn blocks() -> Vec<String> {
         let mut blocks = Vec::new();
         for len in 400..403 {
             blocks.extend([png(5, len), jpeg(20, len)]);
