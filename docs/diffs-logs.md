@@ -18,7 +18,9 @@ erk is a best effort, not a guarantee: a secret no detector knows passes through
 Both modes split input on `\n` and keep each line's original ending (`\n`, `\r\n`, or no newline on
 the last line). Redaction never adds or removes a newline, so line counts and endings stay the same.
 Each line's content is scanned separately with the same scanner as plain `scan`/`redact` (built-in
-detectors plus any known secrets from `--state-dir`), so a secret cannot match across two lines. A
+detectors plus any known secrets from `--state-dir`), so a secret cannot match across two lines. The one
+exception is a private key: its block is found in the whole input first, whatever stands before its lines
+(a diff's marker, an indent, a time stamp), and each of its lines is a `private-key-block` hit. A
 very long line is scanned on its own in linear time; it is never truncated, and a secret near its
 end is still found.
 
@@ -29,7 +31,7 @@ in the redacted output or the placeholder.
 
 ## Logs (`--log`)
 
-Every physical line is scanned independently. With `scan --log`, each hit prints
+Every physical line is scanned independently, but for those of a private key. With `scan --log`, each hit prints
 `source:line:col kind placeholder`, plus ` label <label>` for a known-secret hit, where `source` is
 `-` for stdin; clean input prints nothing. With `redact --log`, stdout is the redacted bytes with the
 same lines and endings, and no report is printed to stderr. Exit status is `1` when at least one

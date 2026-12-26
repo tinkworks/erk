@@ -74,6 +74,9 @@ fn format_samples() -> Vec<Sample> {
     samples.push(Sample::new("jwt", format!("before {token} after\n"), token));
     let pem = pem_block();
     samples.push(Sample::new("private-key-block", format!("before\n{pem}after\n"), pem));
+    // Something stands before each line, with letters in it, so the line before the header counts too.
+    let logged = pem_block().trim_end().replace('\n', "\n10:00:01 INFO ");
+    samples.push(Sample::new("private-key-block", format!("before\n10:00:01 INFO {logged}\nafter\n"), logged));
     let classic = format!("glpat-{}", quiet_body(Class::UrlSafe, 20));
     samples.push(Sample::new("gitlab-pat", format!("before {classic} after\n"), classic));
     let routable = format!("glpat-{}.01.ab1234567", quiet_body(Class::UrlSafe, 27));

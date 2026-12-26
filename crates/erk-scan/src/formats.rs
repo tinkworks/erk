@@ -26,9 +26,11 @@
 //!
 //! Scanning does no more than linear work per prefix found and never reads past the input.
 
+mod key_lines;
+
 use std::ops::Range;
 
-use crate::anchors::{Anchors, PrefixId};
+use crate::anchors::{Anchors, PrefixId, find_from};
 use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
@@ -432,8 +434,19 @@ fn pem_body_len(body: &[u8]) -> usize {
 }
 
 impl PrivateKeyBlock {
-    /// The end of the block that starts at `start`, if it is one.
+    /// The end of the block that starts at `start`, if it is one: in the bare form, or with something
+    /// around its lines ([`key_lines`]).
     pub(crate) fn block_end(input: &[u8], start: usize) -> Option<usize> {
+        let body = Self::body_start(input, start)?;
+        let bare = Self::bare_end(input, body);
+        if let Some((end, true)) = bare {
+            return Some(end);
+        }
+        bare.map(|(end, _)| end).max(key_lines::end(input, start, body, KEY_BODY_LIMIT))
+    }
+
+    /// Where the header of a private key that starts at `start` ends, if one does.
+    fn body_start(input: &[u8], start: usize) -> Option<usize> {
         let label_start = start.saturating_add(BEGIN.len());
         let rest = input.get(label_start..)?;
         let window = rest.get(..rest.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?;
@@ -442,7 +455,11 @@ impl PrivateKeyBlock {
         if !label.ends_with(PRIVATE_KEY) || !label.iter().all(|&b| b.is_ascii_uppercase() || b == b' ') {
             return None;
         }
-        let body_start = label_start.saturating_add(label_len).saturating_add(DASHES.len());
+        Some(label_start.saturating_add(label_len).saturating_add(DASHES.len()))
+    }
+
+    /// The end of the bare block whose header ends at `body_start`, and whether it has an END line.
+    fn bare_end(input: &[u8], body_start: usize) -> Option<(usize, bool)> {
         let body = input.get(body_start..)?;
         if !body.starts_with(b"\n") && !body.starts_with(b"\r\n") {
             return None;
@@ -450,18 +467,34 @@ impl PrivateKeyBlock {
         let run = pem_body_len(body);
         // The run stops at the space of `-----END `, so look a marker's length past it.
         let searched = body.get(..run.saturating_add(END.len()).min(body.len()))?;
-        let (content, end) = match find(searched, END) {
+        let (content, end, whole) = match find(searched, END) {
             Some(footer) => {
                 let after = body.get(footer.saturating_add(END.len())..)?;
                 let close = find(after.get(..after.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?, DASHES);
                 let footer_end = close.map_or(run, |c| footer.saturating_add(END.len()).saturating_add(c).saturating_add(DASHES.len()));
-                (body.get(..footer)?, footer_end)
+                (body.get(..footer)?, footer_end, close.is_some())
             }
-            None => (body.get(..run)?, run),
+            None => (body.get(..run)?, run, false),
         };
         let content_len = content.iter().filter(|b| !b.is_ascii_whitespace()).count();
-        (content_len >= KEY_MIN_BODY).then(|| body_start.saturating_add(end))
+        (content_len >= KEY_MIN_BODY).then(|| (body_start.saturating_add(end), whole))
     }
+}
+
+/// The parts of `input` that are lines of a private key, in order: at most one range a line, without its
+/// line break or its indent. For a caller that scans the lines of a text one by one, which cannot see
+/// that a line is in a block, and passes them to [`Scanner::scan_with_keys`](crate::Scanner::scan_with_keys).
+pub fn private_key_lines(input: &[u8]) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut at = 0;
+    while let Some(start) = find_from(input, at, BEGIN) {
+        at = start.saturating_add(1);
+        if let Some(end) = PrivateKeyBlock::block_end(input, start) {
+            lines.extend(key_lines::parts(input, start..end));
+            at = end;
+        }
+    }
+    lines
 }
 
 impl Detector for PrivateKeyBlock {

@@ -3745,6 +3745,63 @@ fn log_scan_reports_line_and_column_and_redact_preserves_lines_crlf_and_long_lin
     assert!(scan_again.is_empty(), "second scan is clean: {}", String::from_utf8_lossy(&scan_again));
 }
 
+/// A made-up P-256 key in PKCS#8. Its first line is mostly the same in every such key, so the entropy
+/// detector alone lets it pass, though the line ends with a part of the secret number.
+fn private_key_lines() -> [String; 5] {
+    [
+        "-----BEGIN PRIVATE KEY-----".to_owned(),
+        format!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg{}", "aB3xK9".repeat(3).get(..16).expect("16")),
+        "Zk7Qw2Lp".repeat(8),
+        "Tn4Vb8Hs".repeat(7),
+        "-----END PRIVATE KEY-----".to_owned(),
+    ]
+}
+
+#[test]
+fn a_private_key_leaves_no_line_in_a_log_or_a_diff() {
+    let key = private_key_lines();
+    let all = |before: &str| key.iter().map(|line| format!("{before}{line}\n")).collect::<String>();
+    let header = "diff --git a/k.yml b/k.yml\n--- a/k.yml\n+++ b/k.yml\n";
+    for (flag, before, text) in [
+        ("--log", "", format!("start\n{}end\n", all(""))),
+        ("--log", "10:00:01 ", format!("10:00:00 start\n{}10:00:02 end\n", all("10:00:01 "))),
+        ("--diff", "+  ", format!("{header}@@ -1 +1,6 @@\n key: |\n{}", all("+  "))),
+        ("--diff", "-", format!("{header}@@ -1,6 +1 @@\n key: |\n{}", all("-"))),
+        ("--diff", " ", format!("{header}@@ -1,5 +1,6 @@\n+key: |\n{}", all(" "))),
+    ] {
+        let (code, out, err) = run_erk(&["redact", flag], text.as_bytes());
+        assert_eq!(code, Some(1), "{flag} {before:?}: {}", String::from_utf8_lossy(&err));
+        let out = String::from_utf8(out).expect("UTF-8");
+        let (redacted, input): (Vec<&str>, Vec<&str>) = (out.lines().collect(), text.lines().collect());
+        assert_eq!(redacted.len(), input.len(), "{flag} {before:?}: one line for each");
+        for (redacted, input) in redacted.iter().zip(input) {
+            match key.iter().find(|line| input.ends_with(line.as_str())) {
+                Some(_) => assert!(redacted.starts_with(&format!("{before}[ERK:private-key-block:")), "{flag}: {redacted}"),
+                None => assert_eq!(*redacted, input, "{flag}"),
+            }
+        }
+        let (code, again, _) = run_erk(&["redact", flag], out.as_bytes());
+        assert_eq!((code, again), (Some(0), out.into_bytes()), "{flag} {before:?}: redacting again changes nothing");
+    }
+}
+
+/// Both sides of a key that was replaced are redacted, each marker kept.
+#[test]
+fn a_private_key_replaced_in_a_diff_leaves_no_line_of_either() {
+    let [begin, first, second, third, end] = private_key_lines();
+    let old = [&second, &third].map(|line| line.chars().rev().collect::<String>());
+    let diff = format!(
+        "diff --git a/k b/k\n--- a/k\n+++ b/k\n@@ -1,5 +1,5 @@\n {begin}\n-{first}\n-{}\n-{}\n+{first}\n+{second}\n+{third}\n {end}\n",
+        old[0], old[1]
+    );
+    let (code, out, _) = run_erk(&["redact", "--diff"], diff.as_bytes());
+    assert_eq!(code, Some(1));
+    let out = String::from_utf8(out).expect("UTF-8");
+    let markers: String = out.lines().skip(4).filter(|line| line.contains("[ERK:private-key-block:")).map(|line| &line[..1]).collect();
+    assert_eq!(markers, " ---+++ ", "{out}");
+    assert!([&first, &second, &third, &old[0], &old[1]].iter().all(|line| !out.contains(line.as_str())), "{out}");
+}
+
 #[test]
 fn log_clean_input_and_json_summary_shape_and_source_escaping() {
     let clean = b"nothing here\nsecond line\n";

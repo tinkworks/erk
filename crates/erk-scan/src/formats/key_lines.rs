@@ -1,0 +1,372 @@
+//! Private keys whose lines have something around them: an indent (YAML), quotes and `\n` (JSON, a C
+//! or JavaScript string), a comment mark, a diff's marker, a time stamp or line number, or blanks in
+//! place of the line breaks (an environment variable). [`super::PrivateKeyBlock`] reads the bare form
+//! itself and asks [`end`] when that finds no END line.
+//!
+//! After the BEGIN line a line of the body is: what stands before it, a run of base64 that ends the
+//! line, and [`trimmed`] marks. One run at least must be [`FULL`], so prose and code after a header
+//! that is only named are no key. What stands before a run holds no letter, or is as long as what
+//! stands before BEGIN on its line. Without an END line the block ends with the last such line.
+
+use super::{BEGIN, DASHES, END, KEY_LABEL_LIMIT, find};
+
+/// The least characters of a full line of a body. Every writer breaks lines at 64, 70 or 76, and the
+/// one line of an Ed25519 key in PKCS#8 has 64.
+const FULL: usize = 40;
+/// The most bytes before a line's base64 that are looked at.
+const BEFORE: usize = 128;
+/// How much the length of what stands before two lines may differ when it holds letters: a line number
+/// that gets a digit more.
+const DRIFT: usize = 2;
+
+/// Where the block ends whose header line ends at `body`, if it is a key: its BEGIN is at `begin`, and
+/// at most `limit` bytes are read. Linear over all headers of a text: no walk passes a `-----BEGIN `.
+pub(super) fn end(input: &[u8], begin: usize, body: usize, limit: usize) -> Option<usize> {
+    let stop = body.saturating_add(limit).min(input.len());
+    let blanks = is_flat(input.get(body..stop)?);
+    let mut at = if blanks { body } else { after_header(input, body, stop)? };
+    let own = before_header(input, begin);
+    // The end of the last line of the body, and what stood before it.
+    let mut last: Option<(usize, usize)> = None;
+    let mut short = false;
+    while at < stop {
+        let (line_end, next) = match line(input, at, stop, blanks) {
+            Line::Text { end, next } => (end, next),
+            Line::Footer(footer) => {
+                let glued = trailing_base64(input.get(at..footer)?) >= FULL;
+                let label = footer.saturating_add(END.len());
+                let after = input.get(label..)?;
+                let close = find(after.get(..after.len().min(KEY_LABEL_LIMIT.saturating_add(DASHES.len())))?, DASHES);
+                if let Some(close) = close
+                    && (glued || last.is_some())
+                {
+                    return Some(label.saturating_add(close).saturating_add(DASHES.len()));
+                }
+                break;
+            }
+            Line::Header => break,
+        };
+        let text = trimmed(input.get(at..line_end)?);
+        let run = trailing_base64(text);
+        let before = text.len().saturating_sub(run);
+        let start = std::mem::replace(&mut at, next);
+        if text.is_empty() || (last.is_none() && run < FULL && find(text, b": ").is_some()) {
+            // A blank line, one with marks only, or `Proc-Type: 4,ENCRYPTED` above the body.
+            continue;
+        }
+        if run == 0 || short || !stands_before(text.get(..before)?, own) {
+            // The string the key is in may end before its line does: `...", "b": 1`.
+            let string = text.iter().position(|b| b"\"'`".contains(b)).and_then(|quote| text.get(..quote));
+            if !short
+                && let Some(string) = string
+                && let run = trailing_base64(string)
+                && run == string.len()
+                && (run >= FULL || (run > 0 && last.is_some_and(|(_, before)| before == 0)))
+            {
+                last = Some((start.saturating_add(run), 0));
+            }
+            break;
+        }
+        let text_end = start.saturating_add(text.len());
+        if run >= FULL {
+            last = Some((text_end, before));
+        } else {
+            // Only the last line of a body is short. Without an END line it has to look like the others.
+            let (_, same) = last?;
+            short = true;
+            if same == before && !blanks {
+                last = Some((text_end, before));
+            }
+        }
+    }
+    last.map(|(end, _)| end)
+}
+
+/// The part of each line of `block`, a range of `input`, that belongs to the key: without the blanks and
+/// marks around it, and from the first full run of base64 when it has one.
+pub(super) fn parts(input: &[u8], block: std::ops::Range<usize>) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut next = block.start;
+    input.get(block).unwrap_or_default().split_inclusive(|&b| b == b'\n').filter_map(move |line| {
+        let start = next;
+        next = start.saturating_add(line.len());
+        let text = trimmed(line.trim_ascii_end());
+        let mut run = 0usize;
+        let full = text.iter().position(|&b| {
+            run = if is_base64(b) { run.saturating_add(1) } else { 0 };
+            run == FULL
+        });
+        let from = match (find(text, BEGIN).or_else(|| find(text, END)), full) {
+            (Some(at), _) => at,
+            (None, Some(at)) => at.saturating_add(1).saturating_sub(FULL),
+            (None, None) => text.iter().take_while(|b| b.is_ascii_whitespace()).count(),
+        };
+        (from < text.len()).then(|| start.saturating_add(from)..start.saturating_add(text.len()))
+    })
+}
+
+/// Whether the body follows its header on the same line, after blanks or nothing.
+fn is_flat(rest: &[u8]) -> bool {
+    let blanks = rest.iter().take_while(|&&b| b == b' ').count();
+    rest.get(blanks..).is_some_and(|rest| rest.iter().take(FULL).take_while(|&&b| is_base64(b)).count() >= FULL)
+}
+
+/// Where the line after the header's starts, if only marks end the header's.
+fn after_header(input: &[u8], mut at: usize, stop: usize) -> Option<usize> {
+    while at < stop {
+        if let Some(len) = line_break(input, at) {
+            return Some(at.saturating_add(len));
+        }
+        let &byte = input.get(at)?;
+        if !is_mark(byte) && byte != b'+' {
+            return None;
+        }
+        at = at.saturating_add(1);
+    }
+    None
+}
+
+/// How many bytes stand before the header at `begin` on its line, if at most [`BEFORE`].
+fn before_header(input: &[u8], begin: usize) -> Option<usize> {
+    let from = begin.saturating_sub(BEFORE.saturating_add(1));
+    let bytes = input.get(from..begin)?;
+    match bytes.iter().rposition(|&b| b == b'\n' || b == b'\r') {
+        Some(at) => Some(bytes.len().saturating_sub(at.saturating_add(1))),
+        None => (from == 0).then_some(bytes.len()),
+    }
+}
+
+/// Whether `before` may stand before a line of the body, `own` bytes standing before the header.
+fn stands_before(before: &[u8], own: Option<usize>) -> bool {
+    before.len() <= BEFORE && (!before.iter().any(u8::is_ascii_alphabetic) || own.is_some_and(|own| own.abs_diff(before.len()) <= DRIFT))
+}
+
+enum Line {
+    /// Text up to `end`, and where the next line starts.
+    Text { end: usize, next: usize },
+    /// An `-----END ` is on the line, here.
+    Footer(usize),
+    /// Another `-----BEGIN ` is on the line.
+    Header,
+}
+
+/// The line that starts at `at`; a blank ends one too when `blanks`.
+fn line(input: &[u8], at: usize, stop: usize, blanks: bool) -> Line {
+    let mut end = at;
+    while end < stop {
+        let len = if blanks && input.get(end) == Some(&b' ') { Some(1) } else { line_break(input, end) };
+        if let Some(len) = len {
+            return Line::Text { end, next: end.saturating_add(len) };
+        }
+        let rest = input.get(end..).unwrap_or_default();
+        if rest.starts_with(END) {
+            return Line::Footer(end);
+        }
+        if rest.starts_with(BEGIN) {
+            return Line::Header;
+        }
+        end = end.saturating_add(1);
+    }
+    Line::Text { end: stop, next: stop }
+}
+
+/// The length of the line break at `at`: a real one, or `\n` or `\r` escaped, however often.
+fn line_break(input: &[u8], at: usize) -> Option<usize> {
+    match input.get(at)? {
+        b'\n' | b'\r' => Some(1),
+        b'\\' => {
+            // Text escaped more often than this holds twice as many each time.
+            let slashes = input.get(at..)?.iter().take(BEFORE).take_while(|&&b| b == b'\\').count();
+            matches!(input.get(at.saturating_add(slashes))?, b'n' | b'r').then(|| slashes.saturating_add(1))
+        }
+        _ => None,
+    }
+}
+
+/// A byte that may stand after a line's base64: a blank, a quote, or what ends a string in code or a
+/// cell of a table.
+fn is_mark(b: u8) -> bool {
+    b" \t\"'`,;\\)|".contains(&b)
+}
+
+/// `line` without the marks at its end, and without a `+` that joins strings.
+fn trimmed(line: &[u8]) -> &[u8] {
+    let mut rest = line;
+    while let Some((&last, before)) = rest.split_last() {
+        let joins = last == b'+' && before.last().is_none_or(|&b| is_mark(b));
+        if !is_mark(last) && !joins {
+            break;
+        }
+        rest = before;
+    }
+    rest
+}
+
+/// How many bytes of base64 end `line`, with `/` as `\/` and a character as `\u002b` too, as some
+/// writers of JSON have them.
+fn trailing_base64(line: &[u8]) -> usize {
+    let mut after = 0;
+    line.iter()
+        .rev()
+        .take_while(|&&b| {
+            let ok = is_base64(b) || (b == b'\\' && matches!(after, b'/' | b'u'));
+            after = b;
+            ok
+        })
+        .count()
+}
+
+fn is_base64(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Scanner, private_key_lines};
+
+    /// The lines of a made-up P-256 key in PKCS#8. The first is mostly the same in every such key, so the
+    /// entropy detector alone lets it pass, though its end is a part of the secret number.
+    fn key(seed: u64) -> Vec<String> {
+        let mut state = seed;
+        let mut random = |len: usize| -> String {
+            (0..len)
+                .map(|_| {
+                    state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                    let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    char::from(alphabet[usize::try_from(state >> 58).expect("six bits")])
+                })
+                .collect()
+        };
+        vec![
+            "-----BEGIN PRIVATE KEY-----".to_owned(),
+            format!("MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg{}", random(16)),
+            random(64),
+            random(56),
+            "-----END PRIVATE KEY-----".to_owned(),
+        ]
+    }
+
+    fn scan(text: &str) -> (String, Vec<&'static str>) {
+        let scan = Scanner::default().scan(text.as_bytes()).expect("scans");
+        let kinds = scan.report.findings().iter().map(|finding| finding.kind().name()).collect();
+        (crate::report::without_digests(&scan.redacted), kinds)
+    }
+
+    fn each(lines: &[String], line: impl Fn(&str) -> String) -> String {
+        lines.iter().map(|text| line(text)).collect()
+    }
+
+    /// Each layout of a key, and what is left of it once its block is redacted.
+    fn layouts(k: &[String]) -> Vec<(&'static str, String, &'static str)> {
+        vec![
+            ("indented", format!("tls: |\n{}", each(k, |l| format!("    {l}\n"))), "tls: |\n    [ERK:private-key-block]\n"),
+            ("blanks after", each(k, |l| format!("{l}  \r\n")), "[ERK:private-key-block]  \r\n"),
+            ("JSON", format!("{{\"k\":\"{}\"}}", each(k, |l| format!("{l}\\n"))), "{\"k\":\"[ERK:private-key-block]\\n\"}"),
+            ("JSON in JSON", format!("\\\"{}\\\"", each(k, |l| format!("{l}\\\\n"))), "\\\"[ERK:private-key-block]\\\\n\\\""),
+            ("C string", each(k, |l| format!("  \"{l}\\n\"\n")), "  \"[ERK:private-key-block]\\n\"\n"),
+            ("joined strings", format!("'{}'", k.join("\\n' +\n  '")), "'[ERK:private-key-block]'"),
+            ("comment", each(k, |l| format!("# {l}\n")), "# [ERK:private-key-block]\n"),
+            ("quote", each(k, |l| format!("> {l}\n")), "> [ERK:private-key-block]\n"),
+            ("time stamps", each(k, |l| format!("2026-12-26T10:00:00Z INFO {l}\n")), "2026-12-26T10:00:00Z INFO [ERK:private-key-block]\n"),
+            ("line numbers", (8..).zip(k).map(|(n, l)| format!("k.pem:{n}:{l}\n")).collect(), "k.pem:8:[ERK:private-key-block]\n"),
+            ("context of a diff", each(k, |l| format!(" {l}\n")), " [ERK:private-key-block]\n"),
+            ("blanks for breaks", format!("K=\"{}\"\n", k.join(" ")), "K=\"[ERK:private-key-block]\"\n"),
+            ("no breaks", format!("K=\"{}\"\n", k.concat()), "K=\"[ERK:private-key-block]\"\n"),
+        ]
+    }
+
+    #[test]
+    fn a_key_is_redacted_whole_whatever_stands_around_its_lines() {
+        for seed in 1..=20 {
+            for (name, text, expected) in layouts(&key(seed)) {
+                assert_eq!(scan(&text), (expected.to_owned(), vec!["private-key-block"]), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slash_or_a_character_escaped_in_json_does_not_end_a_line() {
+        let k = key(3);
+        for (plain, escaped) in [("/", "\\/"), ("+", "\\u002b")] {
+            let text = format!("\"{}\"", each(&k, |l| format!("{}\\n", l.replace(plain, escaped))));
+            assert_eq!(scan(&text).0, "\"[ERK:private-key-block]\\n\"", "{escaped}");
+        }
+    }
+
+    #[test]
+    fn a_key_without_its_end_line_is_redacted_to_its_last_line() {
+        let k = key(4);
+        let cut = &k[..4];
+        for (name, text, expected) in [
+            ("indented", format!("{}other: value\n", each(cut, |l| format!("  {l}\n"))), "  [ERK:private-key-block]\nother: value\n"),
+            ("prose", format!("{}see the docs\n", each(cut, |l| format!("> {l}\n"))), "> [ERK:private-key-block]\nsee the docs\n"),
+            ("JSON", format!("\"{}\", \"b\": 1", cut.join("\\n")), "\"[ERK:private-key-block]\", \"b\": 1"),
+        ] {
+            assert_eq!(scan(&text).0, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn headers_above_the_body_belong_to_the_block() {
+        let mut k = key(5);
+        k.splice(1..1, ["Proc-Type: 4,ENCRYPTED".to_owned(), "DEK-Info: AES-128-CBC,00".to_owned(), String::new()]);
+        assert_eq!(scan(&each(&k, |l| format!("  {l}\n"))).0, "  [ERK:private-key-block]\n");
+    }
+
+    #[test]
+    fn a_header_that_is_only_named_is_no_key() {
+        let digest = "0123456789abcdef".repeat(4);
+        for text in [
+            "const A: &str = \"-----BEGIN PRIVATE KEY-----\";\nconst B: &str = \"-----END PRIVATE KEY-----\";\n".to_owned(),
+            format!("let a = \"-----BEGIN PRIVATE KEY-----\";\nlet the_digest_of_it = \"{digest}\";\n"),
+            "  -----BEGIN PRIVATE KEY-----\n  your key here\n  -----END PRIVATE KEY-----\n".to_owned(),
+            "# -----BEGIN PRIVATE KEY-----\n# ...\n# -----END PRIVATE KEY-----\n".to_owned(),
+            "`-----BEGIN PRIVATE KEY-----` and `-----END PRIVATE KEY-----` stand around it\n".to_owned(),
+        ] {
+            assert_eq!(scan(&text), (text.clone(), vec![]));
+            assert!(private_key_lines(text.as_bytes()).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_public_block_after_a_header_is_not_taken_in() {
+        let body = key(6)[2].clone();
+        let text = format!("  -----BEGIN PRIVATE KEY-----\n  -----BEGIN CERTIFICATE-----\n  {body}\n  -----END CERTIFICATE-----\n");
+        assert_eq!(scan(&text), (text.clone(), vec![]));
+    }
+
+    /// What `private_key_lines` gives covers every line of a key and nothing before or after its block.
+    #[test]
+    fn the_lines_of_a_key_are_found_one_by_one() {
+        let k = key(7);
+        let text = format!("first line\n{}last line\n", each(&k, |l| format!("+  {l}\n")));
+        let lines: Vec<&str> = private_key_lines(text.as_bytes()).into_iter().map(|range| &text[range]).collect();
+        assert_eq!(lines, k);
+    }
+
+    #[test]
+    fn a_scan_with_keys_redacts_them_and_checks_them() {
+        let scanner = Scanner::default();
+        let scan = scanner.scan_with_keys(b"  AAAA x", std::slice::from_ref(&(2..6))).expect("scans");
+        assert_eq!(crate::report::without_digests(&scan.redacted), "  [ERK:private-key-block] x");
+        assert_eq!(scan.report.findings().len(), 1);
+        for bad in [2..2, 2..9] {
+            assert!(matches!(scanner.scan_with_keys(b"  AAAA x", &[bad]), Err(crate::ScanError::InvalidHit { .. })));
+        }
+        let one = Scanner::default().with_limits(crate::Limits { max_hits: 1, ..crate::Limits::default() });
+        assert!(matches!(one.scan_with_keys(b"  AAAA x", &[2..3, 4..5]), Err(crate::ScanError::TooManyHits { limit: 1 })));
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "timing is the feature: a quadratic walk takes minutes here, a linear one milliseconds")]
+    fn many_headers_are_read_in_linear_time() {
+        let started = std::time::Instant::now();
+        let body = "A".repeat(64);
+        for piece in
+            ["-----BEGIN PRIVATE KEY-----\"", "-----BEGIN PRIVATE KEY-----\n ", &format!("-----BEGIN PRIVATE KEY-----\n {body}\n ")]
+        {
+            let text = piece.repeat((1 << 20) / piece.len());
+            let _ = private_key_lines(text.as_bytes());
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+    }
+}
