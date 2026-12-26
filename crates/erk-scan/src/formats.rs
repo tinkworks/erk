@@ -26,11 +26,11 @@
 //!
 //! Scanning does no more than linear work per prefix found and never reads past the input.
 
-mod key_lines;
+pub(crate) mod key_lines;
 
 use std::ops::Range;
 
-use crate::anchors::{Anchors, PrefixId, find_from};
+use crate::anchors::{Anchors, PrefixId};
 use crate::detect::{Detector, Hits, shortest};
 use crate::report::{Kind, KindName};
 
@@ -442,7 +442,7 @@ impl PrivateKeyBlock {
         if let Some((end, true)) = bare {
             return Some(end);
         }
-        bare.map(|(end, _)| end).max(key_lines::end(input, start, body, KEY_BODY_LIMIT))
+        bare.map(|(end, _)| end).max(key_lines::end(input, start, body, KEY_BODY_LIMIT).map(|end| end.at))
     }
 
     /// Where the header of a private key that starts at `start` ends, if one does.
@@ -479,22 +479,6 @@ impl PrivateKeyBlock {
         let content_len = content.iter().filter(|b| !b.is_ascii_whitespace()).count();
         (content_len >= KEY_MIN_BODY).then(|| (body_start.saturating_add(end), whole))
     }
-}
-
-/// The parts of `input` that are lines of a private key, in order: at most one range a line, without its
-/// line break or its indent. For a caller that scans the lines of a text one by one, which cannot see
-/// that a line is in a block, and passes them to [`Scanner::scan_with_keys`](crate::Scanner::scan_with_keys).
-pub fn private_key_lines(input: &[u8]) -> Vec<Range<usize>> {
-    let mut lines = Vec::new();
-    let mut at = 0;
-    while let Some(start) = find_from(input, at, BEGIN) {
-        at = start.saturating_add(1);
-        if let Some(end) = PrivateKeyBlock::block_end(input, start) {
-            lines.extend(key_lines::parts(input, start..end));
-            at = end;
-        }
-    }
-    lines
 }
 
 impl Detector for PrivateKeyBlock {

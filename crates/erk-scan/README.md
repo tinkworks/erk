@@ -377,7 +377,8 @@ test; each can also hide a secret of the same shape, which is the price:
   `TRUSTED CERTIFICATE`, `X509 CRL`, `CERTIFICATE REQUEST`, `NEW CERTIFICATE REQUEST`,
   `PUBLIC KEY`, `RSA PUBLIC KEY`, `PGP PUBLIC KEY BLOCK`, `PKCS7`, `CMS`, `PGP SIGNATURE`,
   `SSH2 PUBLIC KEY`), through its matching `-----END` line, also inside a JSON string with `\n`
-  line ends; base64 of such a block (kubeconfig `client-certificate-data:`, a Kubernetes secret's
+  line ends, in a diff that has the whole block on one side, or with a comment mark, quotes or a time
+  stamp around its lines; base64 of such a block (kubeconfig `client-certificate-data:`, a Kubernetes secret's
   `tls.crt:`); and SSH public keys (`ssh-ed25519 AAAA…`, `ssh-rsa AAAA…`, `ecdsa-sha2-… AAAA…`).
   A block of any other label (`EC PARAMETERS`, `ENCRYPTED`, `OPENSSH KEY`, `PGP MESSAGE`, a
   custom one) is read line by line, and so is a public one with no matching `-----END` line or with
