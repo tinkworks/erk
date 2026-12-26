@@ -228,9 +228,9 @@ operating margin threshold: keep a candidate when `score >= logistic(M)`, i.e.
 | Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
 | --- | --- | --- | --- | --- | --- | --- |
 | none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| linear, the first pin | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
-| linear, the first pin | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
-| linear, the first pin | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| linear, two pins before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
+| linear, two pins before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
+| linear, two pins before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
 | trees, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
 | trees, the pin before | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
 | trees, the pin before | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
