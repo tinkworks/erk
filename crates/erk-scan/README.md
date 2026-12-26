@@ -468,7 +468,7 @@ invalid decision, invalid policy, non-finite value, low confidence or panic keep
 (redacts it); only a valid confident low score suppresses it. The interface is `Classifier`,
 `Context`, `Decision`, `FeatureContribution`, `DecisionPolicy`, `ClassifyError`, `Verdict` and
 `classify_decision`, re-exported from the crate root. The optional `crates/erk-tot` adapter loads
-a pinned tot v0.1.0 model when built with its `model` feature; the CLI's `tot-classifier` feature
+a pinned tot model when built with its `model` feature; the CLI's `tot-classifier` feature
 and `ERK_CLASSIFIER_MODEL` / `ERK_CLASSIFIER_PIN` variables configure it. The full design, tot API
 mapping, configuration, failure semantics, evaluation numbers and budgets are in
 `docs/tot-classifier.md`.

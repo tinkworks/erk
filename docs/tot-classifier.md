@@ -162,9 +162,8 @@ let scanner = scanner.with_limits(limits); // the classifier stays attached
 ## Real adapter, configuration and failure semantics (#28)
 
 `crates/erk-tot` implements `erk_scan::Classifier` over `tot-model`, pinned in the root
-`Cargo.toml` to tinkworks/tot commit
-`f02d6a0ff3dfa215783c001a40a8de374e2e69fe` (tot#111, the classifier retrained in tot#108 for long
-tokens and password shapes) behind the optional `model` feature (`default = []`).
+`Cargo.toml` to tinkworks/tot commit `4eb3b7ff6e78af0f171ae7acebc5cf8d66ac6833` (tot#215, the
+secret classifier as small trees) behind the optional `model` feature (`default = []`).
 The default workspace and CLI builds compile no `tot-model` dependency and no model file ships in
 erk. `erk`'s `tot-classifier` feature forwards to `erk-tot/model`; `erk-eval` has the same
 optional feature for the corpus command below.
@@ -173,10 +172,10 @@ optional feature for the corpus command below.
   its expected tot model id in `tot_model::id_of`/`ModelId::parse` format: `sha256:` followed by
   64 lowercase hex digits. It is the SHA-256 of tot's canonical model form under the
   `tot-model-v1` domain tag, not the raw file SHA-256. For `models/secret.json` at that tot
-  commit, the raw file SHA-256 is `19dc376cc4bf9a88c6bd66cf74bbd2842c716d49babdf1d4772fc19a1f0fab4b`
+  commit, the raw file SHA-256 is `36091a987b7edd67f559cc1e51f6f30d9be6cc5befc23aaa2ea5b84d42f75716`
   and the tot model id (pin) is
-  `sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`. The measurements
-  below were taken with the earlier v0.1.0 model (pin `sha256:a9045641...`) and are not redone.
+  `sha256:9c576f0897ff18009a3eafa01da1f9ff8f1bcfeed483a1fade73b6669808ceb9`. The linear model pinned
+  before (`sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`) still loads.
 - **Absent both:** no classifier, unchanged scanning (`Scanner::default()`), no error.
 - **Explicitly configured:** `erk scan`, `erk redact` (including `--transcript`, `--diff` and
   `--log`) and `erk hook` load the model once before scanning and use it with the provisional
@@ -207,50 +206,44 @@ Without a classifier attached, erk does no classification at all:
 
 ## Evaluation on the #23 corpus
 
-Measured 2026-12-16 on host `BigLakeTechLLC.lan` (Apple M3 Max, 128 GB, arm64, macOS 26.6.2),
-model `tot/models/secret.json` at tag v0.1.0 (raw SHA-256 `a9aa5c4d...`, tot pin
-`sha256:a9045641...`), policy `DecisionPolicy::DEFAULT` (0.10 / 0.75, provisional pending tot#13).
-The corpus was materialized at run time with `python3 scripts/corpus.py generate FILE` (74 items:
-32 secret, 42 not-secret; 10,351 negative bytes; not committed; ten negatives are entropy
-false-positive slices from #98) and evaluated with:
+Measured 2026-12-25 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
+`python3 scripts/corpus.py generate FILE`: 74 items, 32 secret and 42 not-secret, 10,351 bytes of
+negatives, not committed; ten negatives are entropy false-positive slices from #98.
 
 ```sh
 # before: no classifier
 env -u ERK_CLASSIFIER_MODEL -u ERK_CLASSIFIER_PIN \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
-# after: pinned tot model
+# after: the pinned tot model; add `--margin-threshold -1.0` for tot's operating margin thresholds
 ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
-ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de \
+ERK_CLASSIFIER_PIN=sha256:9c576f0897ff18009a3eafa01da1f9ff8f1bcfeed483a1fade73b6669808ceb9 \
   cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE
-# tot's recommended operating margin thresholds instead of DecisionPolicy::DEFAULT
-ERK_CLASSIFIER_MODEL=/path/to/tot/models/secret.json \
-ERK_CLASSIFIER_PIN=sha256:a9045641fe452f13d6ca7bb1a07ab3cf83cf26e9928eab004543c638169262de \
-  cargo run --locked --quiet -p erk-eval --features tot-classifier -- corpus --corpus FILE \
-  --margin-threshold -1.0
 ```
 
 `--margin-threshold M` replaces `DecisionPolicy::DEFAULT` with the policy equivalent to tot's
 operating margin threshold: keep a candidate when `score >= logistic(M)`, i.e.
 `keep_at_or_above = logistic(M)` and `min_suppress_confidence = 0.0` (no confidence floor).
 
-The reported `erk-eval corpus` rows for the detector and overall (`high-entropy` has 3 labeled
-positives):
+| Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
+| --- | --- | --- | --- | --- | --- | --- |
+| none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| linear, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
+| linear, the pin before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
+| linear, the pin before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
+| **trees, the pin now** | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin now | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
+| trees, the pin now | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
 
-| Run | Policy | Entropy recall (detected/positives) | Entropy precision | Overall recall | Overall precision | Findings on negatives | FP/MB on negatives |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| before (no model) | none | 3/3 (100.0%) | 13/13 (23.1%) | 32/32 (100.0%) | 32/32 (76.2%) | 10 in 42 | 1013.02 |
-| after (tot model) | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 1/3 (33.3%) | 10/10 (10.0%) | 30/32 (93.8%) | 30/30 (76.9%) | 9 in 42 | 911.72 |
-| after (tot model) | margin threshold -1.0 | 1/3 (33.3%) | 8/8 (12.5%) | 30/32 (93.8%) | 30/30 (81.1%) | 7 in 42 | 709.11 |
-| after (tot model) | margin threshold 0.0 | 0/3 (0.0%) | n/a | 29/32 (90.6%) | 29/29 (85.3%) | 5 in 42 | 506.51 |
+With the trees no secret of the corpus is lost at any of the three policies; the linear model lost some
+at all three. But at the provisional policy the trees suppress none of the ten false positives here
+either, and 2 of them at margin threshold 0.0. The other 16 detectors stay at 100%.
 
-The corpus is small and synthetic. After #98 added ten entropy false-positive slices, its
-negatives produce 10 `high-entropy` findings before the classifier; the model cuts that to 9 at
-the provisional policy, 7 at margin threshold -1.0 and 5 at margin threshold 0.0, while
-suppressing 2 of the 3 labeled entropy secrets at the first two (overall recall 100.0% to 93.8%)
-and all 3 at 0.0 (90.6%). Provider and context hits were unchanged (the other 16 detector rows
-stayed at 100%). The trade is not yet a win, so real wiring stays opt-in behind explicit
-environment configuration and a feature build while the default remains no model, and the
-threshold/operating point is left to tot#13. `make eval` on the seed baseline is unchanged.
+Three entropy secrets and ten false positives are too few to choose a default from: one item is 33
+points of recall. So the default stays no model, and the wiring stays opt-in behind a feature build
+and the environment, until the larger held-out set of #120 says otherwise. On tot's own larger sets
+the trees suppress, at the provisional policy, 15% of the harmless strings erk flags in 52 public
+repositories (the linear model 3%) and lose fewer secrets (tot's `docs/recipes/secret.md`). The
+operating point is left to tot#13.
 
 ## Local-only and safety
 
@@ -305,8 +298,8 @@ finite maps to `ClassifyError` or an invalid `Decision`, which keeps the hit.
 - **Context is bounded raw text.** A model sees at most `CONTEXT_BYTES` on each side and the
   candidate; it cannot see earlier or later text, and context may hold other secrets. It must stay
   local and must not echo bytes in decisions or errors.
-- **No measurement yet.** The performance figures above are budgets to verify in tot#12/#26; no
-  number is published here before it is measured.
+- **The throughput budget is not met on text full of candidates.** [evals.md](evals.md#23-corpus-with-the-tot-classifier)
+  has the measurement. The p99 budget has none yet.
 
 ## Open questions for the owner
 

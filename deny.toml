@@ -69,7 +69,7 @@ unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 # tear (property and model tests, dev-dependency only) is published from git, not crates.io.
-# tot-model is pinned to tinkworks/tot tag v0.1.0 behind erk-tot's optional `model` feature.
+# tot-model is pinned to a tinkworks/tot commit behind erk-tot's optional `model` feature.
 allow-git = [
     "https://github.com/anomalyco/tear",
     "https://github.com/tinkworks/tot",

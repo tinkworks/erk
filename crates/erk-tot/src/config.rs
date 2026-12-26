@@ -28,7 +28,7 @@ pub enum ConfigError {
     InvalidPin,
     /// The model file could not be opened or read.
     UnreadableModel,
-    /// The model file is not a valid tot linear model for tot's string features.
+    /// The model file is not a valid tot model, linear or trees, for tot's string features.
     InvalidModel,
     /// The model file's canonical id does not match [`ENV_PIN`].
     PinMismatch,
@@ -46,7 +46,7 @@ impl fmt::Display for ConfigError {
             Self::EmptyPin => "ERK_CLASSIFIER_PIN is empty",
             Self::InvalidPin => "ERK_CLASSIFIER_PIN must be sha256: followed by 64 lowercase hex digits",
             Self::UnreadableModel => "the classifier model file cannot be read",
-            Self::InvalidModel => "the classifier model is not a valid tot linear string model",
+            Self::InvalidModel => "the classifier model is not a valid tot string model",
             Self::PinMismatch => "the classifier model file does not match ERK_CLASSIFIER_PIN",
         };
         f.write_str(message)
