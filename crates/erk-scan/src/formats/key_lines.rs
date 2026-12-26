@@ -135,7 +135,7 @@ pub(crate) fn is_on_each_side(input: &[u8], block: &std::ops::Range<usize>) -> b
 pub(crate) fn is_one_body(input: &[u8], block: &std::ops::Range<usize>) -> bool {
     let bytes = input.get(block.clone()).unwrap_or_default();
     let diff = first_of_line(input, block.start).is_some_and(|b| b" +-".contains(&b));
-    let own = name_before_header(input, block.start);
+    let own = names_before_header(input, block.start);
     let (mut old, mut new) = (Body::default(), Body::default());
     let mut at = 0;
     while at < bytes.len() {
@@ -213,7 +213,7 @@ fn characters(run: &[u8]) -> usize {
 /// else is on a line, such as a time stamp or an armor header, may hold a secret.
 pub(crate) fn public_parts(input: &[u8], block: std::ops::Range<usize>) -> Vec<std::ops::Range<usize>> {
     let bytes = input.get(block.clone()).unwrap_or_default();
-    let own = name_before_header(input, block.start);
+    let own = names_before_header(input, block.start);
     let mut parts = Vec::new();
     let (mut at, mut body) = (0, false);
     while at < bytes.len() {
@@ -244,27 +244,40 @@ fn end_line_at(text: &[u8], last: bool) -> usize {
 }
 
 /// Whether a line with `before` before its base64 is a header of the armor, `Name: value`, and not a line of the
-/// body. A log may write a name before every line (`host app[12]: `): `own` is the one before BEGIN.
-fn is_armor_header(before: &[u8], own: &[u8]) -> bool {
-    let name = name_letters(before);
-    !name.is_empty() && name != own
+/// body. A log may write a name before every line (`host app[12]: `): `own` are the ones before BEGIN.
+fn is_armor_header(before: &[u8], own: &Names) -> bool {
+    let names = names(before);
+    names.count > 0 && names != *own
 }
 
-/// The letters of the last name with a `: ` after it in `before`. Its digits may count the lines, and a
-/// diff's marker may stand before it.
-fn name_letters(before: &[u8]) -> Vec<u8> {
-    let Some(colon) = before.windows(2).rposition(|two| two == b": ") else { return Vec::new() };
+/// The names with a `: ` after them that stand before something on a line.
+#[derive(Default, PartialEq, Eq)]
+struct Names {
+    /// How many there are: a header after a log's own name has one more, whatever its letters.
+    count: usize,
+    /// The letters of the last one, maybe none. Its digits may count the lines, and a diff's marker may stand
+    /// before it.
+    last: Vec<u8>,
+}
+
+/// The [`Names`] in `before`.
+fn names(before: &[u8]) -> Names {
+    let is_end = |two: &[u8]| two == b": ";
+    let Some(colon) = before.windows(2).rposition(is_end) else { return Names::default() };
     let name = before.get(..colon).unwrap_or_default().rsplit(|&b| b == b' ' || b == b'\t').next().unwrap_or_default();
-    name.iter().copied().filter(u8::is_ascii_alphabetic).collect()
+    Names {
+        count: before.windows(2).filter(|two| is_end(two)).count(),
+        last: name.iter().copied().filter(u8::is_ascii_alphabetic).collect(),
+    }
 }
 
-/// [`name_letters`] of what stands before the BEGIN at `begin` on its line.
-fn name_before_header(input: &[u8], begin: usize) -> Vec<u8> {
-    let Some(own) = before_header(input, begin) else { return Vec::new() };
+/// The [`Names`] that stand before the BEGIN at `begin` on its line.
+fn names_before_header(input: &[u8], begin: usize) -> Names {
+    let Some(own) = before_header(input, begin) else { return Names::default() };
     let before = input.get(begin.saturating_sub(own)..begin).unwrap_or_default();
     // A line break may be an escaped one.
     let start = (0..before.len()).rev().find_map(|at| line_break(before, at).map(|len| at.saturating_add(len))).unwrap_or(0);
-    name_letters(before.get(start..).unwrap_or_default())
+    names(before.get(start..).unwrap_or_default())
 }
 
 /// Whether `run` is the checksum line of PGP armor, after the marker of an added line if it is one.

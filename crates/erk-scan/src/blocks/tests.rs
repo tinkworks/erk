@@ -122,15 +122,15 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
             for _ in 0..=rng.below(2) {
                 let len = 32 + 4 * rng.below(9);
                 tokens.push(rng.text(BASE64, len));
-                let name = rng.one(&["Comment: ", "Version: ", "a: ", "X-Id: "]);
-                let more = rng.one(&["", "my key ", "----- ", "-----", "-----END ", "-----END X----- ", "b: "]);
+                let name = rng.one(&["Comment: ", "Version: ", "a: ", "X-Id: ", "12: "]);
+                let more = rng.one(&["", "my key ", "----- ", "-----", "-----END ", "-----END X----- ", "b: ", "12: ", "key : ", "app: "]);
                 certificate.insert(1, format!("{name}{more}{}", tokens.last().expect("just pushed")));
             }
             if rng.below(2) == 0 {
                 certificate.insert(tokens.len() + 1, String::new());
             }
         }
-        let layout = rng.below(8);
+        let layout = rng.below(9);
         for line in &mut certificate {
             let before = match layout {
                 0 => String::new(),
@@ -145,6 +145,7 @@ fn what_stands_around_a_certificate_is_read_and_redacting_twice_changes_nothing(
                 5 => rng.one(&["+", "-", " "]).to_owned(),
                 // A name before each line, and one that holds dashes.
                 6 => "10:00:01 host app[12]: ".to_owned(),
+                7 => "10: ".to_owned(),
                 _ => {
                     tokens.push(rng.text(BASE64URL, 24));
                     format!("-----END {}: ", tokens.last().expect("just pushed"))
@@ -192,9 +193,19 @@ fn a_token_in_an_armor_header_is_read() {
     for _ in 0..50 {
         let token = rng.text(BASE64, 64);
         let body = [rng.text(BASE64, 64), rng.text(BASE64, 64)];
-        for header in
-            ["Comment: ", "Comment: my key ", "Comment: ----- ", "Comment: -----END ", "Comment: a-----", "Comment: -----END X----- "]
-        {
+        for header in [
+            "Comment: ",
+            "Comment: my key ",
+            "Comment: ----- ",
+            "Comment: -----END ",
+            "Comment: a-----",
+            "Comment: -----END X----- ",
+            // The last name has no letters, or is the one that the log writes.
+            "Comment: 12: ",
+            "Comment: key : ",
+            "Comment: app: ",
+            "12: ",
+        ] {
             if by_line(&scanner, &format!("{header}{token}"), 0).contains(&token) {
                 continue;
             }
@@ -204,7 +215,7 @@ fn a_token_in_an_armor_header_is_read() {
                 let lines = ["-----BEGIN PGP PUBLIC KEY BLOCK-----", &format!("{header}{token}"), "", first, second];
                 lines.iter().chain(&["-----END PGP PUBLIC KEY BLOCK-----"]).map(|line| format!("{before}{line}\n")).collect::<String>()
             };
-            for before in ["", " ", "+", "10:00:01 ", "10:00:01 host app[12]: ", "----- a: ", "-----END a "] {
+            for before in ["", " ", "+", "10: ", "10:00:01 ", "10:00:01 host app[12]: ", "----- a: ", "-----END a "] {
                 let text = block(before);
                 for out in [by_line(&scanner, &text, 0), by_line(&scanner, &text, 1), as_list(&scanner, &text)] {
                     assert!(!out.contains(&token), "{text}\n{out}");
