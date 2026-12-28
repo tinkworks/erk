@@ -91,7 +91,8 @@ class Filters(unittest.TestCase):
         self.assertFalse(heldout.licensed(self.repo, self.commit(DATA_LICENSE="Open Data Commons Attribution"), {}))
 
     def test_a_readme_that_limits_the_license_is_left_out(self):
-        for says in ("Licensed under MIT.\nThis excludes the `blog` directory.", "License: research purposes only", "License: MIT, non-commercial"):
+        for says in ("Licensed under MIT.\nThis excludes the `blog` directory.", "License: research purposes only", "License: MIT, non-commercial",
+                     "License: MIT, except for the icons", "License: MIT, not for commercial use", "The license does not cover the art"):
             self.assertFalse(heldout.licensed(self.repo, self.commit(**{"LICENSE": MIT, "README.md": says}), {}), says)
         says = "Licensed under Apache 2.0; you may not use this file except in compliance with the License."
         self.assertTrue(heldout.licensed(self.repo, self.commit(**{"README.md": says}), {}))
@@ -108,9 +109,9 @@ class Filters(unittest.TestCase):
         self.assertTrue(heldout.licensed(self.repo, self.commit(**{"README.md": "Runs on BSD.\n\n\n\nLicense: MIT\n"}), {}))
 
     def test_first_lines_that_name_a_license_only_by_link_or_header(self):
-        links = {"a": "http://creativecommons.org/licenses/by/3.0", "b": "// SPDX-License-Identifier: Zlib", "c": "// (c) A. All rights reserved."}
+        links = {"a": "http://creativecommons.org/licenses/by/3.0", "b": "// SPDX-License-Identifier: Zlib", "c": "// (c) A. All rights reserved.", "e": "For non-commercial use", "f": "For research purposes only"}
         commit = self.commit(**links, d="// SPDX-License-Identifier: MIT")
-        self.assertEqual([heldout.others_code(self.repo, commit, name, {}) for name in "abcd"], [True, True, True, False])
+        self.assertEqual([heldout.others_code(self.repo, commit, name, {}) for name in "abcefd"], [True] * 5 + [False])
 
     def test_an_address_in_the_credits_is_refused(self):
         head = "me@example.com\n| --- | --- | --- |\n"
