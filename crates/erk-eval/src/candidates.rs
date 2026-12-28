@@ -248,6 +248,37 @@ mod tests {
         load(&dir.path().join("set"), Some(&id), &Limits::default()).expect("tot loads it");
     }
 
+    /// The tot commit erk pins has no `fresh.tsv`: the other lists are compared, and the output says so.
+    #[test]
+    #[cfg(unix)]
+    #[expect(clippy::disallowed_methods, reason = "the check is a script")]
+    fn the_held_out_set_is_compared_with_a_tot_checkout_that_lacks_the_newest_list() {
+        let script =
+            std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("../../scripts/heldout.py");
+        let tot = Scratch::new("held-out-tot");
+        let lists = tot.path().join("datasets/secret-real-text");
+        std::fs::create_dir_all(&lists).expect("lists");
+        std::fs::create_dir_all(tot.path().join("datasets/secret-vs-not")).expect("examples");
+        std::fs::write(tot.path().join("datasets/secret-vs-not/examples.jsonl"), "").expect("examples");
+        let disjoint = || {
+            let out = std::process::Command::new("python3").arg(&script).arg("disjoint").arg(tot.path()).output().expect("python3");
+            (out.status.success(), String::from_utf8_lossy(&[out.stdout, out.stderr].concat()).into_owned())
+        };
+        let row = |repo: &str| format!("{repo}\tcommit\tMIT\ttrain\n");
+
+        std::fs::write(lists.join("sources.tsv"), row("nobody/nothing")).expect("sources");
+        let (passed, said) = disjoint();
+        assert!(!passed && said.contains("unseen.tsv"), "only the newest list may be absent: {said}");
+
+        std::fs::write(lists.join("unseen.tsv"), row("nobody/else")).expect("unseen");
+        let (passed, said) = disjoint();
+        assert!(passed && said.contains("no such list: fresh.tsv"), "{said}");
+
+        std::fs::write(lists.join("fresh.tsv"), row("ogham/exa")).expect("fresh");
+        let (passed, said) = disjoint();
+        assert!(!passed && said.contains("tot has read ogham/exa"), "{said}");
+    }
+
     #[test]
     fn text_from_a_repository_is_never_written_inside_one() {
         let harmless = token(4);
