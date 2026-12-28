@@ -244,12 +244,42 @@ either, and at margin threshold 0.0 one of them (the trees before: 2). The other
 
 Three entropy secrets and ten false positives are too few to choose a default from: one item is 33
 points of recall. So the default stays no model, and the wiring stays opt-in behind a feature build
-and the environment, until the larger held-out set of #120 says otherwise. On tot's own larger sets
+and the environment; the [held-out set](#evaluation-on-the-held-out-set) has more to go by. On tot's own larger sets
 the trees suppress, at the provisional policy, 32% of the harmless strings erk flags in 52 public
 repositories (the trees before 15%, the linear model 3%) and lose fewer of the secrets planted there than
 the linear model (2 of 1,457, not 22). A known case goes the other way: the short last line of an RSA key file without
 a comment, alone in a diff, is lost 28 times of 30, and never by the linear model (tot's
 `docs/recipes/secret.md` has both). The operating point is left to tot#13.
+
+## Evaluation on the held-out set
+
+The larger set of #120 ([corpus/README.md](../corpus/README.md#held-out-set)) shares no repository and no
+generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 128 GB, macOS 27.3) with the
+pinned trees: 480 secrets and 1,480 harmless strings the entropy detector flags, 1,025 of those from
+public repositories.
+
+```sh
+python3 scripts/heldout.py generate --work DIR ITEMS.jsonl       # outside every repository
+cargo run --locked --quiet -p erk-eval -- candidates --corpus ITEMS.jsonl --out DATASET
+tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real --slice source --threshold -1.0
+```
+
+| Policy | Secrets kept | Harmless strings suppressed | of the real ones | of the made-up ones |
+| --- | --- | --- | --- | --- |
+| none | 480 of 480 | 0% | 0% | 0% |
+| margin threshold -2.1972 (score 0.10) | 480 of 480 (100%) | 29.9% | 43.2% | 0.0% |
+| margin threshold -1.0 | 476 of 480 (99.2%) | 42.0% | 60.2% | 1.1% |
+| margin threshold 0.0 | 446 of 480 (92.9%) | 52.4% | 70.0% | 12.7% |
+
+- At margin threshold -1.0 the model keeps over 99% of the secrets and suppresses over 30% of the harmless
+  strings, the target set in tot#126 for now.
+- `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
+  0.75. `erk-eval corpus --corpus ITEMS.jsonl` gives erk's own count with it: 480 of 480 kept.
+- **It can't tell the made-up look-alikes from secrets.** An ETag, a request id or a public key beside its
+  plain name is kept as often as a secret is. What it suppresses is real text, mostly in diffs.
+- The secrets are made up, so these rates are likely better than those on real secrets.
+
+Of the older models only the pinned one is measured here. The default stays no model.
 
 ## Local-only and safety
 

@@ -10,6 +10,8 @@
 //!   candidates; without them it runs the no-classifier baseline. `--margin-threshold M` replaces
 //!   `DecisionPolicy::DEFAULT` with the policy equivalent to tot's operating margin threshold
 //!   (keep when `score >= logistic(M)`, no confidence floor).
+//! - `candidates --corpus PATH --out DIR`: write what the entropy detector flags in a materialized
+//!   corpus as a tot dataset, which `tot eval` measures a model on.
 //! - `realtext --dir DIR [--places | --update]`: count what each detector finds in the real text
 //!   `scripts/realtext.py fetch DIR` downloaded, and compare with
 //!   `docs/evals-realtext-baseline.json`, with the exit codes of `check`. `--places` also lists
@@ -22,6 +24,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use erk_eval::baseline::{Baseline, Verdict, compare};
+use erk_eval::candidates;
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
 use erk_eval::real_corpus::{decision_policy_for_margin, evaluate_corpus, read_corpus, render_corpus};
@@ -122,6 +125,10 @@ fn run_realtext(args: impl Iterator<Item = String>) -> Result<bool, String> {
 }
 
 fn run() -> Result<bool, String> {
+    if std::env::args().nth(1).as_deref() == Some("candidates") {
+        print!("{}", candidates::run(std::env::args().skip(2))?);
+        return Ok(true);
+    }
     if std::env::args().nth(1).as_deref() == Some("realtext") {
         return run_realtext(std::env::args().skip(2));
     }
@@ -148,7 +155,7 @@ fn run() -> Result<bool, String> {
             }
             _ => {
                 return Err(format!(
-                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] | realtext --dir DIR [--places] [--update] (got `{arg}`)"
+                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] | candidates --corpus FILE --out DIR | realtext --dir DIR [--places] [--update] (got `{arg}`)"
                 ));
             }
         }

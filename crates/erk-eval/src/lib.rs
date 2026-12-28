@@ -7,6 +7,7 @@
 //! are the repository's own docs and source.
 
 pub mod baseline;
+pub mod candidates;
 pub mod corpus;
 pub mod eval;
 pub mod real_corpus;

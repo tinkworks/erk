@@ -108,7 +108,9 @@ eval compares the other sources. To replace it, put a newer run in the manifest,
   #23 corpus instead, optionally with the tot classifier when built with `--features
   tot-classifier` (see [tot-classifier.md](tot-classifier.md#evaluation-on-the-23-corpus)). The
   spec format is the extension point: add lines (a new kind, another context) or a new source of
-  documents next to `corpus/seed.jsonl`. The harness counts whatever the corpus holds. The seed's
+  documents next to `corpus/seed.jsonl`. `erk-eval candidates --corpus FILE --out DIR` writes what the
+  entropy detector flags as a dataset for `tot eval`, which is how the larger
+  [held-out set](../corpus/README.md#held-out-set) judges a classifier. The harness counts whatever the corpus holds. The seed's
   positives are all easy (a fixed prefix and a clean alphabet) and its negatives hold few
   look-alikes, so recall here is an upper bound and false positives a lower one
   ([Real text](#real-text) has the false positives of a larger, more varied text).
