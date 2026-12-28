@@ -259,7 +259,8 @@ most starred in one of 28 languages, one per account; a few are tinkworks' own. 
 and up to 400 commits with erk. It reads a commit only when an MIT or Apache-2.0 license file is at its root.
 It leaves out a flagged string when a rule says it may be a secret or is near one or near a person's name
 (the rules tot's own set is built with), and files that look like someone else's code: in a folder with a
-usual name for that, or with another license named in their first lines. It keeps slices with at most eight
+usual name for that, or with another license named in their first lines. The committed slices were chosen before two of these license rules
+were fixed, so a few may break them ([ATTRIBUTION.md](ATTRIBUTION.md) says how). It keeps slices with at most eight
 flagged strings, and at most two slices of a string, two of a file and four of a repository, chosen by digest
 and not by what a model says.
 Then readers (language models, not the one judged) read each string with the text beside it and took out

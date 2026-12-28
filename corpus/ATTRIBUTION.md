@@ -10,6 +10,11 @@ other people. Files in folders that usually hold bundled code, and files whose f
 license, are left out. That is a rule, not a reading of each file: a slice may still hold code that a
 project took from someone else, under its author's license.
 
+**The slices listed now were chosen before two of these rules were fixed, and have not been chosen again.** Until
+then, a file that a commit deletes was not checked for another license, nor was one that names it as `GPLv3` or
+`MPLv2`, and a Functional Source or Business Source License counted as Apache-2.0 when it named that as its later
+license. So a few slices may come from such a file or commit.
+
 This repository holds none of their text, only where a slice is (repository, commit, path and byte range)
 and its hash. `scripts/heldout.py generate` fetches the text from GitHub and builds the set on your
 machine, to measure a classifier. Nothing of it is in erk's releases, and erk doesn't need it to run.

@@ -591,7 +591,9 @@ def look(repo, source, answer):
             slices_of(data, {"repo": repo, "commit": at, "source": source_kind, "kind": doc_kind(source_kind, path), "path": path}, people, rows, dropped)
     files, lines = copyright_of(git_dir, commit)
     out = {"key": key, "rows": rows, "dropped": dropped, "licenses": files, "copyright": lines}
-    kept.write_text(json.dumps(out), encoding="utf-8")
+    part = kept.with_suffix(".part")  # a run that stops here leaves no half-written answer to go on from
+    part.write_text(json.dumps(out), encoding="utf-8")
+    part.replace(kept)
     return out
 
 
@@ -644,18 +646,34 @@ BUNDLED = re.compile(
     r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.min\.(js|css)(\.map)?$"
 )
 ELSEWHERE = re.compile(
-    rb"(?i)\b(BSD|[AL]?GPL|MPL|EPL|CDDL|ISC license|zlib license|public domain|boost software license)\b|general public license"
+    rb"(?i)\b((BSD|[AL]?GPL|MPL|EPL|CDDL)([- ]?v?\d[\d.]*)?|ISC license|zlib license|public domain|boost software license)\b|general public license"
     rb"|mozilla public|redistribution and use in source|creative commons|all rights reserved"
     rb"|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0))"
 )
 
 
 def others_code(git_dir, commit, path):
-    """The file is in a folder that usually holds bundled code, or its first lines name another license."""
+    """The file is in a folder that usually holds bundled code, or its first lines name another license. One
+    that the commit deletes is read as it was before, since the diff holds its text."""
     if BUNDLED.search(path):
         return True
-    done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{commit}:{path}"], env=clean_env(), capture_output=True, check=False)
-    return done.returncode == 0 and ELSEWHERE.search(done.stdout[:4096]) is not None
+    for at in (commit, f"{commit}^"):
+        done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{at}:{path}"], env=clean_env(), capture_output=True, check=False)
+        if done.returncode == 0:
+            return ELSEWHERE.search(done.stdout[:4096]) is not None
+    return False
+
+
+# These name Apache-2.0 or MIT as the license a version gets later, or limit it.
+NOT_YET_OPEN = re.compile(rb"functional source license|business source license|commons clause")
+
+
+def permissive(text):
+    """A license file's text is that of MIT or Apache-2.0, and not of a license that only mentions one."""
+    text = b" ".join(text.split()).lower()
+    apache = b"apache license" in text and b"version 2.0" in text
+    mit = b"permission is hereby granted, free of charge, to any person obtaining a copy" in text
+    return (apache or mit) and not NOT_YET_OPEN.search(text)
 
 
 def licensed(git_dir, commit, texts):
@@ -665,9 +683,7 @@ def licensed(git_dir, commit, texts):
         mode, kind, blob = meta.split(" ")
         if kind == "blob" and mode != "120000" and re.match(r"(?i)(un)?(licen[sc]e|copying)", name):
             if blob not in texts:
-                text = b" ".join(git(git_dir, "cat-file", "blob", blob).split()).lower()
-                apache = b"apache license" in text and b"version 2.0" in text
-                texts[blob] = apache or b"permission is hereby granted, free of charge, to any person obtaining a copy" in text
+                texts[blob] = permissive(git(git_dir, "cat-file", "blob", blob))
             if texts[blob]:
                 return True
     return False
