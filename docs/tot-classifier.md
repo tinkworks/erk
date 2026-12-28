@@ -283,6 +283,10 @@ generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 12
 pinned trees: 648 secrets and 2,701 harmless strings the entropy detector flags, 2,246 of those from 488
 public repositories.
 
+**The secrets were measured before #187**, which moved some planted secrets into a diff's hunk and dropped those
+that had none to go in. The secret counts below have not been measured again since. The harmless strings are the
+same as before it.
+
 ```sh
 python3 scripts/heldout.py generate --work DIR ITEMS.jsonl       # outside every repository
 cargo run --locked --quiet -p erk-eval -- candidates --corpus ITEMS.jsonl --out DATASET

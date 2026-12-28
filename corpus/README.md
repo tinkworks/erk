@@ -212,7 +212,8 @@ apart from the 74 items above, whose e2e test names every flagged negative.
   [ATTRIBUTION.md](ATTRIBUTION.md) credits the projects the set has slices of.
 - [`heldout-real.tsv`](heldout-real.tsv): slices of those repositories (files, and what single commits
   changed) whose flagged strings are harmless: repository, commit, path, byte range and SHA-256, never
-  the text. Every fourth slice also gives a copy with a made-up secret planted in it.
+  the text. Every fourth slice also gives a copy with a made-up secret planted in it, but for one that
+  shows only a commit message: in a diff, a secret goes in a hunk or nowhere.
 - [`heldout-excluded.txt`](heldout-excluded.txt): slices taken out after reading them.
 - [`../scripts/heldout.py`](../scripts/heldout.py) builds the documents. What it builds from the
   slices is real text and must stay outside every repository: `generate` and `erk-eval candidates`
@@ -240,12 +241,17 @@ and one look-alike are not flagged, so no classifier sees them. The real slices 
 1,079 repositories listed; the others gave none. Nine in ten are diffs, since that is where repositories
 hold such strings: for logs and configs, the set relies on made-up documents.
 
+The counts of documents, of planted secrets and of secrets not flagged were taken before #187, which plants a
+secret only in a diff's hunk or not at all. They have not been counted again, so they may differ a little from what
+`generate` gives now. The harmless strings are the same.
+
 **No repository, family or template line is shared with tot's training data.** `disjoint` compares this set with a tot checkout and
 fails when a repository here is one tot has read (for training, development or tests), when a family
 has a name that tot's generators use, or when a fixed part of a template, eight characters or longer, is in
 tot's generators or its committed examples. `pick`, which chose the slices, also left out every string
 that shares a long run of letters and digits with tot's own real-text set. Run `disjoint` after a change to
-either side; CI doesn't, as it has no tot checkout. Kinds of string are shared on purpose: tot trains
+either side; CI doesn't, as it has no tot checkout. A checkout of the commit erk pins works, but tot listed
+its newest repositories (`fresh.tsv`) later, and `disjoint` says when it could not compare those. Kinds of string are shared on purpose: tot trains
 on ETags, nonces and keys too, written in other lines.
 
 **How the slices were chosen.** The repositories are MIT or Apache-2.0 by GitHub's reading. Nearly all are among the

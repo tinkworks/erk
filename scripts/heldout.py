@@ -303,8 +303,17 @@ def syntax_of(path):
     return "shell" if ext in ("sh", "bash", "zsh") or name in ("Makefile", "Dockerfile") else "text"
 
 
+def hunk_start(text):
+    """Where a slice of a diff is surely past the message and the header: after its first `@@` line. One
+    without such a line is all inside a hunk if it has a removed line, and may be all above one if not."""
+    if first := re.search(r"(?m)^@@ .*\n?", text):
+        return first.end()
+    return 0 if re.search(r"(?m)^-(?!--)", text) else len(text)
+
+
 def planted(pin, name, text, specs):
-    """The slice with a secret on a line of its own, written as the file it goes in would have it."""
+    """The slice with a secret on a line of its own, written as the file it goes in would have it. None for
+    a slice of a diff with no line that is surely in a hunk."""
     rng = corpus.item_rng(f"heldout:plant:{pin['sha256']}")
     syntax = syntax_of(pin["path"])
     families = [s for s in specs if s.get("syntax") == syntax]
@@ -315,7 +324,11 @@ def planted(pin, name, text, specs):
     value = make_value(rng, spec["value"])
     starts = [0] + [m.end() for m in re.finditer("\n", text) if m.end() < len(text)]
     if pin["source"] == "diff":  # only between the lines a commit added, as one more of them
-        starts = [at for at in starts if text[at : at + 1] == "+" and text[at : at + 3] != "+++"] or starts
+        added = [at for at in starts if text[at : at + 1] == "+" and text[at : at + 3] != "+++"]
+        surely = hunk_start(text)
+        starts = added or [at for at in starts if at >= surely]
+    if not starts:
+        return None
     at = starts[rng.below(len(starts))]
     lead = re.match(r"[ +-]?[ \t]*" if pin["source"] == "diff" else r"[ \t]*", text[at:]).group(0)
     lead = "+" + lead[1:] if pin["source"] == "diff" else lead
@@ -336,8 +349,8 @@ def real(pins, specs, work):
         text = cut(pin, documents[pin["repo"], pin["source"], pin["commit"], pin["path"]])
         name = f"real-{n:04d}"
         yield item(name, pin["kind"], "not-secret", f"real-{pin['source']}", pin["repo"], text, None)
-        if n % PLANT_EVERY == 0:
-            yield planted(pin, name, text, specs)
+        if n % PLANT_EVERY == 0 and (made := planted(pin, name, text, specs)):
+            yield made
 
 
 def outside_git(path):
@@ -388,6 +401,15 @@ def check_planting(specs):
         line = made["text"][made["text"].rfind("\n", 0, start) + 1 : start]
         if not re.match(r"\+[ \t]*(?!\+)" if source == "diff" else r"[ \t]*(?![+ \t])", line) or re.match(r"[ +]*\+[ \t]*\+", line):
             raise Problem("a planted line has a wrong diff marker")
+    # A commit that only deletes: the line goes in its hunk, or nowhere when the slice shows none.
+    header, removed = f"commit {'0' * 40}\n\n    Drop it\n\ndiff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n", " one\n-two\n three\n"
+    for n in range(100):
+        pin = {"sha256": f"{n:064x}", "source": "diff", "path": "a.rs", "kind": "diff", "repo": "a/b"}
+        made = planted(pin, "check", header + "@@ -1,3 +1,2 @@\n" + removed, specs)
+        if made is None or made["text"].index("@@ ") > made["secret_start"] or planted(pin, "check", removed, specs) is None:
+            raise Problem("a line is planted above a diff's hunks")
+        if planted(pin, "check", header, specs) is not None:
+            raise Problem("a line is planted in a diff without a hunk")
 
 
 def command_check(_):
@@ -423,9 +445,13 @@ def fixed_parts(template):
 
 def command_disjoint(args):
     tot = args.tot
-    listed = {}
+    listed, absent = {}, []
     for name in ("sources", "unseen", "fresh"):
-        for line in (tot / "datasets" / "secret-real-text" / f"{name}.tsv").read_text(encoding="utf-8").splitlines():
+        path = tot / "datasets" / "secret-real-text" / f"{name}.tsv"
+        if name == "fresh" and not path.exists():  # tot commits before it, the one erk pins too, lack it
+            absent.append(path.name)
+            continue
+        for line in path.read_text(encoding="utf-8").splitlines():
             if line and not line.startswith("#"):
                 fields = line.split("\t")
                 listed.setdefault(fields[0], set()).add(fields[3])
@@ -447,6 +473,8 @@ def command_disjoint(args):
     if shared:
         raise Problem(f"tot's generators hold a line of: {', '.join(shared)}")
     print(f"heldout: disjoint ({len(ours)} repositories, {len(specs)} families against {len(families)} names in tot's generators)")
+    if absent:
+        print(f"heldout: not compared, as this tot checkout has no such list: {', '.join(absent)}")
 
 
 # --- Choosing the slices -------------------------------------------------------------------------
