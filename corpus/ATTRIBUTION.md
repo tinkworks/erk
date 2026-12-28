@@ -12,6 +12,12 @@ Files in folders that usually hold bundled code, and files whose first lines nam
 out. That is a rule, not a reading of each file: a slice may still hold code that a project took from someone
 else, under its author's license.
 
+**The slices were chosen before the last fix of these rules** (#193), and have not been chosen again. Until
+then the script missed license names in lower case, the Open Font License and the WTFPL, didn't read a
+`COPYRIGHT` file, some notices and READMEs with other endings, and didn't leave out folders of fonts. So a few
+slices may be of a project or file that names another license, most likely the 22 in folders of fonts. How many is
+unknown (#189).
+
 This repository holds none of their text, only where a slice is (repository, commit, path and byte range)
 and its hash. `scripts/heldout.py generate` fetches the text from GitHub and builds the set on your
 machine, to measure a classifier. Nothing of it is in erk's releases, and erk doesn't need it to run.

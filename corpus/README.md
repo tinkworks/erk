@@ -258,7 +258,7 @@ another or a limit, not even for a part of the project. A license file the scrip
 another. Three projects that license their pages or data apart from their code were taken off the list by
 hand. It leaves out a flagged string when a rule says it may be a secret or is near one or near a person's
 name (the rules tot's own set is built with), and files that look like someone else's code: in a folder with a
-usual name for that, below a license file that names another license, or with one named in their first lines.
+usual name for that or of fonts, below a license file that names another license, or with one named in their first lines.
 It keeps slices with at most eight flagged strings, and at most two slices of a string, two of a file and four
 of a repository, chosen by digest and not by what a model says. Then readers (language models, not the one
 judged) read each string with the text beside it and took out every slice with a credential, a test or example
@@ -267,6 +267,11 @@ read each slice added with the 1,000 repositories of 2026-12-28: they took out 1
 second had found. Six more were saved copies of other sites' pages, seven were of two projects whose README
 limits their use to research or education, and one was a prompt someone else wrote. All 195 are in
 [`heldout-excluded.txt`](heldout-excluded.txt), by digest.
+
+**The slices predate the last fix of the license rules** (#193). Until then `pick` missed license names in lower
+case, the Open Font License and the WTFPL, didn't read a `COPYRIGHT` file, some notices and READMEs with other
+endings, and didn't leave out folders of fonts. So a few slices may break the rules above, most likely the 22 in
+folders of fonts. How many is unknown until `pick` runs again and the results are measured again (#189).
 
 **What it can't tell.**
 

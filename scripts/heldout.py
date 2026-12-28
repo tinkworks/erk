@@ -649,20 +649,22 @@ def bounded(git_dir, source, commit, path=None):
 
 
 BUNDLED = re.compile(
-    r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|libs|node_modules|pods"
-    r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.(min|pack)\.(js|css)(\.map)?$"
+    r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|(web)?fonts?|font-?awesome[^/]*|libs"
+    r"|node_modules|pods|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.(min|pack)\.(js|css)(\.map)?$"
 )
 OTHER_LICENSE = re.compile(
-    rb"\b((BSD|[AL]?GPL|MPL|EPL|CDDL|FSL|BUSL|SSPL)([- ]?v?\d[\d.]*)?|CC[ -]BY|CC0)\b|(?i:general public license|mozilla public|eclipse public"
+    rb"(?i)\b((0?BSD|[AL]?GPL|MPL|EPL|CDDL|FSL|BUSL|SSPL|OFL)([- ]?v?\d[\d.]*)?|CC[ -]BY|CC0|WTFPL)\b"
+    rb"|general public license|mozilla public|eclipse public|open font license|do what the f\S+ you want"
     rb"|business source license|functional source license|server side public|elastic license|commons clause"
-    rb"|redistribution and use in source|creative ?commons|ISC license|zlib license|altered source versions|boost software license)"
+    rb"|redistribution and use in source|creative ?commons|ISC license|zlib license|altered source versions|boost software license"
 )
 OTHER_HEADER = re.compile(rb"(?i:all rights reserved|non-?commercial|research (use |purposes? )?only|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
 # Only a project's own license file can say it is open; a notice, or a part's license, can only say it is not.
 OWN_LICENSE = re.compile(r"(?i)^((mit|apache)[-_. ]?(2|2\.0)?[-_. ]?)?(licen[sc]e|copying)")
 # A README's words that limit what the license covers, or what for.
 LIMITED = re.compile(rb"(?i)exclud|\bexcept (for|the|that|where)\b|non-?commercial|(not|no) (for )?commercial|research (use |purposes? )?only|does not (cover|apply)")
-LICENSE_FILE = re.compile(r"(?i)^(.*[-_. ])?(un)?(licen[sc]es?|copying|notices?)([-_. ].*)?$")
+LICENSE_FILE = re.compile(r"(?i)^(.*[-_. ]|third[-_ ]?party)?(un)?(licen[sc]es?|copying|copyrights?|notices?)([-_. ].*)?$")
+README_FILE = re.compile(r"(?i)^readme([-_. ].*)?$")
 SOURCE_FILE = re.compile(r"(?i)\.(c|cc|cpp|cs|css|go|h|java|js|json|kt|lua|m|php|png|ps1|py|rb|rs|scala|sh|svg|swift|toml|ts|tsx|vue|xml|ya?ml)$")
 MIT_GRANT = b"permission is hereby granted, free of charge, to any person obtaining a copy"
 
@@ -694,7 +696,7 @@ def license_files(git_dir, commit, folder, texts):
     for line in git(git_dir, "ls-tree", f"{commit}:{folder}").decode(errors="replace").splitlines():
         meta, name = line.split("\t", 1)
         mode, kind, blob = meta.split(" ")
-        readme = not folder and re.match(r"(?i)readme(\.(md|txt|rst|adoc))?$", name)
+        readme = not folder and kind == "blob" and README_FILE.match(name)
         if mode == "120000" or not (readme or LICENSE_FILE.match(name) and not SOURCE_FILE.search(name)):
             continue
         if kind != "blob":
@@ -706,7 +708,7 @@ def license_files(git_dir, commit, folder, texts):
         answer = texts[blob]
         if not readme and not OWN_LICENSE.match(name) and answer == "yes":
             answer = "unsaid"
-        elif not readme and answer == "unsaid" and not re.search(r"(?i)notice", name):
+        elif not readme and answer == "unsaid" and not re.search(r"(?i)notice|copyright", name):
             answer = "no"  # a license, and not one of the two
         answers.add(answer)
     return answers

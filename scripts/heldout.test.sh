@@ -58,6 +58,8 @@ class Filters(unittest.TestCase):
     def test_a_license_named_with_its_version_is_another_license(self):
         for name in ("GPL", "GPLv3", "GPL-3.0", "LGPLv2.1", "AGPLv3+", "MPLv2", "MPL 2.0", "GPLv2-or-later", "BSD"):
             self.assertTrue(heldout.OTHER_LICENSE.search(f"under the {name} license".encode()), name)
+        for text in ("// license: gpl-3.0", "# License: gplv3", "license: bsd-3-clause", "dual mit and mpl-2.0", "docs cc-by-4.0", "license: 0bsd"):
+            self.assertTrue(heldout.OTHER_LICENSE.search(text.encode()), text)
         for name in ("MIT", "Apache-2.0", "GPLvendor", "SPDX-License-Identifier: MIT"):
             self.assertFalse(heldout.OTHER_LICENSE.search(name.encode()), name)
 
@@ -74,6 +76,26 @@ class Filters(unittest.TestCase):
         self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, NOTICE=notice), {}))
         self.assertFalse(heldout.licensed(self.repo, self.commit(NOTICE=None, **{"LICENSE.md": "GNU AFFERO\nGENERAL PUBLIC LICENSE"}), {}))
         self.assertTrue(heldout.licensed(self.repo, self.commit(NOTICE="Made by A.", **{"LICENSE.md": APACHE}), {}))
+
+    def test_a_project_with_fonts_or_assets_under_another_license_is_left_out(self):
+        fonts = MIT + "Fonts are under the SIL Open Font License 1.1\n"
+        self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=fonts), {}))
+        for says in ("License: code MIT, fonts SIL Open Font License", "License: code MIT, fonts OFL-1.1", "License: code MIT, assets WTFPL", "License: docs cc-by-4.0"):
+            self.assertFalse(heldout.licensed(self.repo, self.commit(**{"LICENSE": MIT, "README.md": says}), {}), says)
+
+    def test_a_font_is_someone_elses(self):
+        paths = ("dist/fonts/a-webfont.svg", "font-awesome-4.1.0/a.txt", "lib/fontawesome/a.txt", "src/Font.js", "src/font_list.ts")
+        commit = self.commit(LICENSE=MIT, **dict.fromkeys(paths, "x"))
+        self.assertEqual([heldout.others_code(self.repo, commit, path, {}) for path in paths], [True] * 3 + [False] * 2)
+
+    def test_every_license_file_and_readme_is_read(self):
+        says = "Parts are under the license GPLv3."
+        for name in ("COPYRIGHT", "COPYRIGHT.md", "ThirdPartyNotices.txt", "README.markdown", "README.zh-CN.md"):
+            self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, **{name: says}), {}), name)
+            self.commit(**{name: None})
+        plain = {"COPYRIGHT": "Copyright 2011 A", "README.zh-CN.md": "License: MIT", "readme-images/a.txt": "x"}
+        self.assertTrue(heldout.licensed(self.repo, self.commit(**plain), {}))
+        self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=None, COPYRIGHT=MIT), {}))
 
     def test_a_folder_with_its_own_license_is_left_out(self):
         files = {"LICENSE": MIT, "docs/LICENSE-CC-BY-NC": "Creative Commons", "docs/a/b.md": "text", "src/license.js": "// GPL", "src/c.md": "text"}
