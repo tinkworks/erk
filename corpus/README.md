@@ -227,23 +227,19 @@ python3 scripts/heldout.py disjoint PATH/TO/tot               # nothing is share
 cargo run -p erk-eval -- candidates --corpus OUT.jsonl --out DATASET   # a dataset `tot eval` loads
 ```
 
-Its 2,337 documents hold 3,349 strings that erk flags:
+Its 2,163 documents hold 3,084 strings that erk flags:
 
 | Strings | Transcripts | Diffs | Logs | Configs | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | secret, in a made-up document | 88 | 106 | 73 | 82 | 349 |
-| secret, planted in a real slice | 24 | 268 | 5 | 2 | 299 |
+| secret, planted in a real slice | 17 | 246 | 3 | 0 | 266 |
 | harmless, made up | 81 | 114 | 134 | 126 | 455 |
-| harmless, real | 159 | 2,032 | 38 | 17 | 2,246 |
+| harmless, real | 129 | 1,835 | 35 | 15 | 2,014 |
 
-The 2,246 real strings are 1,605 different ones, and no repository has more than 21 of them. Thirteen more secrets
-and one look-alike are not flagged, so no classifier sees them. The real slices are 1,220, from 488 of the
+The 2,014 real strings are 1,421 different ones, and no repository has more than 21 of them. Ten more secrets
+and one look-alike are not flagged, so no classifier sees them. The real slices are 1,082, from 441 of the
 1,079 repositories listed; the others gave none. Nine in ten are diffs, since that is where repositories
 hold such strings: for logs and configs, the set relies on made-up documents.
-
-The counts of documents, of planted secrets and of secrets not flagged were taken before #187, which plants a
-secret only in a diff's hunk or not at all. They have not been counted again, so they may differ a little from what
-`generate` gives now. The harmless strings are the same.
 
 **No repository, family or template line is shared with tot's training data.** `disjoint` compares this set with a tot checkout and
 fails when a repository here is one tot has read (for training, development or tests), when a family
@@ -254,20 +250,28 @@ either side; CI doesn't, as it has no tot checkout. A checkout of the commit erk
 its newest repositories (`fresh.tsv`) later, and `disjoint` says when it could not compare those. Kinds of string are shared on purpose: tot trains
 on ETags, nonces and keys too, written in other lines.
 
-**How the slices were chosen.** The repositories are MIT or Apache-2.0 by GitHub's reading. Nearly all are among the
-most starred in one of 28 languages, one per account; a few are tinkworks' own. tot has read none of them. `pick` scans each one's docs, lockfiles
-and up to 400 commits with erk. It reads a commit only when an MIT or Apache-2.0 license file is at its root.
-It leaves out a flagged string when a rule says it may be a secret or is near one or near a person's name
-(the rules tot's own set is built with), and files that look like someone else's code: in a folder with a
-usual name for that, or with another license named in their first lines. The committed slices were chosen before two of these license rules
-were fixed, so a few may break them ([ATTRIBUTION.md](ATTRIBUTION.md) says how). It keeps slices with at most eight
-flagged strings, and at most two slices of a string, two of a file and four of a repository, chosen by digest
-and not by what a model says.
-Then readers (language models, not the one judged) read each string with the text beside it and took out
-every slice with a credential, a test or example one included, or one they could not tell. Hashes of
-passwords count as harmless, as in tot's data. Two readers read each
-slice added with the 1,000 repositories of 2026-12-28: one alone misses about one in eight. All 168 are in
+**How the slices were chosen.** The repositories are MIT or Apache-2.0 by GitHub's reading. Nearly all are
+among the most starred in one of 28 languages, one per account; one is tinkworks' own. tot has read none of
+them. `pick` scans each one's docs, lockfiles and up to 400 commits with erk. It reads a commit only when the
+license files at its root are MIT or Apache-2.0 and neither they nor the README's words on the license name
+another or a limit, not even for a part of the project. A license file the script doesn't recognize counts as
+another. Three projects that license their pages or data apart from their code were taken off the list by
+hand. It leaves out a flagged string when a rule says it may be a secret or is near one or near a person's
+name (the rules tot's own set is built with), and files that look like someone else's code: in a folder with a
+usual name for that or of fonts, below a license file that names another license, or with one named in their first lines.
+It keeps slices with at most eight flagged strings, and at most two slices of a string, two of a file and four
+of a repository, chosen by digest and not by what a model says. Then readers (language models, not the one
+judged) read each string with the text beside it and took out every slice with a credential, a test or example
+one included, or one they could not tell. Hashes of passwords count as harmless, as in tot's data. Two readers
+read each slice added with the 1,000 repositories of 2026-12-28: they took out 134, fifteen of which only the
+second had found. Six more were saved copies of other sites' pages, seven were of two projects whose README
+limits their use to research or education, and one was a prompt someone else wrote. All 195 are in
 [`heldout-excluded.txt`](heldout-excluded.txt), by digest.
+
+**The slices predate the last fix of the license rules** (#193). Until then `pick` missed license names in lower
+case, the Open Font License and the WTFPL, didn't read a `COPYRIGHT` file, some notices and READMEs with other
+endings, and didn't leave out folders of fonts. So a few slices may break the rules above, most likely the 22 in
+folders of fonts. How many is unknown until `pick` runs again and the results are measured again (#189).
 
 **What it can't tell.**
 

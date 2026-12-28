@@ -280,12 +280,8 @@ a comment, alone in a diff, is lost 28 times of 30, and never by the linear mode
 
 The larger set of #120 ([corpus/README.md](../corpus/README.md#held-out-set)) shares no repository and no
 generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 128 GB, macOS 27.3) with the
-pinned trees: 648 secrets and 2,701 harmless strings the entropy detector flags, 2,246 of those from 488
+pinned trees: 615 secrets and 2,469 harmless strings the entropy detector flags, 2,014 of those from 441
 public repositories.
-
-**The secrets were measured before #187**, which moved some planted secrets into a diff's hunk and dropped those
-that had none to go in. The secret counts below have not been measured again since. The harmless strings are the
-same as before it.
 
 ```sh
 python3 scripts/heldout.py generate --work DIR ITEMS.jsonl       # outside every repository
@@ -295,22 +291,25 @@ tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real -
 
 | Policy | Secrets kept | Harmless strings suppressed | of the real ones | of the made-up ones |
 | --- | --- | --- | --- | --- |
-| none | 648 of 648 | 0% | 0% | 0% |
-| margin threshold -2.1972 (score 0.10) | 648 of 648 (100%) | 40.6% | 48.8% | 0.0% |
-| margin threshold -2.0 | 648 of 648 (100%) | 42.5% | 51.1% | 0.0% |
-| margin threshold -1.0 | 644 of 648 (99.4%) | 51.3% | 61.5% | 1.1% |
-| margin threshold 0.0 | 597 of 648 (92.1%) | 62.3% | 72.3% | 12.7% |
+| none | 615 of 615 | 0% | 0% | 0% |
+| margin threshold -2.1972 (score 0.10) | 615 of 615 (100%) | 39.7% | 48.7% | 0.0% |
+| margin threshold -2.0 | 615 of 615 (100%) | 41.5% | 50.8% | 0.0% |
+| margin threshold -1.0 | 610 of 615 (99.2%) | 50.2% | 61.3% | 1.1% |
+| margin threshold 0.0 | 561 of 615 (91.2%) | 60.7% | 71.5% | 12.7% |
 
 - At the first three thresholds the model meets the target set in tot#126 for now: keep 99% of the secrets and
   suppress 30% of the harmless strings.
 - **Read the two right columns, not the one before them.** The share over all harmless strings follows how many of them
   are real: the first version of the set had fewer (923 of 1,378), and there -2.0 suppressed 34.2%.
 - -2.0 was chosen on that first version (#181). This one takes at most four slices
-  of a repository and searched 1,000 more of them, and gives the same result on real text: 51.0% then, 51.1% now.
+  of a repository and searched 1,000 more of them, and gives the same result on real text: 51.0% then, 50.8% now.
+- **The readers' exclusions help the model.** With only #181's 47 slices out, and not the 148 since, -2.0 suppressed 39.7%
+  (47.8% of the real ones) and kept 643 of 643, and -1.0 suppressed 48.5% and kept 635 of 643 (98.8%).
+- So -1.0 has no margin to rely on: it keeps 99% only with those slices out.
 - `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
-  0.75. In erk itself it finds the same 648 secrets with the model as without. That is measured with `erk-eval
+  0.75. In erk itself it finds the same 615 secrets with the model as without. That is measured with `erk-eval
   corpus --corpus ITEMS.jsonl`, built and configured as [above](#evaluation-on-the-23-corpus); its recall
-  also counts the 13 secrets the entropy detector never flags (648 of 661).
+  also counts the ten secrets the entropy detector never flags (615 of 625).
 - **It can't tell the made-up look-alikes from secrets.** An ETag, a request id or a public key beside its
   plain name is kept as often as a secret is. What it suppresses is real text, mostly in diffs.
 - The secrets are made up, so these rates are likely better than those on real secrets.
