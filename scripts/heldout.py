@@ -25,6 +25,7 @@ import argparse
 import base64
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -32,8 +33,9 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
+from urllib.parse import quote
 
 sys.dont_write_bytecode = True  # nothing is left beside the scripts
 import corpus  # noqa: E402
@@ -48,7 +50,7 @@ SOURCES = ROOT / "corpus" / "heldout-sources.tsv"
 EXCLUDED = ROOT / "corpus" / "heldout-excluded.txt"
 ATTRIBUTION = ROOT / "corpus" / "ATTRIBUTION.md"
 SOURCE_HEADER = "repo\tcommit\tlicense\n"
-LICENSES = ("Apache-2.0", "FSL-1.1-ALv2", "MIT", "none (owner's own)")
+LICENSES = ("Apache-2.0", "MIT")
 PIN_HEADER = "repo\tcommit\tsource\tkind\tpath\tstart\tend\tsha256\n"
 REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+$")
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -57,9 +59,11 @@ CONTEXT = 256  # erk's CONTEXT_BYTES
 MARGIN = 2 * CONTEXT  # what a slice holds on each side of its string, before it grows to whole lines
 MAX_SLICE = 8192
 PLANT_EVERY = 4  # every fourth slice also gets a copy with a secret planted in it
-PER_VALUE, PER_FILE, PER_REPO = 2, 4, 25
+PER_VALUE, PER_FILE, PER_REPO = 2, 2, 4  # few of each, from many repositories
 PER_SLICE = 8  # more strings than this in one slice, and it would weigh more than whole repositories
-LOOK = 400
+COMMITS, LOOK = 400, 120
+MAX_READ = 2 << 20  # a larger file or commit is data or an import
+MAX_FLAGGED = 200  # as is one with more flagged strings than this
 
 ALPHABETS = corpus.ALPHABETS | {
     "password": corpus.ALPHABETS["alnum"] + "!#$%&*?@^~+=",
@@ -457,69 +461,216 @@ def whole_lines(data, start, end):
 
 def command_pick(args):
     """The strings erk flags in the listed repositories, but for those that may be a secret, are near one
-    or near a person's name, by the rules tot's own set is built with, and those tot's set holds too."""
+    or near a person's name, by the rules tot's own set is built with, and those tot's set holds too.
+
+    What a repository gave is kept in the work folder, so a run that stopped goes on where it was."""
     outside_git(args.work)
-    g = tot_module(args.tot, "gen_secret_real_text")
-    sources = load_sources()
-    examples = (args.tot_set / "examples.jsonl").read_text(encoding="utf-8").split("\n")
-    excluded = load_excluded()
-    known = {run for line in examples if line for run in g.RUNS_OF.findall(json.loads(line)["input"].encode())}
+    sources, excluded = load_sources(), load_excluded()
     args.work.mkdir(parents=True, exist_ok=True)
-    state = tempfile.TemporaryDirectory(prefix="erk-heldout-")
-    scan = g.Erk(args.erk.resolve(), state.name)
+    found, failed = {}, []
+    with (
+        tempfile.TemporaryDirectory(prefix="erk-heldout-") as state,
+        ProcessPoolExecutor(args.jobs, initializer=start_picker, initargs=(args, state)) as pool,
+    ):
+        answers = github_answers(list(sources))
+        jobs = {pool.submit(look, repo, source, answers.get(repo)): repo for repo, source in sources.items()}
+        for n, job in enumerate(as_completed(jobs), 1):
+            try:
+                found[jobs[job]] = job.result()
+            except (Problem, OSError, subprocess.TimeoutExpired) as error:
+                failed.append(f"{jobs[job]}: {error}")
+            print(f"{n} of {len(jobs)}: {jobs[job]}", file=sys.stderr, flush=True)
+    if failed:
+        raise Problem("not read, run again or take them off the list:\n" + "\n".join(sorted(failed)))
     pins, dropped, values = [], Counter(), Counter()
-    with ThreadPoolExecutor(args.jobs) as pool:
-        for repo, source in sources.items():
-            commit = source["commit"]
-            g.check_github({"repository": repo, "license": source["license"], "use": "read"}, g.github_repo(repo))
-            git_dir = args.work.resolve() / f"{repo.replace('/', '_')}.git"
-            if not has(git_dir, commit):  # with every file's bytes: all of the history is read
-                git_dir.mkdir(parents=True, exist_ok=True)
-                git(git_dir, "init", "-q", "--bare", ".")
-                git(git_dir, "fetch", "-q", f"https://github.com/{repo}", commit)
-            people = g.people_of(git_dir, commit)
-            wanted = flagged(g, scan, pool, repo, git_dir, commit)
-
-            def judge(want, git_dir=git_dir, people=people):
-                kind, at, path = want
-                data = document(git_dir, kind, at, path)
-                if b"\0" in data[:8000] or len(data) > g.MAX_DOCUMENT:
-                    return []
-                findings = scan(data)
-                doc = {"kind": "doc", "file": path, "data": data}
-                kept, drops, _ = g.judge_negatives(doc, findings, people)
-                return [(want, data, kept, drops, {(f["start"], f["end"]) for f in findings})]
-
-            found = [r for batch in pool.map(judge, wanted) for r in batch]
-            rows = []
-            for (kind, at, path), data, kept, drops, _ in found:
-                dropped.update(drops)
-                last = 0
-                for start, end in sorted(kept):
-                    low, high = whole_lines(data, start, end)
-                    if known & set(g.RUNS_OF.findall(data[start:end])):
-                        dropped["in tot's set"] += 1
-                        continue
-                    if low < last or high - low > MAX_SLICE:
-                        dropped["overlaps or long lines"] += 1
-                        continue
-                    piece = data[low:high]
-                    if not g.utf8(piece) or not harmless(g, piece, path, scan(piece), people, start - low, end - low):
-                        dropped["not harmless on its own, or too many strings"] += 1
-                        continue
-                    last = high
-                    digest = hashlib.sha256(piece).hexdigest()
-                    rows.append((g.unmarked(data[start:end].decode()), {"repo": repo, "commit": at, "source": kind, "kind": doc_kind(kind, path), "path": path, "start": low, "end": high, "sha256": digest}))
-            chosen = capped(rows, values, dropped)
-            pins += chosen
-            print(f"{repo}: {len(chosen)} slices from {len(wanted)} places", file=sys.stderr, flush=True)
+    for repo in sources:
+        dropped.update(found[repo]["dropped"])
+        pins += capped(found[repo]["rows"], values, dropped)
     unique = {p["sha256"]: p for p in sorted(pins, key=pin_order, reverse=True)}
     # Last, so that no slice nobody has read takes the place of one a reader took out.
     rows = sorted((p for p in unique.values() if p["sha256"] not in excluded), key=pin_order)
     dropped["taken out by a reader"] = len(unique) - len(rows)
     lines = ["\t".join(str(p[k]) for k in PIN_HEADER.split()) + "\n" for p in rows]
     PINS.write_text(PIN_HEADER + "".join(lines), encoding="utf-8")
-    print(f"heldout: {len(rows)} slices of {len({p['repo'] for p in rows})} repositories; left out: {dict(sorted(dropped.items()))}")
+    used = {p["repo"] for p in rows}
+    head = ATTRIBUTION.read_text(encoding="utf-8").split("| --- |", 1)[0]
+    credits = [credit(repo, s, found[repo]) for repo, s in sources.items() if repo in used]
+    ATTRIBUTION.write_text(f"{head}| --- | --- | --- |\n{''.join(credits)}", encoding="utf-8")
+    print(f"heldout: {len(rows)} slices of {len(used)} repositories; left out: {dict(sorted(dropped.items()))}")
+
+
+def github_answers(repos):
+    """What GitHub says of each repository, in the fields its REST API has, 50 to a request."""
+    fields = "nameWithOwner isPrivate visibility isFork diskUsage licenseInfo { spdxId }"
+    answers = {}
+    for at in range(0, len(repos), 50):
+        batch = [repo.split("/") for repo in repos[at : at + 50]]
+        parts = [f"r{n}: repository(owner: {json.dumps(o)}, name: {json.dumps(r)}) {{ {fields} }}" for n, (o, r) in enumerate(batch)]
+        done = subprocess.run(["gh", "api", "graphql", "-f", f"query={{ {' '.join(parts)} }}"], capture_output=True, check=False)
+        try:  # with one repository gone, `gh` fails and still prints the others
+            data = json.loads(done.stdout)["data"]
+        except (ValueError, KeyError):
+            raise Problem(f"GitHub did not answer: {done.stderr.decode(errors='replace').strip()}") from None
+        for n, repo in enumerate(repos[at : at + 50]):
+            if (r := data.get(f"r{n}")) and r["nameWithOwner"].lower() == repo.lower():
+                answers[repo] = {
+                    "private": r["isPrivate"],
+                    "visibility": r["visibility"].lower(),
+                    "fork": r["isFork"],
+                    "size": r["diskUsage"],
+                    "license": {"spdx_id": (r["licenseInfo"] or {}).get("spdxId")},
+                }
+    return answers
+
+
+PICKER = {}
+
+
+def start_picker(args, state):
+    """What each process of `pick` reads once."""
+    g = tot_module(args.tot, "gen_secret_real_text")
+    examples = (args.tot_set / "examples.jsonl").read_text(encoding="utf-8").split("\n")
+    known = {run for line in examples if line for run in g.RUNS_OF.findall(json.loads(line)["input"].encode())}
+    rules = hashlib.sha256(Path(g.__file__).read_bytes() + Path(__file__).read_bytes() + args.erk.read_bytes()).hexdigest()
+    PICKER.update(g=g, known=known, scan=g.Erk(args.erk.resolve(), state), work=args.work.resolve(), rules=rules)
+
+
+def look(repo, source, answer):
+    """The slices a repository could give, before the caps, and its license files and copyright lines."""
+    g, commit = PICKER["g"], source["commit"]
+    kept = PICKER["work"] / f"{repo.replace('/', '_')}.picked.json"
+    key = [commit, source["license"], PICKER["rules"]]
+    if kept.is_file() and (known := json.loads(kept.read_text(encoding="utf-8")))["key"] == key:
+        return known
+    if answer is None:
+        raise Problem("GitHub does not have it")
+    try:
+        g.check_github({"repository": repo, "license": source["license"], "use": "read"}, answer)
+    except SystemExit as error:  # how tot's script ends; here the other repositories go on
+        raise Problem(str(error)) from None
+    git_dir = PICKER["work"] / f"{repo.replace('/', '_')}.git"
+    if not has(git_dir, commit):  # with every file's bytes: any commit may be read
+        git_dir.mkdir(parents=True, exist_ok=True)
+        git(git_dir, "init", "-q", "--bare", ".")
+        git(git_dir, "fetch", "-q", "--no-tags", f"https://github.com/{repo}", commit)
+    people, rows, dropped = g.people_of(git_dir, commit), [], Counter()
+    for source_kind, at, path in flagged(repo, git_dir, commit):
+        if others_code(git_dir, at, path):
+            dropped["in code of others"] += 1
+            continue
+        data = bounded(git_dir, source_kind, at, path)
+        if data is not None:
+            slices_of(data, {"repo": repo, "commit": at, "source": source_kind, "kind": doc_kind(source_kind, path), "path": path}, people, rows, dropped)
+    files, lines = copyright_of(git_dir, commit)
+    out = {"key": key, "rows": rows, "dropped": dropped, "licenses": files, "copyright": lines}
+    kept.write_text(json.dumps(out), encoding="utf-8")
+    return out
+
+
+def slices_of(data, pin, people, rows, dropped):
+    """Adds a document's harmless slices to `rows`, each with its string's hash for the caps."""
+    g, scan, path = PICKER["g"], PICKER["scan"], pin["path"]
+    findings = scan(data)
+    if len(findings) > MAX_FLAGGED:
+        dropped["in a data file"] += len(findings)
+        return
+    kept, drops, _ = g.judge_negatives({"kind": "doc", "file": path, "data": data}, findings, people)
+    dropped.update(drops)
+    last = 0
+    for start, end in sorted(kept):
+        low, high = whole_lines(data, start, end)
+        if PICKER["known"] & set(g.RUNS_OF.findall(data[start:end])):
+            dropped["in tot's set"] += 1
+            continue
+        if low < last or high - low > MAX_SLICE:
+            dropped["overlaps or long lines"] += 1
+            continue
+        piece = data[low:high]
+        if not g.utf8(piece) or not harmless(g, piece, path, scan(piece), people, start - low, end - low):
+            dropped["not harmless on its own, or too many strings"] += 1
+            continue
+        last = high
+        value = hashlib.sha256(g.unmarked(data[start:end].decode()).encode()).hexdigest()
+        rows.append([value, pin | {"start": low, "end": high, "sha256": hashlib.sha256(piece).hexdigest()}])
+
+
+def bounded(git_dir, source, commit, path=None):
+    """The document, or a whole commit without a path; `None` for a binary one or one over `MAX_READ`."""
+    if source == "file":
+        args = ["cat-file", "blob", f"{commit}:{path}"]
+    else:
+        args = [*DIFF, commit, *(["--", f":(top,literal){path}"] if path else [])]
+    env = clean_env() | {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    with subprocess.Popen(["git", "-C", str(git_dir), *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        data = process.stdout.read(MAX_READ + 1)
+        if len(data) > MAX_READ:
+            process.kill()
+            return None
+    if process.returncode != 0:
+        raise Problem(f"git {args[0]} failed in {git_dir.name}")
+    return None if b"\0" in data[:8000] else data
+
+
+BUNDLED = re.compile(
+    r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|libs|node_modules|pods"
+    r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.min\.(js|css)(\.map)?$"
+)
+ELSEWHERE = re.compile(
+    rb"(?i)\b(BSD|[AL]?GPL|MPL|EPL|CDDL|ISC license|zlib license|public domain|boost software license)\b|general public license"
+    rb"|mozilla public|redistribution and use in source|creative commons|all rights reserved"
+    rb"|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0))"
+)
+
+
+def others_code(git_dir, commit, path):
+    """The file is in a folder that usually holds bundled code, or its first lines name another license."""
+    if BUNDLED.search(path):
+        return True
+    done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{commit}:{path}"], env=clean_env(), capture_output=True, check=False)
+    return done.returncode == 0 and ELSEWHERE.search(done.stdout[:4096]) is not None
+
+
+def licensed(git_dir, commit, texts):
+    """The commit has an MIT or Apache-2.0 license file at its root. `texts` keeps the answer per file."""
+    for line in git(git_dir, "ls-tree", commit).decode(errors="replace").splitlines():
+        meta, name = line.split("\t", 1)
+        mode, kind, blob = meta.split(" ")
+        if kind == "blob" and mode != "120000" and re.match(r"(?i)(un)?(licen[sc]e|copying)", name):
+            if blob not in texts:
+                text = b" ".join(git(git_dir, "cat-file", "blob", blob).split()).lower()
+                apache = b"apache license" in text and b"version 2.0" in text
+                texts[blob] = apache or b"permission is hereby granted, free of charge, to any person obtaining a copy" in text
+            if texts[blob]:
+                return True
+    return False
+
+
+def copyright_of(git_dir, commit):
+    """The license files at the root and the copyright lines in them, or else in the README; no addresses."""
+    names = git(git_dir, "ls-tree", "--name-only", commit).decode(errors="replace").splitlines()
+    files = [n for n in names if re.match(r"(?i)(licen[sc]e|copying|notice|copyright|authors)", n) and plain(n)]
+    for group in (files, [n for n in names if re.match(r"(?i)readme", n) and plain(n)]):
+        lines = {}
+        for name in group:
+            if git(git_dir, "cat-file", "-t", f"{commit}:{name}").strip() != b"blob":
+                continue
+            for line in git(git_dir, "cat-file", "blob", f"{commit}:{name}").decode(errors="replace").splitlines():
+                stated = re.search(r"(?i)(portions )?\bcopyright\b(?=.*(\b(19|20)\d\d|\(c\)|©)).*", line)
+                if stated and "yyyy" not in stated[0] and "name of" not in stated[0].lower():
+                    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", stated[0])
+                    text = re.sub(r"\s*[<(][^>)]*(@|://| at )[^>)]*[>)]|\S+@\S+|https?://\S+|<[^>]*>", "", text)
+                    text = re.sub(r"[|`*\[\]]", "", text).strip(" ,-/#")[:160]
+                    lines.setdefault(re.sub(r"(?i)\(c\) ?|\W+$", "", text).lower(), text)
+        if lines:
+            return files, list(lines.values())[:8]
+    return files, []
+
+
+def credit(repo, source, found):
+    at = f"https://github.com/{repo}"
+    links = ", ".join(f"[{name}]({at}/blob/{source['commit']}/{quote(name)})" for name in found["licenses"])
+    stated = "<br>".join(found["copyright"]) or "none stated"
+    return f"| [{repo}]({at}/tree/{source['commit']}) | {source['license']}: {links or 'as GitHub names it'} | {stated} |\n"
 
 
 def harmless(g, piece, path, findings, people, start, end):
@@ -550,20 +701,25 @@ def doc_kind(source, path):
     return "log" if path.endswith((".log", ".txt", ".out")) else "config" if syntax_of(path) == "data" else "transcript"
 
 
-def flagged(g, scan, pool, repo, git_dir, commit):
-    """Where erk flags a string: tracked docs and lockfiles, and the files each commit changed. At most
+def flagged(repo, git_dir, commit):
+    """Where erk flags a string: tracked docs and lockfiles, and what `COMMITS` commits changed. At most
     `LOOK` places, those whose hash is lowest: a repository gives far fewer slices than that."""
-
-    def places(doc):
-        if len(doc["data"]) > g.MAX_DOCUMENT:
-            return set()
-        hits = [f["start"] for f in scan(doc["data"]) if f["kind"] == g.ENTROPY]
-        source = "diff" if doc["kind"] == "history" else "file"
-        return {(source, doc["commit"], path) for path in (g.where(doc, at) for at in hits) if path and plain(path)}
-
+    g, scan = PICKER["g"], PICKER["scan"]
+    commits = sorted(git(git_dir, "rev-list", "--no-merges", commit).decode().split())[:COMMITS]
+    texts = {}
+    commits = [c for c in commits if licensed(git_dir, c, texts)]
+    changes = ({"kind": "history", "commit": c, "data": bounded(git_dir, "diff", c)} for c in commits)
     found = set()
-    for documents in (g.history_documents(repo, git_dir, commit), g.file_documents(repo, git_dir, commit)):
-        found.update(*pool.map(places, documents))
+    for doc in itertools.chain(changes, g.file_documents(repo, git_dir, commit)):
+        if doc["data"] is None or len(doc["data"]) > MAX_READ:
+            continue
+        if doc["kind"] != "history" and not licensed(git_dir, commit, texts):
+            continue
+        hits = [f["start"] for f in scan(doc["data"]) if f["kind"] == g.ENTROPY]
+        if len(hits) > MAX_FLAGGED:
+            continue
+        source = "diff" if doc["kind"] == "history" else "file"
+        found |= {(source, doc["commit"], path) for path in (g.where(doc, at) for at in hits) if path and plain(path)}
     return sorted(found, key=lambda place: hashlib.sha256("\0".join(place).encode()).digest())[:LOOK]
 
 
