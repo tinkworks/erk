@@ -273,7 +273,11 @@ tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real -
 | margin threshold 0.0 | 426 of 466 (91.4%) | 53.8% | 74.0% | 12.7% |
 
 - At the first two thresholds the model keeps every secret and suppresses over 30% of the harmless
-  strings: the target set in tot#126 for now is to keep 99% and suppress 30%.
+  strings: the target set in tot#126 for now is to keep 99% and suppress 30%. At -1.0, tot's operating
+  margin, it falls just short of keeping 99%.
+- The first threshold has no room to spare. Before 47 doubtful slices were taken out of the set, it
+  suppressed 29.9% and -2.0 suppressed 32.8%, both with every secret kept. The -2.0 row was added after
+  seeing results on this set, so a later set should confirm it.
 - `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
   0.75. In erk itself it finds the same 466 secrets with the model as without. That is measured with `erk-eval
   corpus --corpus ITEMS.jsonl`, built and configured as [above](#evaluation-on-the-23-corpus); its recall

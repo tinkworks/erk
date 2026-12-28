@@ -252,7 +252,8 @@ and leaves out a flagged string when a rule says it may be a secret or is near o
 name, or in vendored code. These are the rules tot's own set is built with. It keeps slices with at most eight
 flagged strings, and at most two slices of a string, four of a file and 25 of a repository, chosen by digest and not by what a model says.
 Then readers (language models, not the one judged) read each string with the text beside it and took out
-every slice with a credential, a test or example one included, or one they could not tell. Those 47 are in
+every slice with a credential, a test or example one included, or one they could not tell. Hashes of
+passwords count as harmless, as in tot's data. Those 47 are in
 [`heldout-excluded.txt`](heldout-excluded.txt), by digest.
 
 **What it can't tell.**
