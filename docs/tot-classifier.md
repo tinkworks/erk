@@ -280,7 +280,7 @@ a comment, alone in a diff, is lost 28 times of 30, and never by the linear mode
 
 The larger set of #120 ([corpus/README.md](../corpus/README.md#held-out-set)) shares no repository and no
 generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 128 GB, macOS 27.3) with the
-pinned trees: 632 secrets and 2,633 harmless strings the entropy detector flags, 2,178 of those from 468
+pinned trees: 620 secrets and 2,517 harmless strings the entropy detector flags, 2,062 of those from 451
 public repositories.
 
 ```sh
@@ -291,25 +291,25 @@ tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real -
 
 | Policy | Secrets kept | Harmless strings suppressed | of the real ones | of the made-up ones |
 | --- | --- | --- | --- | --- |
-| none | 632 of 632 | 0% | 0% | 0% |
-| margin threshold -2.1972 (score 0.10) | 632 of 632 (100%) | 40.3% | 48.7% | 0.0% |
-| margin threshold -2.0 | 632 of 632 (100%) | 42.1% | 50.9% | 0.0% |
-| margin threshold -1.0 | 626 of 632 (99.1%) | 50.8% | 61.2% | 1.1% |
-| margin threshold 0.0 | 571 of 632 (90.3%) | 61.8% | 72.0% | 12.7% |
+| none | 620 of 620 | 0% | 0% | 0% |
+| margin threshold -2.1972 (score 0.10) | 620 of 620 (100%) | 40.3% | 49.2% | 0.0% |
+| margin threshold -2.0 | 620 of 620 (100%) | 42.1% | 51.4% | 0.0% |
+| margin threshold -1.0 | 614 of 620 (99.0%) | 50.9% | 61.8% | 1.1% |
+| margin threshold 0.0 | 566 of 620 (91.3%) | 61.3% | 72.0% | 12.7% |
 
 - At the first three thresholds the model meets the target set in tot#126 for now: keep 99% of the secrets and
   suppress 30% of the harmless strings.
 - **Read the two right columns, not the one before them.** The share over all harmless strings follows how many of them
   are real: the first version of the set had fewer (923 of 1,378), and there -2.0 suppressed 34.2%.
 - -2.0 was chosen on that first version (#181). This one takes at most four slices
-  of a repository and searched 1,000 more of them, and gives the same result on real text: 51.0% then, 50.9% now.
-- **The readers' exclusions help the model.** With only #181's 47 slices out, and not the 127 since, -2.0 suppressed 39.7%
-  (47.3% of the real ones) and kept 660 of 660, and -1.0 suppressed 48.4% and kept 656 of 660 (99.4%).
-- At -1.0 there is nothing to spare: one secret less, and it keeps under 99%.
+  of a repository and searched 1,000 more of them, and gives the same result on real text: 51.0% then, 51.4% now.
+- **The readers' exclusions help the model.** With only #181's 47 slices out, and not the 130 since, -2.0 suppressed 39.9%
+  (48.0% of the real ones) and kept 645 of 645, and -1.0 suppressed 48.7% and kept 638 of 645 (98.9%).
+- So -1.0 has nothing to spare: it keeps 99% only with those slices out, and one secret less would undo that.
 - `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
-  0.75. In erk itself it finds the same 632 secrets with the model as without. That is measured with `erk-eval
+  0.75. In erk itself it finds the same 620 secrets with the model as without. That is measured with `erk-eval
   corpus --corpus ITEMS.jsonl`, built and configured as [above](#evaluation-on-the-23-corpus); its recall
-  also counts the 13 secrets the entropy detector never flags (632 of 645).
+  also counts the 11 secrets the entropy detector never flags (620 of 631).
 - **It can't tell the made-up look-alikes from secrets.** An ETag, a request id or a public key beside its
   plain name is kept as often as a secret is. What it suppresses is real text, mostly in diffs.
 - The secrets are made up, so these rates are likely better than those on real secrets.

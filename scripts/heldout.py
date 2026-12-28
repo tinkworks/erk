@@ -381,10 +381,15 @@ def summary(items):
     return f"heldout: {len(items)} items: " + ", ".join(parts)
 
 
+def holds_address(text):
+    """An e-mail address, spelled out or not, in the table; the targets of its links don't count."""
+    return ADDRESS.search(re.sub(r"\]\([^)]*\)", "", text.split("| --- |", 1)[1])) is not None
+
+
 def check_attribution(pins, sources):
     """Each repository the set has a slice of is credited, at the commit and license it is listed with."""
     credited = re.findall(r"(?m)^\| \[([^\]]+)\]\(https://github\.com/([^)]+)\) \| ([^:]+):", ATTRIBUTION.read_text(encoding="utf-8"))
-    if ADDRESS.search(re.sub(r"\]\([^)]*\)", "", ATTRIBUTION.read_text(encoding="utf-8").split("| --- |", 1)[1])):
+    if holds_address(ATTRIBUTION.read_text(encoding="utf-8")):
         raise Problem(f"{ATTRIBUTION.name}: holds an e-mail address")
     used = {p["repo"] for p in pins}
     expected = [(r, f"{r}/tree/{s['commit']}", s["license"]) for r, s in sources.items() if r in used]
@@ -583,9 +588,9 @@ def look(repo, source, answer):
         git_dir.mkdir(parents=True, exist_ok=True)
         git(git_dir, "init", "-q", "--bare", ".")
         git(git_dir, "fetch", "-q", "--no-tags", f"https://github.com/{repo}", commit)
-    people, rows, dropped = g.people_of(git_dir, commit), [], Counter()
+    people, rows, dropped, texts = g.people_of(git_dir, commit), [], Counter(), {}
     for source_kind, at, path in flagged(repo, git_dir, commit):
-        if others_code(git_dir, at, path):
+        if others_code(git_dir, at, path, texts):
             dropped["in code of others"] += 1
             continue
         data = bounded(git_dir, source_kind, at, path)
@@ -645,45 +650,64 @@ def bounded(git_dir, source, commit, path=None):
 
 BUNDLED = re.compile(
     r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|libs|node_modules|pods"
-    r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.min\.(js|css)(\.map)?$"
+    r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.(min|pack)\.(js|css)(\.map)?$"
 )
 OTHER_LICENSE = re.compile(
     rb"\b((BSD|[AL]?GPL|MPL|EPL|CDDL|FSL|BUSL|SSPL)([- ]?v?\d[\d.]*)?|CC[ -]BY|CC0)\b|(?i:general public license|mozilla public|eclipse public"
     rb"|business source license|functional source license|server side public|elastic license|commons clause"
-    rb"|redistribution and use in source|creative commons|ISC license|zlib license|boost software license)"
+    rb"|redistribution and use in source|creative ?commons|ISC license|zlib license|altered source versions|boost software license)"
 )
 OTHER_HEADER = re.compile(rb"(?i:all rights reserved|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
-LICENSE_FILE = re.compile(r"(?i)(un)?(licen[sc]e|copying|notice)")
+LICENSE_FILE = re.compile(r"(?i)^(.*[-_. ])?(un)?(licen[sc]es?|copying|notices?)([-_. ].*)?$")
+SOURCE_FILE = re.compile(r"(?i)\.(c|cc|cpp|cs|css|go|h|java|js|json|kt|lua|m|php|png|ps1|py|rb|rs|scala|sh|svg|swift|toml|ts|tsx|vue|xml|ya?ml)$")
 MIT_GRANT = b"permission is hereby granted, free of charge, to any person obtaining a copy"
 
 
-def others_code(git_dir, commit, path):
-    """The file is in a folder that usually holds bundled code, or its first lines name another license.
-    For a file the commit deleted, those are its last version's."""
+def others_code(git_dir, commit, path, texts):
+    """The file is in a folder that usually holds bundled code, its first lines name another license, or a
+    license file in a folder above it does. For a file the commit deleted, as it was before."""
     if BUNDLED.search(path):
         return True
     for at in (commit, f"{commit}^"):
         done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{at}:{path}"], env=clean_env(), capture_output=True, check=False)
         if done.returncode == 0:
             head = done.stdout[:4096]
-            return bool(OTHER_LICENSE.search(head) or OTHER_HEADER.search(head))
+            folders = ["/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 1)]
+            return bool(OTHER_LICENSE.search(head) or OTHER_HEADER.search(head)) or any("no" in license_files(git_dir, at, f, texts) for f in folders)
     raise Problem(f"{git_dir.name}: neither {commit} nor its parent has a file it changed")
 
 
 def licensed(git_dir, commit, texts):
     """The commit's license files at the root are MIT or Apache-2.0 and name no other license, not even
-    for a part of the project. `texts` keeps the answer per file."""
+    for a part of the project, nor does the README where it speaks of the license."""
+    answers = license_files(git_dir, commit, "", texts)
+    return "yes" in answers and "no" not in answers
+
+
+def license_files(git_dir, commit, folder, texts):
+    """What the license files in a folder say, and at the root the README. `texts` keeps the answer per file."""
     answers = set()
-    for line in git(git_dir, "ls-tree", commit).decode(errors="replace").splitlines():
+    for line in git(git_dir, "ls-tree", f"{commit}:{folder}").decode(errors="replace").splitlines():
         meta, name = line.split("\t", 1)
         mode, kind, blob = meta.split(" ")
-        if mode != "120000" and LICENSE_FILE.match(name):
-            if kind != "blob":
-                return False  # a folder of licenses: which one holds is not for a rule to say
-            if blob not in texts:
-                texts[blob] = license_of(git(git_dir, "cat-file", "blob", blob))
-            answers.add(texts[blob])
-    return "yes" in answers and "no" not in answers
+        readme = not folder and re.match(r"(?i)readme(\.(md|txt|rst|adoc))?$", name)
+        if mode == "120000" or not (readme or LICENSE_FILE.match(name) and not SOURCE_FILE.search(name)):
+            continue
+        if kind != "blob":
+            answers.add("no")  # a folder of licenses: which one holds is not for a rule to say
+            continue
+        if blob not in texts:
+            data = git(git_dir, "cat-file", "blob", blob)
+            texts[blob] = readme_says(data) if readme else license_of(data)
+        answers.add(texts[blob])
+    return answers
+
+
+def readme_says(data):
+    """`no` when a README names another license within two lines of the word license, else `unsaid`."""
+    lines = data.splitlines()
+    near = {m for n, line in enumerate(lines) if re.search(rb"(?i)licen[sc]e", line) for m in range(max(0, n - 2), n + 3)}
+    return "no" if any(OTHER_LICENSE.search(lines[n]) for n in near if n < len(lines)) else "unsaid"
 
 
 def license_of(data):
@@ -698,7 +722,10 @@ def license_of(data):
 
 STATED = re.compile(r"(?i)(portions )?\bcopyright\b.*(\b(19|20)\d\d|\(c\)|©).*|^\W*copyright:?\s+(by\s+)?\[?[A-Z].*")
 NOT_STATED = re.compile(r"(?i)yyyy|name of|copyright (and|holders?|notices?|owners?|laws?|licen[sc]es?|statements?|interest|act)\b|badge|\bto your modif")
-ADDRESS = re.compile(r"(?i)\S+@\S+|\S+\s*[\[(<]?\s*\b(at|dot)\b\s*[\])>]?\s*\S+\s*[\[(<]?\s*\bdot\b\s*[\])>]?\s*\w+")
+ADDRESS = re.compile(
+    r"(?i)\S+@\S+|\S+\s*[\[(<]\s*at\s*[\])>]\s*\S+|\S+\s+at\s+\S+\.[a-z]{2,}\b"
+    r"|\S+\s*[\[(<]?\s*\b(at|dot)\b\s*[\])>]?\s*\S+\s*[\[(<]?\s*\bdot\b\s*[\])>]?\s*\w+"
+)
 MOST_LINES = 8
 
 

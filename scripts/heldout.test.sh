@@ -42,6 +42,7 @@ class Filters(unittest.TestCase):
         """Commits these files, and removes the ones given as `None`."""
         for name, text in files.items():
             path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.unlink() if text is None else path.write_text(text)
         git(self.repo, "add", "-A")
         git(self.repo, "commit", "-q", "-m", "change")
@@ -51,8 +52,8 @@ class Filters(unittest.TestCase):
         added = self.commit(theirs="// BSD License\ncode\n", ours="code\n")
         deleted = self.commit(theirs=None, ours=None)
         for commit in (added, deleted):
-            self.assertTrue(heldout.others_code(self.repo, commit, "theirs"))
-            self.assertFalse(heldout.others_code(self.repo, commit, "ours"))
+            self.assertTrue(heldout.others_code(self.repo, commit, "theirs", {}))
+            self.assertFalse(heldout.others_code(self.repo, commit, "ours", {}))
 
     def test_a_license_named_with_its_version_is_another_license(self):
         for name in ("GPL", "GPLv3", "GPL-3.0", "LGPLv2.1", "AGPLv3+", "MPLv2", "MPL 2.0", "GPLv2-or-later", "BSD"):
@@ -73,6 +74,43 @@ class Filters(unittest.TestCase):
         self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, NOTICE=notice), {}))
         self.assertFalse(heldout.licensed(self.repo, self.commit(NOTICE=None, **{"LICENSE.md": "GNU AFFERO\nGENERAL PUBLIC LICENSE"}), {}))
         self.assertTrue(heldout.licensed(self.repo, self.commit(NOTICE="Made by A.", **{"LICENSE.md": APACHE}), {}))
+
+    def test_a_folder_with_its_own_license_is_left_out(self):
+        files = {"LICENSE": MIT, "docs/LICENSE-CC-BY-NC": "Creative Commons", "docs/a/b.md": "text", "src/license.js": "// GPL", "src/c.md": "text"}
+        added = self.commit(**files, **{"lib2/COPYING.txt": "Altered source versions must be marked", "lib2/d.md": "text"})
+        for path, theirs in (("docs/a/b.md", True), ("lib2/d.md", True), ("src/c.md", False)):
+            self.assertEqual(heldout.others_code(self.repo, added, path, {}), theirs, path)
+        gone = self.commit(**{"docs/a/b.md": None})
+        self.assertTrue(heldout.others_code(self.repo, gone, "docs/a/b.md", {}))
+
+    def test_a_folder_of_licenses_is_left_out(self):
+        self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, **{"licenses/a.txt": "x"}), {}))
+
+    def test_a_readme_that_names_another_license_is_left_out(self):
+        says = "# Name\n\n## License\n\nThis project is under CC BY-NC-SA 4.0.\n"
+        self.assertFalse(heldout.licensed(self.repo, self.commit(**{"LICENSE": MIT, "README.md": says}), {}))
+        self.assertTrue(heldout.licensed(self.repo, self.commit(**{"README.md": "Runs on BSD.\n\n\n\nLicense: MIT\n"}), {}))
+
+    def test_first_lines_that_name_a_license_only_by_link_or_header(self):
+        links = {"a": "http://creativecommons.org/licenses/by/3.0", "b": "// SPDX-License-Identifier: Zlib", "c": "// (c) A. All rights reserved."}
+        commit = self.commit(**links, d="// SPDX-License-Identifier: MIT")
+        self.assertEqual([heldout.others_code(self.repo, commit, name, {}) for name in "abcd"], [True, True, True, False])
+
+    def test_an_address_in_the_credits_is_refused(self):
+        head = "me@example.com\n| --- | --- | --- |\n"
+        for form in ("me@example.com", "me(at)example.com", "me AT example.com", "me at example dot com", "me [at] example [dot] com"):
+            self.assertTrue(heldout.holds_address(f"{head}| [a/b](https://x/y@z) | MIT | Copyright A {form} |"), form)
+        self.assertFalse(heldout.holds_address(f"{head}| [a/b](https://x/y@z) | MIT | Copyright 2011 A |"))
+
+    def test_disjoint_looks_at_repositories_without_a_slice(self):
+        tot = self.repo.parent / "tot"
+        lists = tot / "datasets" / "secret-real-text"
+        lists.mkdir(parents=True)
+        listed = {"a/b": {"commit": "0" * 40, "license": "MIT"}}
+        for name in ("sources", "unseen", "fresh"):
+            (lists / f"{name}.tsv").write_text(f"A/b\t{'0' * 40}\tMIT\tread\n")
+        with mock.patch.object(heldout, "load_sources", return_value=listed), self.assertRaisesRegex(heldout.Problem, "tot has read a/b"):
+            heldout.command_disjoint(mock.Mock(tot=tot))
 
     def test_copyright_lines_hold_no_address(self):
         lines = "Copyright (c) 2011 A Name [me at example dot com](x)\nCopyright 2012 B <b@example.com>\nCopyright C Name\n"
