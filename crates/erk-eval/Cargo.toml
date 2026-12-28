@@ -20,13 +20,16 @@ path = "src/main.rs"
 [features]
 default = []
 # Compile the optional tot model loader for `erk-eval corpus` (the default seed eval is unchanged).
-tot-classifier = ["dep:erk-tot", "erk-tot/model"]
+tot-classifier = ["dep:erk-tot", "dep:tot-core", "erk-tot/model"]
 
 [dependencies]
 erk-scan.workspace = true
 erk-tot = { workspace = true, optional = true }
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# The loader `tot eval` reads a dataset with, for the test of `candidates` (feature `tot-classifier`).
+tot-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 erk-testkit.workspace = true

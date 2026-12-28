@@ -10,6 +10,8 @@
 //!   candidates; without them it runs the no-classifier baseline. `--margin-threshold M` replaces
 //!   `DecisionPolicy::DEFAULT` with the policy equivalent to tot's operating margin threshold
 //!   (keep when `score >= logistic(M)`, no confidence floor).
+//! - `candidates --corpus PATH --out DIR`: write each string of that corpus the entropy detector
+//!   flags, with its context and label, as a dataset `tot eval` reads (docs/evals.md).
 //! - `realtext --dir DIR [--places | --update]`: count what each detector finds in the real text
 //!   `scripts/realtext.py fetch DIR` downloaded, and compare with
 //!   `docs/evals-realtext-baseline.json`, with the exit codes of `check`. `--places` also lists
@@ -22,9 +24,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use erk_eval::baseline::{Baseline, Verdict, compare};
+use erk_eval::candidates;
 use erk_eval::corpus::{generate, parse_specs, read_negatives};
 use erk_eval::eval::{Results, evaluate, render};
-use erk_eval::real_corpus::{decision_policy_for_margin, evaluate_corpus, read_corpus, render_corpus};
+use erk_eval::real_corpus::{decision_policy_for_margin, evaluate_corpus, parse_items, read_corpus, render_corpus};
 use erk_eval::realtext;
 use erk_scan::{Classifier, DecisionPolicy, builtin};
 
@@ -121,7 +124,30 @@ fn run_realtext(args: impl Iterator<Item = String>) -> Result<bool, String> {
     Ok(same)
 }
 
+/// `erk-eval candidates`.
+fn run_candidates(mut args: impl Iterator<Item = String>) -> Result<bool, String> {
+    let mut corpus = None;
+    let mut out = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--corpus" => corpus = Some(PathBuf::from(args.next().ok_or("--corpus needs a file")?)),
+            "--out" => out = Some(PathBuf::from(args.next().ok_or("--out needs a directory")?)),
+            _ => return Err(format!("usage: erk-eval candidates --corpus FILE --out DIR (got `{arg}`)")),
+        }
+    }
+    let corpus = corpus.ok_or("candidates needs --corpus FILE")?;
+    let out = out.ok_or("candidates needs --out DIR")?;
+    let text = fs::read_to_string(&corpus).map_err(|e| format!("{}: {e}", corpus.display()))?;
+    let dataset = candidates::export(&parse_items(&text)?)?;
+    dataset.write(&out)?;
+    println!("{}", dataset.summary());
+    Ok(true)
+}
+
 fn run() -> Result<bool, String> {
+    if std::env::args().nth(1).as_deref() == Some("candidates") {
+        return run_candidates(std::env::args().skip(2));
+    }
     if std::env::args().nth(1).as_deref() == Some("realtext") {
         return run_realtext(std::env::args().skip(2));
     }
@@ -148,7 +174,7 @@ fn run() -> Result<bool, String> {
             }
             _ => {
                 return Err(format!(
-                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] | realtext --dir DIR [--places] [--update] (got `{arg}`)"
+                    "usage: erk-eval [check|run|update] [--root DIR] | corpus --corpus FILE [--margin-threshold FLOAT] | candidates --corpus FILE --out DIR | realtext --dir DIR [--places] [--update] (got `{arg}`)"
                 ));
             }
         }

@@ -16,7 +16,11 @@ and secret scanners. Instead the repository holds:
 
 - [`spec.jsonl`](spec.jsonl): the committed manifest, one line per item with id, kind, label,
   secret kind, secret recipe (prefix, alphabet, length, optional character groups), placement and
-  template. Templates hold `{secret}` and look-alike placeholders, never a full token.
+  template. Templates hold `{secret}` and look-alike placeholders, never a full token. A line with
+  a `count` is a family: it makes that many items, `<id>-001` and up, each with its own values.
+- [`heldout.jsonl`](heldout.jsonl) and [`heldout-sources.json`](heldout-sources.json): where the
+  [real-text negatives](#real-text-negatives) are (repository, commit, byte range, SHA-256), never
+  their text.
 - [`../scripts/corpus.py`](../scripts/corpus.py): a deterministic, stdlib-only generator, checker
   and sizer.
 - [`README.md`](README.md): this datasheet.
@@ -26,8 +30,62 @@ and secret scanners. Instead the repository holds:
 
 The fixed seed is in `scripts/corpus.py` (`SEED`). Each item draws from a SplitMix64 stream seeded
 by `SEED` and a fixed hash of its id. Every value comes from fixed alphabets and fixed word lists.
-The generator reads only the committed manifest; it never reads the environment, the network, or
+`generate` reads only the committed manifest; it never reads the environment, the network, or
 any other file, and no real or collected secret is typed into it.
+
+## The entropy set
+
+What tot's classifier decides about is a string the entropy detector flags, so the corpus has many
+of them (#120), for tot to measure its models on text they were not trained on:
+
+| | Items | Flagged by the entropy detector | Families |
+| --- | ---: | ---: | ---: |
+| entropy secrets, generated | 323 | 317 | 43 |
+| look-alikes that are no secret, generated | 1,034 | 1,034 | 74 |
+| slices of real public text, no secret | 71 | 71 | 37 values |
+
+- **The 6 secrets it misses stay in**: they are the detector's own misses on random tokens.
+- **Items of one family are alike**: 8 secrets or 16 look-alikes share a line and differ in values,
+  names and numbers. For how sure a rate is, count the families, not the items.
+- **The generated look-alikes are hard on purpose**: many are as random as a secret, and only the
+  text around them says what they are.
+- **Real text is 6% of the flagged negatives, not the half #120 asks for** (next section).
+
+### Real-text negatives
+
+71 slices of `git log -p`, each with one string the detector flags, from the 31 public tinkworks
+repositories that tot leaves to erk (the `erk` rows of its `datasets/secret-real-text/sources.tsv`,
+at the same commits). That is all they hold: 244 findings in 1,678 commits (76.6 MB), of 47
+distinct values. Each value's line was read to label it. Left out are 10 values that are a made-up
+key, a password hash or an encoded test credential, where "not a secret" would be a guess; more than
+4 places of one value; a place whose context is the same as another's; and a slice another finding
+is also in. Most of what is left are thread ids in commit messages and links to lines of code.
+
+```sh
+python3 scripts/realtext.py fetch target/heldout --manifest corpus/heldout-sources.json
+python3 scripts/corpus.py real target/heldout target/heldout/real.jsonl
+```
+
+`fetch` checks each source's SHA-256 and `real` each slice's. The text is as public as its
+repository, names in commit messages included; keep it local. To add a slice, add its source to
+`heldout-sources.json`, run `fetch` with `--pin`, find it with `erk-eval realtext --dir DIR --places`,
+and add its line to `heldout.jsonl`.
+
+### Kept apart from tot's training data
+
+`python3 scripts/corpus.py split TOT`, with `TOT` a checkout of tinkworks/tot, fails when
+
+- a repository of `heldout-sources.json` is one tot trains on (a `read` row of its `sources.tsv`);
+- the text before the value on an entropy family's line, of 8 characters or more, also stands before
+  a value in tot's training examples or in a string of the scripts that generate them (read as
+  syntax, never run);
+- a value of tot's `secret-vs-not` is in an item.
+
+Last run on 2026-12-27 on tot `c548e68`: 31 repositories against 174, 107 families against 944 lines and
+800 values, nothing shared. CI does not run it, because it needs tot's checkout: run it when this
+manifest or tot's training data changes. It compares the start of a line, so it does not see
+two lines that say the same in other words. From its side, tot drops an example whose file or value
+is also in one of the 31 repositories.
 
 ## Why no real secret is present
 
@@ -55,7 +113,12 @@ python3 scripts/corpus.py check                    # same checks without a mater
 python3 scripts/corpus.py size                     # counts by kind from generated data
 python3 scripts/corpus.py size /tmp/items.jsonl    # counts from a materialized file
 python3 scripts/corpus.py tokens                   # committed files hold no literal provider token
+python3 scripts/corpus.py real DIR [PATH]          # the real-text negatives, from fetched text
+python3 scripts/corpus.py split TOT                # nothing shared with tot's training data
 ```
+
+[`erk-eval candidates`](../docs/evals.md#candidates-for-tot) writes what the entropy detector flags in
+these items as a dataset for tot.
 
 `generate` is byte-for-byte deterministic: the same manifest and script always produce the same
 `items.jsonl`. [`docs/evals.md`](../docs/evals.md) still runs `make eval` on the seed; this corpus
@@ -75,6 +138,8 @@ Each line of materialized JSONL is one JSON object:
 | `secret_end` | integer or null | exclusive byte offset of the secret in `text` |
 | `text` | string | the document; JSON escapes newlines and quotes |
 
+A slice of real text also has `repo` and `commit`, before `text`.
+
 Each positive has one secret so its range is exact; negatives have null `secret_kind`,
 `secret_start` and `secret_end`.
 
@@ -84,13 +149,13 @@ From `python3 scripts/corpus.py size`:
 
 | Kind | Items | Secret | Not-secret | Bytes |
 | --- | ---: | ---: | ---: | ---: |
-| transcript | 18 | 8 | 10 | 6816 |
-| diff | 17 | 8 | 9 | 4894 |
-| log | 20 | 8 | 12 | 4532 |
-| config | 19 | 8 | 11 | 2788 |
-| **total** | **74** | **32** | **42** | **19030** |
+| transcript | 354 | 88 | 266 | 86488 |
+| diff | 353 | 88 | 265 | 94900 |
+| log | 356 | 88 | 268 | 66162 |
+| config | 355 | 88 | 267 | 46971 |
+| **total** | **1418** | **352** | **1066** | **294521** |
 
-Ten not-secret items are entropy false-positive slices (`config-deploy-nonce`, `config-etag`,
+The real-text negatives are not in it. Ten not-secret items that are not in a family are entropy false-positive slices (`config-deploy-nonce`, `config-etag`,
 `config-font-embed`, `diff-react-data-id`, `log-csp-nonce`, `log-minified-bundle`,
 `log-prometheus-scrape`, `log-x-request-id`, `transcript-cache-key-restore`,
 `transcript-publishable-key-snippet`): realistic random-looking values that are not secrets (a CSP
@@ -180,19 +245,126 @@ to:
 | `config-etag` | config | not-secret | `—` | config TOML CDN etag | line 72 |
 | `config-font-embed` | config | not-secret | `—` | config TOML embedded font data | line 73 |
 | `config-deploy-nonce` | config | not-secret | `—` | config .env deployment nonce | line 74 |
+| `transcript-chat-handover-001` to `-008` | transcript | secret | `high-entropy` | password pasted in chat | line 75 |
+| `transcript-sudo-stdin-001` to `-008` | transcript | secret | `high-entropy` | password piped to sudo | line 76 |
+| `transcript-mysql-identified-by-001` to `-008` | transcript | secret | `high-entropy` | password in a SQL statement | line 77 |
+| `transcript-htpasswd-batch-001` to `-008` | transcript | secret | `high-entropy` | password as an htpasswd argument | line 78 |
+| `transcript-openssl-enc-001` to `-008` | transcript | secret | `high-entropy` | passphrase of openssl enc | line 79 |
+| `transcript-wpa-supplicant-001` to `-008` | transcript | secret | `high-entropy` | wireless passphrase | line 80 |
+| `transcript-redis-cli-flag-001` to `-008` | transcript | secret | `high-entropy` | redis-cli -a argument | line 81 |
+| `transcript-base64-decoded-output-001` to `-008` | transcript | secret | `high-entropy` | decoded Kubernetes value printed alone | line 82 |
+| `transcript-client-login-call-001` to `-008` | transcript | secret | `high-entropy` | second argument of a login call | line 83 |
+| `transcript-rotation-reply-001` to `-008` | transcript | secret | `high-entropy` | rotated value in a reply | line 84 |
+| `diff-pgpass-line-001` to `-008` | diff | secret | `high-entropy` | line of a .pgpass file | line 85 |
+| `diff-go-client-args-001` to `-008` | diff | secret | `high-entropy` | positional Go argument | line 86 |
+| `diff-csv-people-row-001` to `-008` | diff | secret | `high-entropy` | column of a CSV file | line 87 |
+| `diff-ansible-arg-001` to `-008` | diff | secret | `high-entropy` | argument of an Ansible role | line 88 |
+| `diff-android-xml-string-001` to `-008` | diff | secret | `high-entropy` | Android string resource | line 89 |
+| `diff-shell-case-echo-001` to `-008` | diff | secret | `high-entropy` | value echoed by a shell case | line 90 |
+| `diff-python-removed-return-001` to `-008` | diff | secret | `high-entropy` | removed Python return | line 91 |
+| `diff-gradle-build-field-001` to `-008` | diff | secret | `high-entropy` | Gradle buildConfigField | line 92 |
+| `diff-ruby-hmac-call-001` to `-008` | diff | secret | `high-entropy` | argument of an HMAC call | line 93 |
+| `diff-ini-peer-value-001` to `-008` | diff | secret | `high-entropy` | value of a peer in an INI file | line 94 |
+| `log-argv-dump-001` to `-008` | log | secret | `high-entropy` | argument list of a started process | line 95 |
+| `log-invite-code-001` to `-008` | log | secret | `high-entropy` | invite code issued | line 96 |
+| `log-smtp-dialog-001` to `-008` | log | secret | `high-entropy` | base64 answer in an SMTP dialog | line 97 |
+| `log-gossip-encrypt-flag-001` to `-008` | log | secret | `high-entropy` | gossip encryption flag | line 98 |
+| `log-device-pairing-001` to `-008` | log | secret | `high-entropy` | pairing value sent to a device | line 99 |
+| `log-webhook-hmac-init-001` to `-008` | log | secret | `high-entropy` | HMAC input printed at start | line 100 |
+| `log-redis-monitor-001` to `-008` | log | secret | `high-entropy` | redis MONITOR line | line 101 |
+| `log-ftp-dialog-001` to `-008` | log | secret | `high-entropy` | password in an FTP dialog | line 102 |
+| `log-temporary-login-001` to `-008` | log | secret | `high-entropy` | temporary login in a setup log | line 103 |
+| `log-resume-ticket-001` to `-008` | log | secret | `high-entropy` | session ticket that logs a user in | line 104 |
+| `config-toml-people-pairs-001` to `-008` | config | secret | `high-entropy` | pair of name and password | line 105 |
+| `config-consul-encrypt-001` to `-008` | config | secret | `high-entropy` | gossip encryption value | line 106 |
+| `config-nginx-header-compare-001` to `-008` | config | secret | `high-entropy` | header compared in nginx | line 107 |
+| `config-haproxy-userlist-001` to `-008` | config | secret | `high-entropy` | clear password of HAProxy | line 108 |
+| `config-crontab-signed-url-001` to `-008` | config | secret | `high-entropy` | signature in a crontab URL | line 109 |
+| `config-compose-command-list-001` to `-008` | config | secret | `high-entropy` | argument in a compose file | line 110 |
+| `config-broker-people-001` to `-008` | config | secret | `high-entropy` | name and password of a broker | line 111 |
+| `config-plist-string-001` to `-008` | config | secret | `high-entropy` | string of a property list | line 112 |
+| `config-erlang-cookie-001` to `-008` | config | secret | `high-entropy` | Erlang distribution cookie | line 113 |
+| `config-yaml-allowed-callers-001` to `-008` | config | secret | `high-entropy` | list of accepted callers | line 114 |
+| `transcript-page-cursor-001` to `-016` | transcript | not-secret | `—` | cursor of the next page | line 115 |
+| `transcript-drive-file-001` to `-016` | transcript | not-secret | `—` | file number of a shared document | line 116 |
+| `transcript-playlist-001` to `-016` | transcript | not-secret | `—` | playlist of a video site | line 117 |
+| `transcript-s3-object-version-001` to `-016` | transcript | not-secret | `—` | version of a stored object | line 118 |
+| `transcript-ipfs-content-001` to `-016` | transcript | not-secret | `—` | IPFS content address | line 119 |
+| `transcript-design-file-001` to `-016` | transcript | not-secret | `—` | file of a design tool | line 120 |
+| `transcript-assistant-run-001` to `-016` | transcript | not-secret | `—` | number of an assistant run | line 121 |
+| `transcript-tool-call-number-001` to `-016` | transcript | not-secret | `—` | number of a tool call | line 122 |
+| `transcript-elastic-document-001` to `-016` | transcript | not-secret | `—` | document of a search index | line 123 |
+| `transcript-payment-object-001` to `-016` | transcript | not-secret | `—` | object number of a payment | line 124 |
+| `transcript-blur-preview-001` to `-016` | transcript | not-secret | `—` | blurred preview of an image | line 125 |
+| `transcript-cluster-number-001` to `-016` | transcript | not-secret | `—` | number of a Kafka cluster | line 126 |
+| `transcript-build-scan-001` to `-016` | transcript | not-secret | `—` | number of a build report | line 127 |
+| `transcript-map-place-001` to `-016` | transcript | not-secret | `—` | place of a map service | line 128 |
+| `transcript-chat-canvas-001` to `-016` | transcript | not-secret | `—` | canvas of a chat tool | line 129 |
+| `transcript-snapshot-name-001` to `-016` | transcript | not-secret | `—` | name of a volume snapshot | line 130 |
+| `diff-chunk-file-name-001` to `-016` | diff | not-secret | `—` | hash in the name of a built file | line 131 |
+| `diff-jwk-coordinate-001` to `-016` | diff | not-secret | `—` | coordinate of a public JWK | line 132 |
+| `diff-pin-sha256-001` to `-016` | diff | not-secret | `—` | public pin of a TLS host | line 133 |
+| `diff-minisign-verifier-001` to `-016` | diff | not-secret | `—` | public half for release checks | line 134 |
+| `diff-wireguard-peer-001` to `-016` | diff | not-secret | `—` | public half of a WireGuard peer | line 135 |
+| `diff-appcast-signature-001` to `-016` | diff | not-secret | `—` | public signature of an update | line 136 |
+| `diff-captcha-site-001` to `-016` | diff | not-secret | `—` | public site number of a captcha | line 137 |
+| `diff-cms-entry-001` to `-016` | diff | not-secret | `—` | entry of a content system | line 138 |
+| `diff-wallet-address-001` to `-016` | diff | not-secret | `—` | public address on a chain | line 139 |
+| `diff-css-module-class-001` to `-016` | diff | not-secret | `—` | generated CSS class | line 140 |
+| `diff-source-map-names-001` to `-016` | diff | not-secret | `—` | part of a source map | line 141 |
+| `diff-descriptor-bytes-001` to `-016` | diff | not-secret | `—` | serialized protobuf descriptor | line 142 |
+| `diff-saved-query-001` to `-016` | diff | not-secret | `—` | number of a saved query | line 143 |
+| `diff-video-embed-001` to `-016` | diff | not-secret | `—` | number of a hosted video | line 144 |
+| `diff-test-seed-001` to `-016` | diff | not-secret | `—` | replay value of a property test | line 145 |
+| `diff-removed-etag-001` to `-016` | diff | not-secret | `—` | entity tag in a recorded answer | line 146 |
+| `log-s3-host-number-001` to `-016` | log | not-secret | `—` | extended request number of S3 | line 147 |
+| `log-cdn-ray-001` to `-016` | log | not-secret | `—` | request number of a CDN | line 148 |
+| `log-multipart-boundary-001` to `-016` | log | not-secret | `—` | boundary of a form upload | line 149 |
+| `log-topic-number-001` to `-016` | log | not-secret | `—` | number of a Kafka topic | line 150 |
+| `log-es-node-001` to `-016` | log | not-secret | `—` | node of a search cluster | line 151 |
+| `log-ksuid-001` to `-016` | log | not-secret | `—` | sortable event number | line 152 |
+| `log-nanoid-001` to `-016` | log | not-secret | `—` | number of a job | line 153 |
+| `log-upload-checksum-001` to `-016` | log | not-secret | `—` | checksum of an upload | line 154 |
+| `log-dkim-body-hash-001` to `-016` | log | not-secret | `—` | body hash of a mail signature | line 155 |
+| `log-mail-message-number-001` to `-016` | log | not-secret | `—` | number of a mail | line 156 |
+| `log-nats-inbox-001` to `-016` | log | not-secret | `—` | reply subject of NATS | line 157 |
+| `log-push-record-001` to `-016` | log | not-secret | `—` | record of a realtime database | line 158 |
+| `log-deployment-number-001` to `-016` | log | not-secret | `—` | number of a deployment | line 159 |
+| `log-websocket-accept-001` to `-016` | log | not-secret | `—` | accept header of a WebSocket | line 160 |
+| `log-insert-number-001` to `-016` | log | not-secret | `—` | insert number of a cloud log | line 161 |
+| `log-quic-connection-001` to `-016` | log | not-secret | `—` | connection number of QUIC | line 162 |
+| `config-site-verification-001` to `-016` | config | not-secret | `—` | public proof of owning a site | line 163 |
+| `config-dkim-record-001` to `-016` | config | not-secret | `—` | public half in a DKIM record | line 164 |
+| `config-web-push-public-001` to `-016` | config | not-secret | `—` | public half for web push | line 165 |
+| `config-kraft-cluster-number-001` to `-016` | config | not-secret | `—` | cluster number of KRaft | line 166 |
+| `config-next-build-001` to `-016` | config | not-secret | `—` | number of a site build | line 167 |
+| `config-sso-certificate-pin-001` to `-016` | config | not-secret | `—` | fingerprint of a public certificate | line 168 |
+| `config-cosign-public-001` to `-016` | config | not-secret | `—` | public half of an image signer | line 169 |
+| `config-dataset-revision-001` to `-016` | config | not-secret | `—` | revision of a dataset | line 170 |
+| `config-panel-uid-001` to `-016` | config | not-secret | `—` | number of a dashboard | line 171 |
+| `config-feed-guid-001` to `-016` | config | not-secret | `—` | number of a feed entry | line 172 |
+| `config-cache-scope-001` to `-016` | config | not-secret | `—` | name of a cache entry | line 173 |
+| `config-color-profile-001` to `-016` | config | not-secret | `—` | start of a color profile | line 174 |
+| `config-calendar-uid-001` to `-016` | config | not-secret | `—` | number of a calendar entry | line 175 |
+| `config-route-group-001` to `-016` | config | not-secret | `—` | number of a routing group | line 176 |
+| `config-host-fingerprint-001` to `-016` | config | not-secret | `—` | public fingerprint of a host | line 177 |
+| `config-release-asset-001` to `-016` | config | not-secret | `—` | number of a release file | line 178 |
 
 ### Templates and placeholders
 
 Positive templates put `{secret}` exactly once. Its value is the secret recipe's prefix plus
 random characters of its alphabet, with body length `len`; `high-entropy` recipes also carry
-`ensure` so the token holds a digit, a lowercase letter and an uppercase letter.
+`ensure` so the token holds a digit, a lowercase letter and an uppercase letter. A recipe with `max`
+draws its length from `len` to `max`, and one with `suffix` ends in that text (base64 padding).
+A family of look-alikes puts `{value}` where a secret would be, from a recipe of the same form.
 
 Negative templates and some positive surroundings draw look-alike placeholders from fixed
 alphabets and word lists: `{sha256}`, `{sha1}`, `{short_sha}`, `{uuid}`, `{base64_png}`,
 `{ident_snake}`, `{ident_kebab}` and `{ident_camel}` (with numbered variants such as
 `{sha256_2}` for distinct values), plus the entropy false-positive fillers `{nonce}`, `{etag}`,
 `{request_id}`, `{cache_key}`, `{font_data}`, `{prom_instance}`, `{react_id}`, `{deploy_nonce}`,
-`{minified_value}` and `{publishable_body}`. They make digests, SHAs, UUIDs, PNG data URIs, long
+`{minified_value}` and `{publishable_body}`. `{word}`, `{svc}`, `{user}`, `{num}` and `{clock}` vary the
+text of a family's items. They make digests, SHAs, UUIDs, PNG data URIs, long
 identifiers and benign settings that are not secrets.
 
 Secret recipes name the service's fixed provider prefix where one exists, or a generic value for a
@@ -207,8 +379,8 @@ context detector (`secret-assignment`, `env-secret`, `json-secret`, `yaml-secret
 - One secret per positive keeps labels exact; overlapping, split or multi-secret documents are out
   of scope.
 - Negatives are look-alikes that are not secrets: digests, SHAs, UUIDs, placeholders, benign
-  settings, localhost URLs and paths, long wordy identifiers, base64 data assets, and the ten
-  entropy false-positive slices above (kept flagged on purpose, not a claim that they are clean).
+  settings, localhost URLs and paths, long wordy identifiers, base64 data assets, and the
+  entropy false positives above (kept flagged on purpose, not a claim that they are clean).
 - The manifest is data, not code: changing it changes the corpus, and `check` is only as strong as
   the reviewed generator and manifest in the repository.
 - erk is a best effort, not a guarantee.

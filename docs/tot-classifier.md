@@ -207,9 +207,16 @@ Without a classifier attached, erk does no classification at all:
 
 ## Evaluation on the #23 corpus
 
-Measured 2026-12-26 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
-`python3 scripts/corpus.py generate FILE`: 74 items, 32 secret and 42 not-secret, 10,351 bytes of
-negatives, not committed; ten negatives are entropy false-positive slices from #98.
+Measured 2026-12-27 (shared cloud VM, Intel Xeon @ 2.60 GHz, 4 vCPUs, 15 GiB RAM, Ubuntu 24.04) on
+the corpus materialized at run time: 1,489 items, 352 secret and 1,137 not-secret, 267,134 bytes of
+negatives, not committed. 1,034 generated negatives and all 71 slices of real text are there for the
+entropy detector to flag ([the entropy set](../corpus/README.md#the-entropy-set)).
+
+```sh
+# FILE: the generated items and the slices of real text
+python3 scripts/realtext.py fetch target/heldout --manifest corpus/heldout-sources.json
+{ python3 scripts/corpus.py generate; python3 scripts/corpus.py real target/heldout; } > FILE
+```
 
 ```sh
 # before: no classifier
@@ -225,31 +232,31 @@ ERK_CLASSIFIER_PIN=sha256:6c2de1857e1ef0b584c0cb0dd67fe88d498b127f8f4a04dd1bc682
 operating margin threshold: keep a candidate when `score >= logistic(M)`, i.e.
 `keep_at_or_above = logistic(M)` and `min_suppress_confidence = 0.0` (no confidence floor).
 
-| Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
-| --- | --- | --- | --- | --- | --- | --- |
-| none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| linear, two pins before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
-| linear, two pins before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
-| linear, two pins before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
-| trees, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin before | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin before | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
-| **trees, the pin now** | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold 0.0 | 3 of 3 | 25.0% | 100.0% | 78.0% | 9 |
+| Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives | Of them, real text |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| none | none | 317 of 323 | 22.3% | 98.3% | 23.8% | 1,105 | 71 |
+| trees, the pin now | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 306 of 323 | 22.1% | 95.2% | 23.7% | 1,079 | 57 |
+| trees, the pin now | margin threshold -1.0 | 287 of 323 | 21.7% | 89.8% | 23.4% | 1,034 | 57 |
+| trees, the pin now | margin threshold 0.0 | 255 of 323 | 22.1% | 80.7% | 24.0% | 900 | 56 |
 
-With the trees no secret of the corpus is lost at any of the three policies; the linear model lost some
-at all three. But at the provisional policy the trees suppress none of the ten false positives here
-either, and at margin threshold 0.0 one of them (the trees before: 2). The other 16 detectors stay at 100%.
+**On this set the pinned model does not pay for itself.** At the provisional policy it drops 26 of 1,105
+false positives (2.4%) and 11 of the 317 secrets the detector finds (3.5%), and
+at the two stricter policies, too, it loses a larger share of the secrets than of the false positives. `tot eval` on the
+[exported candidates](evals.md#candidates-for-tot) gives a ROC AUC of 0.54, where 0.5 is chance: 0.54
+against the generated negatives and 0.51 against the real ones. So the default stays no model, and
+the wiring stays opt-in behind a feature build and the environment.
 
-Three entropy secrets and ten false positives are too few to choose a default from: one item is 33
-points of recall. So the default stays no model, and the wiring stays opt-in behind a feature build
-and the environment, until the larger held-out set of #120 says otherwise. On tot's own larger sets
-the trees suppress, at the provisional policy, 32% of the harmless strings erk flags in 52 public
-repositories (the trees before 15%, the linear model 3%) and lose fewer of the secrets planted there than
-the linear model (2 of 1,457, not 22). A known case goes the other way: the short last line of an RSA key file without
-a comment, alone in a diff, is lost 28 times of 30, and never by the linear model (tot's
-`docs/recipes/secret.md` has both). The operating point is left to tot#13.
+That is far from the 0.94 tot reports on [52 repositories it was not trained on](https://github.com/tinkworks/tot/blob/e499ee5b00ba79c4a4d2053f01359bb7ddbeb3fe/docs/recipes/secret.md#on-real-text).
+Two things about this set explain part of it, and how much is not known:
+
+- **The generated negatives are hard on purpose**: random strings that only the text around them
+  makes harmless. Real text has many easier ones, such as names and pieces of code.
+- **There is little real text**: 71 slices of 37 values, most from one repository. #120 asks for at
+  least 500; the public tinkworks repositories do not hold them ([corpus](../corpus/README.md#real-text-negatives)).
+
+The table here before had 3 entropy secrets and 10 false positives, too few to tell the models apart;
+the models pinned before were not measured again. A known case of tot's: the short last line of an RSA
+key file without a comment, alone in a diff, is lost 28 times of 30 (its `docs/recipes/secret.md`). The operating point is left to tot#13.
 
 ## Local-only and safety
 

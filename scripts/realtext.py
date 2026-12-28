@@ -266,7 +266,7 @@ def main():
     get = commands.add_parser("fetch", help="download the pinned text into DIR")
     get.add_argument("dir", type=Path, metavar="DIR")
     get.add_argument("--pin", action="store_true", help="record sizes and SHA-256 in the manifest")
-    get.add_argument("--manifest", type=Path, default=MANIFEST, help=argparse.SUPPRESS)
+    get.add_argument("--manifest", type=Path, default=MANIFEST, help="the pinned sources (default: corpus/realtext.json)")
     args = parser.parse_args()
     try:
         fetch(args.manifest, args.dir, args.pin)

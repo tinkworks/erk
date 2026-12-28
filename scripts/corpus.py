@@ -12,8 +12,15 @@ generator reads no environment, network, or file other than its own manifest.
     scripts/corpus.py size [PATH]       print item and text-byte counts by kind and in total
     scripts/corpus.py tokens           scan every committed file for literal provider-token
                                         shaped values (the static CI check)
+    scripts/corpus.py real DIR [PATH]   cut the real-text negatives pinned in corpus/heldout.jsonl
+                                        out of the text `realtext.py fetch DIR --manifest
+                                        corpus/heldout-sources.json` downloaded
+    scripts/corpus.py split TOT         check that nothing here is in the training data of the tot
+                                        checkout TOT: no source repository, line or value
 """
 
+import ast
+import hashlib
 import json
 import re
 import subprocess
@@ -23,13 +30,21 @@ from pathlib import Path
 SEED = 0x45524B3233  # fixed seed ("ERK23"); changing it changes every generated value
 ROOT = Path(__file__).resolve().parent.parent
 SPEC_PATH = ROOT / "corpus" / "spec.jsonl"
+HELDOUT_PATH = ROOT / "corpus" / "heldout.jsonl"
+HELDOUT_SOURCES_PATH = ROOT / "corpus" / "heldout-sources.json"
 
 KINDS = ("transcript", "diff", "log", "config")
 LABELS = ("secret", "not-secret")
 FIELDS = ("id", "kind", "label", "secret_kind", "secret_start", "secret_end", "text")
 SPEC_FIELDS = ("id", "kind", "label", "secret_kind", "secret", "placement", "template")
+# `count`: how many items the line makes, `<id>-001` and up, each with its own values. `value`: the
+# recipe of a not-secret item's `{value}`, in the form of `secret`.
+SPEC_FIELDS_OPTIONAL = ("count", "value")
+MAX_COUNT = 999
+HELDOUT_FIELDS = ("id", "kind", "source", "document", "start", "end", "sha256")
 SECRET_FIELDS_REQUIRED = ("prefix", "alphabet", "len")
-SECRET_FIELDS_OPTIONAL = ("ensure",)
+# `max`: the length is drawn from `len` to `max`. `suffix`: fixed text after the body (padding).
+SECRET_FIELDS_OPTIONAL = ("ensure", "max", "suffix")
 SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 PLACEHOLDER_RE = re.compile(r"\{([a-z0-9_]+)\}")
 MASK64 = (1 << 64) - 1
@@ -38,7 +53,9 @@ ALPHABETS = {
     "alnum": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
     "alnum-dash": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-",
     "base64": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+    "base58": "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz",
     "hex": "0123456789abcdef",
+    "password": "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!#$%&*?@^~",
     "password": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!%^_+-.",
     "upper-alnum": "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
     "url-safe": "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-",
@@ -47,7 +64,27 @@ GROUPS = {
     "digit": "0123456789",
     "lower": "abcdefghijklmnopqrstuvwxyz",
     "upper": "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "symbol": "!#$%&*?@^~",
 }
+SERVICES = (
+    "atlas",
+    "billing",
+    "catalog",
+    "courier",
+    "dispatch",
+    "ingest",
+    "ledger",
+    "mailer",
+    "notify",
+    "orders",
+    "payout",
+    "reports",
+    "search",
+    "sync",
+    "telemetry",
+    "warehouse",
+)
+PEOPLE = ("ana", "bo", "chen", "dara", "eli", "femi", "gita", "hugo", "ivy", "jon", "kaya", "lars")
 WORDS = (
     "release",
     "pipeline",
@@ -180,6 +217,11 @@ def validate_secret_spec(secret, where):
     length = secret["len"]
     if not isinstance(length, int) or isinstance(length, bool) or not 1 <= length <= 4096:
         raise CorpusError(f"{where}: secret len must be 1..4096")
+    longest = secret.get("max", length)
+    if not isinstance(longest, int) or isinstance(longest, bool) or not length <= longest <= 4096:
+        raise CorpusError(f"{where}: secret max must be len..4096")
+    if not isinstance(secret.get("suffix", ""), str):
+        raise CorpusError(f"{where}: secret suffix must be a string")
     ensure = secret.get("ensure", [])
     if not isinstance(ensure, list) or any(group not in GROUPS for group in ensure):
         raise CorpusError(f"{where}: secret ensure must list known character groups")
@@ -202,9 +244,9 @@ def load_specs(path=SPEC_PATH):
             raise CorpusError(f"{where}: not valid JSON") from None
         if not isinstance(spec, dict):
             raise CorpusError(f"{where}: spec must be a JSON object")
-        if set(spec) != set(SPEC_FIELDS):
-            missing = sorted(set(SPEC_FIELDS) - set(spec))
-            extra = sorted(set(spec) - set(SPEC_FIELDS))
+        missing = sorted(set(SPEC_FIELDS) - set(spec))
+        extra = sorted(set(spec) - set(SPEC_FIELDS) - set(SPEC_FIELDS_OPTIONAL))
+        if missing or extra:
             detail = f"missing {missing[0]!r}" if missing else f"unknown {extra[0]!r}"
             raise CorpusError(f"{where}: spec keys: {detail}")
         item_id = spec["id"]
@@ -229,7 +271,22 @@ def load_specs(path=SPEC_PATH):
         else:
             if spec["secret_kind"] is not None or spec["secret"] is not None:
                 raise CorpusError(f"{where}: not-secret items need null secret_kind and secret")
-        specs.append(spec)
+        if "value" in spec:
+            if spec["label"] == "secret":
+                raise CorpusError(f"{where}: `value` is for not-secret items")
+            validate_secret_spec(spec["value"], where)
+        if "count" not in spec:
+            specs.append(spec)
+            continue
+        count = spec["count"]
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= MAX_COUNT:
+            raise CorpusError(f"{where}: count must be 1..{MAX_COUNT}")
+        for number in range(1, count + 1):
+            variant = f"{item_id}-{number:03}"
+            if variant in seen:
+                raise CorpusError(f"{where}: duplicate id {variant!r}")
+            seen.add(variant)
+            specs.append({**spec, "id": variant})
     specs.sort(key=lambda spec: (KINDS.index(spec["kind"]), spec["id"]))
     return specs
 
@@ -238,19 +295,31 @@ def generate_secret(rng, spec):
     prefix = spec["prefix"]
     chars = ALPHABETS[spec["alphabet"]]
     ensure = spec.get("ensure", [])
+    length = spec["len"]
+    if "max" in spec:
+        length += rng.below(spec["max"] - length + 1)
     for _ in range(256):
-        body = rng.pick(chars, spec["len"])
+        body = rng.pick(chars, length)
+        # erk leaves punctuation at a password's ends out of its finding, as in a sentence.
+        if spec["alphabet"] == "password" and not (body[0].isalnum() and body[-1].isalnum()):
+            continue
         if all(any(ch in GROUPS[group] for ch in body) for group in ensure):
-            return prefix + body
+            return prefix + body + spec.get("suffix", "")
     raise CorpusError("could not generate a secret satisfying its character groups")
 
 
 def make_filler(rng, name):
-    base = name
-    if "_" in name:
-        head, tail = name.rsplit("_", 1)
-        if head in ("sha256", "sha1", "short_sha", "uuid", "base64_png", "ident_snake", "ident_kebab", "ident_camel") and tail.isdigit():
-            base = head
+    base = re.sub(r"_[0-9]+$", "", name)
+    if base == "word":
+        return WORDS[rng.below(len(WORDS))]
+    if base == "svc":
+        return SERVICES[rng.below(len(SERVICES))]
+    if base == "user":
+        return PEOPLE[rng.below(len(PEOPLE))]
+    if base == "num":
+        return str(1 + rng.below(9999))
+    if base == "clock":
+        return f"{rng.below(24):02}:{rng.below(60):02}:{rng.below(60):02}"
     if base == "sha256":
         return rng.pick(ALPHABETS["hex"], 64)
     if base == "sha1":
@@ -299,6 +368,8 @@ def render_item(spec):
     if spec["label"] == "secret":
         secret_value = generate_secret(rng, spec["secret"])
     cache = {}
+    if "value" in spec:
+        cache["value"] = generate_secret(rng, spec["value"])
     parts = []
     pos = 0
     start = None
@@ -449,6 +520,8 @@ def committed_file_paths():
     except (OSError, subprocess.CalledProcessError):
         pass
     explicit = (
+        "corpus/heldout-sources.json",
+        "corpus/heldout.jsonl",
         "corpus/spec.jsonl",
         "corpus/README.md",
         "scripts/corpus.py",
@@ -574,6 +647,7 @@ def command_check(args):
     expected_bytes = serialize_items(generated)
     if args:
         validate_materialized(args[0], expected_bytes, generated)
+    load_heldout()
     items = [item for item, _ in generated]
     secret_count = sum(1 for item in items if item["label"] == "secret")
     not_count = len(items) - secret_count
@@ -607,9 +681,132 @@ def command_size(args):
     return 0
 
 
+def load_heldout():
+    """The pinned real-text negatives: where each is, and its SHA-256. The text is never committed."""
+    sources = {}
+    for source in json.loads(HELDOUT_SOURCES_PATH.read_text(encoding="utf-8"))["sources"]:
+        sources[source["id"]] = source
+    rows = []
+    for line_no, line in enumerate(HELDOUT_PATH.read_text(encoding="utf-8").splitlines(), 1):
+        where = f"{HELDOUT_PATH.name}:{line_no}"
+        row = json.loads(line)
+        if set(row) != set(HELDOUT_FIELDS):
+            raise CorpusError(f"{where}: fields must be {', '.join(HELDOUT_FIELDS)}")
+        if not SLUG_RE.match(row["id"]) or row["kind"] not in KINDS or row["source"] not in sources:
+            raise CorpusError(f"{where}: bad id, kind or source")
+        rows.append(row)
+    if len({row["id"] for row in rows}) != len(rows):
+        raise CorpusError(f"{HELDOUT_PATH.name}: an id is used twice")
+    return sources, rows
+
+
+def command_real(args):
+    if not 1 <= len(args) <= 2:
+        raise CorpusError("usage: corpus.py real DIR [PATH]")
+    base = Path(args[0])
+    sources, rows = load_heldout()
+    try:
+        fetched = json.loads((base / "sources.json").read_text(encoding="utf-8")).get("sources", [])
+    except OSError as error:
+        raise CorpusError(f"{base}: {error.strerror or error} (fill it with scripts/realtext.py fetch)") from None
+    files = {(s["id"], d["name"]): d["file"] for s in fetched for d in s["documents"]}
+    lines = []
+    for row in rows:
+        file = files.get((row["source"], row["document"]))
+        if file is None:
+            raise CorpusError(f"{row['id']}: its document is not in {base}")
+        data = (base / file).read_bytes()[row["start"] : row["end"]]
+        if hashlib.sha256(data).hexdigest() != row["sha256"]:
+            raise CorpusError(f"{row['id']}: not the pinned text")
+        item = dict.fromkeys(FIELDS)
+        item |= {"id": row["id"], "kind": row["kind"], "label": "not-secret"}
+        source = sources[row["source"]]
+        # `text` stays last, as in the generated items.
+        text = data.decode("utf-8")
+        del item["text"]
+        item |= {"repo": source["repo"], "commit": row["document"], "text": text}
+        lines.append(json.dumps(item, ensure_ascii=True, separators=(",", ":")) + "\n")
+    out = "".join(lines).encode("ascii")
+    if len(args) == 2:
+        Path(args[1]).write_bytes(out)
+    else:
+        sys.stdout.buffer.write(out)
+    return 0
+
+
+# The Python files that write tot's training data, and its committed training examples.
+TOT_GENERATORS = ("gen_secret_real_text.py", "gen_secret_train.py", "gen_secret_vs_not.py")
+TOT_SOURCES = "datasets/secret-real-text/sources.tsv"
+TOT_EXAMPLES = "datasets/secret-vs-not/examples.jsonl"
+# Text before a value that is too short to be anyone's template: `id: `, `= "`.
+SHORT_LEAD = 8
+
+
+def lead_of(line):
+    """The text before a value on its line, without indent, diff marker or JSON escapes."""
+    return re.sub(r"\\.", " ", line).lstrip(" +-\t").rstrip()
+
+
+def tot_leads(tot):
+    """What stands before the value in each line tot trains on: from its examples and from every
+    string in its generators, read as syntax and never run."""
+    leads = set()
+    for line in (tot / TOT_EXAMPLES).read_text(encoding="utf-8").split("\n"):
+        if line:
+            leads.add(lead_of(json.loads(line).get("meta", {}).get("prefix", "")))
+    for name in TOT_GENERATORS:
+        tree = ast.parse((tot / "tools" / "datasets" / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                leads.update(lead_of(line.split("{v}")[0]) for line in node.value.splitlines())
+    return {lead for lead in leads if len(lead) >= SHORT_LEAD}
+
+
+def command_split(args):
+    if len(args) != 1:
+        raise CorpusError("usage: corpus.py split TOT")
+    tot = Path(args[0])
+    problems = []
+    try:
+        rows = [line.split("\t") for line in (tot / TOT_SOURCES).read_text(encoding="utf-8").splitlines() if line and line[0] != "#"]
+        values = {json.loads(line)["input"] for line in (tot / TOT_EXAMPLES).read_text(encoding="utf-8").split("\n") if line}
+        leads = tot_leads(tot)
+    except OSError as error:
+        raise CorpusError(f"{error.filename}: {error.strerror} (is TOT a checkout of tinkworks/tot?)") from None
+    # GitHub's names ignore case.
+    trained = {row[0].lower() for row in rows if row[3] == "read"}
+    if not trained or not values or not leads:
+        raise CorpusError(f"{tot}: found no training sources, values or lines to compare with")
+    sources, _ = load_heldout()
+    repos = sorted({source["repo"] for source in sources.values()})
+    problems += [f"{repo}: tot trains on it" for repo in repos if repo.lower() in trained]
+    families = set()
+    for spec in (json.loads(line) for line in SPEC_PATH.read_text(encoding="utf-8").splitlines() if line.strip()):
+        marker = "{secret}" if spec["label"] == "secret" else "{value}"
+        if spec["secret_kind"] not in (None, "high-entropy") or marker not in spec["template"]:
+            continue
+        families.add(spec["id"])
+        # A line of a JSON string inside a transcript ends at an escaped newline.
+        line = re.split(r"\n|\\n", spec["template"].split(marker)[0])[-1]
+        if lead_of(line) in leads:
+            problems.append(f"{spec['id']}: its line starts as one of tot's training lines")
+    for item, expected in generate_corpus():
+        if item["label"] == "secret" and expected.decode("ascii") in values:
+            problems.append(f"{item['id']}: its secret is a training value")
+        elif any(value in item["text"] for value in values if len(value) >= 16):
+            problems.append(f"{item['id']}: its text holds a training value")
+    if problems:
+        raise CorpusError("shared with tot's training data: " + "; ".join(problems))
+    print(
+        f"corpus: split ok ({len(repos)} repositories against {len(trained)}, {len(families)} families against "
+        f"{len(leads)} lines, and {len(values)} values)"
+    )
+    return 0
+
+
 def main(argv):
     if len(argv) < 2 or argv[1] in ("-h", "--help"):
-        print("usage: corpus.py generate [PATH] | check [PATH] | size [PATH] | tokens")
+        print("usage: corpus.py generate [PATH] | check [PATH] | size [PATH] | tokens | real DIR [PATH] | split TOT")
         return 0 if len(argv) >= 2 else 2
     command = argv[1]
     args = argv[2:]
@@ -622,6 +819,10 @@ def main(argv):
             return command_size(args)
         if command == "tokens":
             return command_tokens(args)
+        if command == "real":
+            return command_real(args)
+        if command == "split":
+            return command_split(args)
         raise CorpusError(f"unknown command {command!r}")
     except CorpusError as error:
         print(f"corpus: {error}", file=sys.stderr)

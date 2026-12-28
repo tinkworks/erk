@@ -152,8 +152,10 @@ dependencies = [
  "erk-scan",
  "erk-testkit",
  "erk-tot",
+ "ring",
  "serde",
  "serde_json",
+ "tot-core",
 ]
 
 [[package]]

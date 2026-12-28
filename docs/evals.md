@@ -115,32 +115,48 @@ eval compares the other sources. To replace it, put a newer run in the manifest,
 
 ### #23 corpus with the tot classifier
 
-Measured 2026-12-26 (Apple M3 Max, 128 GB, macOS 26.6.2) on the corpus materialized at run time with
-`python3 scripts/corpus.py generate FILE`: 74 items, 32 secret and 42 not-secret, 10,351 bytes of
-negatives, not committed; ten negatives are entropy false-positive slices from #98.
+Measured 2026-12-27 (shared cloud VM, Intel Xeon @ 2.60 GHz, 4 vCPUs, 15 GiB RAM, Ubuntu 24.04) on
+the corpus materialized at run time: 1,489 items, 352 secret and 1,137 not-secret, 267,134 bytes of
+negatives, not committed. 1,034 generated negatives and all 71 slices of real text are there for the
+entropy detector to flag ([the entropy set](../corpus/README.md#the-entropy-set)).
 The commands, the policies and what follows from the numbers are in
 [tot-classifier.md](tot-classifier.md#evaluation-on-the-23-corpus).
 
-| Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives |
-| --- | --- | --- | --- | --- | --- | --- |
-| none | none | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| linear, two pins before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 2 of 3 | 16.7% | 96.9% | 75.6% | 10 |
-| linear, two pins before | margin threshold -1.0 | 1 of 3 | 9.1% | 93.8% | 75.0% | 10 |
-| linear, two pins before | margin threshold 0.0 | 0 of 3 | 0.0% | 90.6% | 76.3% | 9 |
-| trees, the pin before | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin before | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin before | margin threshold 0.0 | 3 of 3 | 27.3% | 100.0% | 80.0% | 8 |
-| **trees, the pin now** | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold -1.0 | 3 of 3 | 23.1% | 100.0% | 76.2% | 10 |
-| trees, the pin now | margin threshold 0.0 | 3 of 3 | 25.0% | 100.0% | 78.0% | 9 |
+| Model | Policy | Entropy secrets kept | Entropy precision | Overall recall | Overall precision | Entropy findings on negatives | Of them, real text |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| none | none | 317 of 323 | 22.3% | 98.3% | 23.8% | 1,105 | 71 |
+| trees, the pin now | `DecisionPolicy::DEFAULT` (0.10 / 0.75) | 306 of 323 | 22.1% | 95.2% | 23.7% | 1,079 | 57 |
+| trees, the pin now | margin threshold -1.0 | 287 of 323 | 21.7% | 89.8% | 23.4% | 1,034 | 57 |
+| trees, the pin now | margin threshold 0.0 | 255 of 323 | 22.1% | 80.7% | 24.0% | 900 | 56 |
 
-The model's cost, measured the same day with a release build (`cargo build --release -p erk
---features tot-classifier`): `erk scan` of the corpus texts repeated 100 times (1,910,400 bytes, 13
-entropy candidates in each 19 KB), median of 9 runs taken in turn on a busy machine, took 44 ms
-without a model, 55 ms with the linear one, 72 ms with the trees pinned before and 70 ms with the pinned trees. Loading the trees is about 5 ms
-of that, once per process, and a candidate about 16 µs. That is over the 10% budget of
-[tot-classifier.md](tot-classifier.md#performance-budget) on this text, which has far more candidates
-than [real text](#real-text): 10 findings in 52.7 MB there.
+The model's cost, measured 2026-12-26 on an Apple M3 Max (128 GB, macOS 26.6.2) with a release build
+(`cargo build --release -p erk --features tot-classifier`): `erk scan` of the texts of the corpus as
+it was then (74 items) repeated 100 times (1,910,400 bytes, 13 entropy candidates in each 19 KB),
+median of 9 runs taken in turn on a busy machine, took 44 ms without a model, 55 ms with the linear
+one, 72 ms with the trees pinned before and 70 ms with the pinned trees. Loading the trees is about
+5 ms of that, once per process, and a candidate about 16 µs. That is over the 10% budget of
+[tot-classifier.md](tot-classifier.md#performance-budget) on this text, which has far more
+candidates than [real text](#real-text): 10 findings in 52.7 MB there.
+
+### Candidates for tot
+
+`erk-eval candidates` writes every string the entropy detector flags in the #23 corpus, with the
+context erk hands a classifier and its label, as a [tot dataset](https://github.com/tinkworks/tot/blob/main/docs/datasets.md)
+(`manifest.json` and `examples.jsonl`):
+
+```sh
+cargo run -p erk-eval -- candidates --corpus FILE --out DIR   # DIR: new or empty
+tot eval MODEL DIR --positive secret --allow-real             # --allow-real: when FILE has real text
+```
+
+- **Label**: `secret` when the string overlaps the secret of its item, else `not_secret`.
+- **A string another detector also takes is not in it**: no classifier decides about that one.
+- **`meta.source` is the family**, `meta.doc_kind` the kind of document, and `meta.repo` is there for
+  real text only. `--slice doc_kind` splits tot's report by kind.
+- **With real text in FILE**, the dataset is marked `synthetic: false`, and DIR must be outside every
+  repository: tot reads such a dataset from nowhere else.
+
+On the corpus of the table above it writes 1,422 candidates: 317 secret and 1,105 not.
 
 A spec line is JSON: `kind` (the detector's kind name), `prefix`, `alphabet` (`alnum`, `hex`,
 `upper-alnum`, `url-safe`), `len` (random characters after the prefix), `count`, and `context`

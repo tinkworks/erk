@@ -9,6 +9,7 @@
 //! use this module and its baseline stays unchanged.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -26,7 +27,7 @@ pub struct Corpus {
 }
 
 #[derive(Deserialize)]
-struct Item {
+struct RawItem {
     id: String,
     kind: String,
     label: String,
@@ -34,26 +35,48 @@ struct Item {
     secret_start: Option<usize>,
     secret_end: Option<usize>,
     text: String,
+    repo: Option<String>,
+    commit: Option<String>,
 }
 
-/// Parses materialized `items.jsonl` bytes/text into [`Corpus`].
+/// One checked line of a materialized corpus.
+#[derive(Clone, Debug)]
+pub struct Item {
+    pub id: String,
+    /// `transcript`, `diff`, `log` or `config`.
+    pub kind: String,
+    pub text: Vec<u8>,
+    /// The secret's detector kind and byte range; `None` for a not-secret item.
+    pub secret: Option<(String, Range<usize>)>,
+    /// The repository and commit of a slice of real text; `None` for a generated item.
+    pub real: Option<(String, String)>,
+}
+
+/// Parses materialized `items.jsonl` text, one [`Item`] a line.
 ///
 /// Malformed JSON, unknown labels or missing or out-of-range secret fields fail with a message
 /// naming only the line and reason, never the document text.
-pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
-    let mut positives = Vec::new();
-    let mut negatives = Vec::new();
+pub fn parse_items(text: &str) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
         }
         let line_no = index.saturating_add(1);
-        let item: Item = serde_json::from_str(line).map_err(|err| format!("corpus line {line_no}: {err}"))?;
+        let item: RawItem = serde_json::from_str(line).map_err(|err| format!("corpus line {line_no}: {err}"))?;
         if !matches!(item.kind.as_str(), "transcript" | "diff" | "log" | "config") {
             return Err(format!("corpus line {line_no}: unknown item kind"));
         }
-        let bytes = item.text.into_bytes();
-        match item.label.as_str() {
+        if item.id.is_empty() {
+            return Err(format!("corpus line {line_no}: item id is empty"));
+        }
+        let real = match (item.repo, item.commit) {
+            (Some(repo), Some(commit)) => Some((repo, commit)),
+            (None, None) => None,
+            _ => return Err(format!("corpus line {line_no}: repo and commit go together")),
+        };
+        let text = item.text.into_bytes();
+        let secret = match item.label.as_str() {
             "secret" => {
                 let kind = item.secret_kind.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_kind"))?;
                 if kind.is_empty() {
@@ -61,21 +84,32 @@ pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
                 }
                 let start = item.secret_start.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_start"))?;
                 let end = item.secret_end.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_end"))?;
-                if start >= end || end > bytes.len() {
+                if start >= end || end > text.len() {
                     return Err(format!("corpus line {line_no}: secret range is out of bounds"));
                 }
-                positives.push(Positive { kind, text: bytes, secret: start..end });
+                Some((kind, start..end))
             }
             "not-secret" => {
                 if item.secret_kind.is_some() || item.secret_start.is_some() || item.secret_end.is_some() {
                     return Err(format!("corpus line {line_no}: not-secret item has secret fields"));
                 }
-                if item.id.is_empty() {
-                    return Err(format!("corpus line {line_no}: item id is empty"));
-                }
-                negatives.push((PathBuf::from(item.id), bytes));
+                None
             }
             _ => return Err(format!("corpus line {line_no}: unknown label")),
+        };
+        items.push(Item { id: item.id, kind: item.kind, text, secret, real });
+    }
+    Ok(items)
+}
+
+/// Parses materialized `items.jsonl` text into [`Corpus`], with the errors of [`parse_items`].
+pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    for item in parse_items(text)? {
+        match item.secret {
+            Some((kind, secret)) => positives.push(Positive { kind, text: item.text, secret }),
+            None => negatives.push((PathBuf::from(item.id), item.text)),
         }
     }
     Ok(Corpus { positives, negatives })

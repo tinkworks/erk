@@ -2331,16 +2331,25 @@ const ENTROPY_FP_SLICES: &[&str] = &[
     "transcript-publishable-key-snippet",
 ];
 
+/// Whether a corpus item is one of a family's variants (`log-nanoid-007`), made for tot's classifier.
+#[cfg(unix)]
+fn is_corpus_variant(id: &str) -> bool {
+    id.rsplit_once('-').is_some_and(|(_, n)| n.len() == 3 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Negatives are clean except the documented entropy false-positive slices, whose whole point is
 /// to let the tot classifier's false-positive cut be measured (#98, #28). Each listed id must
-/// still produce at least one high-entropy finding; any other negative must produce none.
+/// still produce at least one high-entropy finding, each variant of a family (#120) exactly one;
+/// any other negative must produce none.
 #[cfg(unix)]
 fn check_negative_findings(negatives: &[(String, Vec<u8>)]) {
     let mut flagged = Vec::new();
     for (id, body) in negatives {
         let scan = erk_scan::Scanner::default().scan(body).unwrap_or_else(|e| panic!("{id}: {e}"));
         let kinds: Vec<&str> = scan.report.findings().iter().map(|f| f.kind().name()).collect();
-        if ENTROPY_FP_SLICES.contains(&id.as_str()) {
+        if is_corpus_variant(id) {
+            assert_eq!(kinds, ["high-entropy"], "{id} is there to be flagged, once, by the entropy detector");
+        } else if ENTROPY_FP_SLICES.contains(&id.as_str()) {
             assert!(kinds.contains(&"high-entropy"), "{id} should stay an entropy false positive: {kinds:?}");
             assert!(kinds.iter().all(|k| *k == "high-entropy"), "{id} should only be an entropy hit: {kinds:?}");
             flagged.push(id.as_str());
@@ -2380,7 +2389,9 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     let mut secret_kinds = std::collections::BTreeMap::<String, usize>::new();
     let mut scans = String::new();
     let mut negatives: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut variants_found = 0usize;
     let mut secret_total = 0usize;
+    let mut fixed_secrets = 0usize;
     let mut total_not = 0usize;
     let mut total_bytes = 0usize;
     for line in text.lines() {
@@ -2393,8 +2404,11 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
         if label == "secret" {
             entry.0 += 1;
             secret_total += 1;
-            let secret_kind = corpus_meta_str(meta, "secret_kind").expect("secret_kind");
-            *secret_kinds.entry(secret_kind.to_owned()).or_insert(0) += 1;
+            if !is_corpus_variant(corpus_meta_str(meta, "id").expect("id")) {
+                let secret_kind = corpus_meta_str(meta, "secret_kind").expect("secret_kind");
+                *secret_kinds.entry(secret_kind.to_owned()).or_insert(0) += 1;
+                fixed_secrets += 1;
+            }
         } else {
             assert_eq!(label, "not-secret");
             entry.1 += 1;
@@ -2402,11 +2416,16 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
         }
         entry.2 += body.len();
         total_bytes += body.len();
-        if label == "secret" {
+        let id = corpus_meta_str(meta, "id").expect("id").to_owned();
+        if label == "secret" && is_corpus_variant(&id) {
+            let scan = erk_scan::Scanner::default().scan(&body).unwrap_or_else(|e| panic!("{id}: {e}"));
+            let kinds: Vec<&str> = scan.report.findings().iter().map(|f| f.kind().name()).collect();
+            assert!(kinds.is_empty() || kinds == ["high-entropy"], "{id}: only the entropy detector may flag it: {kinds:?}");
+            variants_found += kinds.len();
+        } else if label == "secret" {
             scans.push_str(&String::from_utf8(body).expect("corpus text is UTF-8"));
             scans.push_str("\n\n");
         } else {
-            let id = corpus_meta_str(meta, "id").expect("id").to_owned();
             negatives.push((id, body));
         }
     }
@@ -2425,13 +2444,17 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     let (code, out, err) = run_erk(&["scan", "--json", texts.to_str().expect("utf-8 path")], b"");
     assert_eq!(code, Some(1), "scan decoded positives: {}", String::from_utf8_lossy(&err));
     let json = String::from_utf8_lossy(&out).into_owned();
-    assert!(json.contains(&format!("\"count\":{secret_total}")), "scan count: {json}");
-    assert_eq!(json.matches("\"kind\":\"").count(), secret_total, "one finding per positive: {json}");
+    assert!(json.contains(&format!("\"count\":{fixed_secrets}")), "scan count: {json}");
+    assert_eq!(json.matches("\"kind\":\"").count(), fixed_secrets, "one finding per positive: {json}");
     for (kind, want) in &secret_kinds {
         let got = json.matches(&format!("\"kind\":\"{kind}\"")).count();
         assert_eq!(got, *want, "{kind} findings in {json}");
     }
 
+    // The detector misses a few random tokens; the rest are what a classifier is measured on (#120).
+    assert!(variants_found >= 300, "{variants_found} entropy secrets flagged");
+    let flagged_negatives = negatives.iter().filter(|(id, _)| is_corpus_variant(id)).count() + ENTROPY_FP_SLICES.len();
+    assert!(flagged_negatives >= 1000, "{flagged_negatives} negatives the entropy detector flags");
     check_negative_findings(&negatives);
 
     let corrupted = dir.join("corrupted.jsonl");
@@ -2444,6 +2467,71 @@ fn corpus_generates_checks_sizes_and_scans_as_expected() {
     let (code, _, err) = corpus_py(&["check", corrupted.to_str().expect("utf-8 path")]);
     assert!(matches!(code, Some(c) if c != 0), "a one-byte change must fail check: {err}");
     assert!(err.contains("differs from the regenerated corpus"), "{err}");
+}
+
+/// `corpus.py split` fails on a repository, a line or a value that tot trains on (#120). A stand-in
+/// for tot's checkout, so the test needs no network.
+#[test]
+#[cfg(unix)]
+fn corpus_split_names_what_tot_trains_on() {
+    let dir = scratch("corpus-split");
+    let tot = dir.join("tot");
+    let real_text = tot.join("datasets/secret-real-text");
+    let examples = tot.join("datasets/secret-vs-not");
+    let tools = tot.join("tools/datasets");
+    for folder in [&real_text, &examples, &tools] {
+        std::fs::create_dir_all(folder).expect("mkdir");
+    }
+    let write = |sources: &str, value: &str, line: &str| {
+        std::fs::write(real_text.join("sources.tsv"), format!("# list\n{sources}")).expect("sources");
+        let example = format!("{{\"id\":\"a\",\"input\":\"{value}\",\"meta\":{{\"prefix\":\"some other line \"}}}}\n");
+        std::fs::write(examples.join("examples.jsonl"), example).expect("examples");
+        for name in ["gen_secret_real_text.py", "gen_secret_train.py", "gen_secret_vs_not.py"] {
+            std::fs::write(tools.join(name), format!("LINES = ['{line}']\n")).expect("generator");
+        }
+    };
+    let split = || corpus_py(&["split", tot.to_str().expect("utf-8 path")]);
+    let others = "elsewhere/x\tc\tMIT\tread\ntinkworks/mek\tc\t-\terk\n";
+
+    write(others, "a value of no item", "nothing like it: {v}");
+    let (code, out, err) = split();
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.starts_with("corpus: split ok (31 repositories against 1"), "{out}");
+
+    write("tinkworks/Mek\tc\tMIT\tread\n", "a value of no item", "nothing like it: {v}");
+    let (code, _, err) = split();
+    assert_eq!((code, err.contains("tinkworks/mek: tot trains on it")), (Some(1), true), "{err}");
+
+    write(others, "a value of no item", "    -setcookie {v}");
+    let (code, _, err) = split();
+    assert_eq!((code, err.contains("config-erlang-cookie: its line starts as")), (Some(1), true), "{err}");
+
+    write(others, "location /", "nothing like it: {v}");
+    assert_eq!(split().0, Some(0), "a short value is in any text");
+    write(others, "INFO supervisor starting", "nothing like it: {v}");
+    let (code, _, err) = split();
+    assert_eq!((code, err.contains("log-argv-dump-001: its text holds a training value")), (Some(1), true), "{err}");
+}
+
+/// `corpus.py real` cuts a pinned slice only out of the pinned text.
+#[test]
+#[cfg(unix)]
+fn corpus_real_refuses_text_that_is_not_pinned() {
+    let dir = scratch("corpus-real");
+    let fetched = dir.join("fetched");
+    let path = fetched.to_str().expect("utf-8 path").to_owned();
+    let (code, out, err) = corpus_py(&["real", &path]);
+    assert_eq!((code, out.as_str(), err.contains("realtext.py fetch")), (Some(1), "", true), "{err}");
+
+    let pins = std::fs::read_to_string(repo_root().join("corpus/heldout.jsonl")).expect("pins");
+    let first = pins.lines().next().expect("a pin");
+    let (source, document) = (corpus_meta_str(first, "source").expect("source"), corpus_meta_str(first, "document").expect("document"));
+    std::fs::create_dir_all(&fetched).expect("mkdir");
+    std::fs::write(fetched.join("0.txt"), "x".repeat(20_000)).expect("text");
+    let sources = format!("{{\"sources\":[{{\"id\":\"{source}\",\"documents\":[{{\"file\":\"0.txt\",\"name\":\"{document}\"}}]}}]}}");
+    std::fs::write(fetched.join("sources.json"), sources).expect("sources");
+    let (code, out, err) = corpus_py(&["real", &path]);
+    assert_eq!((code, out.as_str(), err.contains("real-diff-001: not the pinned text")), (Some(1), "", true), "{err}");
 }
 
 /// How erk answers a finding for each event, from the Claude Code hooks reference (fetched
