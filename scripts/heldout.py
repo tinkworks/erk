@@ -384,6 +384,8 @@ def summary(items):
 def check_attribution(pins, sources):
     """Each repository the set has a slice of is credited, at the commit and license it is listed with."""
     credited = re.findall(r"(?m)^\| \[([^\]]+)\]\(https://github\.com/([^)]+)\) \| ([^:]+):", ATTRIBUTION.read_text(encoding="utf-8"))
+    if ADDRESS.search(re.sub(r"\]\([^)]*\)", "", ATTRIBUTION.read_text(encoding="utf-8").split("| --- |", 1)[1])):
+        raise Problem(f"{ATTRIBUTION.name}: holds an e-mail address")
     used = {p["repo"] for p in pins}
     expected = [(r, f"{r}/tree/{s['commit']}", s["license"]) for r, s in sources.items() if r in used]
     if credited != expected:
@@ -455,8 +457,8 @@ def command_disjoint(args):
             if line and not line.startswith("#"):
                 fields = line.split("\t")
                 listed.setdefault(fields[0], set()).add(fields[3])
-    pins, specs = load_pins(), load_specs()
-    ours = {p["repo"].lower() for p in pins}
+    specs = load_specs()
+    ours = {repo.lower() for repo in load_sources()}
     read = sorted(ours & {repo.lower() for repo, uses in listed.items() if uses != {"erk"}})
     if read:
         raise Problem(f"tot has read {', '.join(read)}")
@@ -591,9 +593,9 @@ def look(repo, source, answer):
             slices_of(data, {"repo": repo, "commit": at, "source": source_kind, "kind": doc_kind(source_kind, path), "path": path}, people, rows, dropped)
     files, lines = copyright_of(git_dir, commit)
     out = {"key": key, "rows": rows, "dropped": dropped, "licenses": files, "copyright": lines}
-    part = kept.with_suffix(".part")  # a run that stops here leaves no half-written answer to go on from
+    part = kept.with_suffix(".part")
     part.write_text(json.dumps(out), encoding="utf-8")
-    part.replace(kept)
+    part.replace(kept)  # so a run that is stopped leaves no half a file
     return out
 
 
@@ -645,48 +647,59 @@ BUNDLED = re.compile(
     r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|libs|node_modules|pods"
     r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.min\.(js|css)(\.map)?$"
 )
-ELSEWHERE = re.compile(
-    rb"(?i)\b((BSD|[AL]?GPL|MPL|EPL|CDDL)([- ]?v?\d[\d.]*)?|ISC license|zlib license|public domain|boost software license)\b|general public license"
-    rb"|mozilla public|redistribution and use in source|creative commons|all rights reserved"
-    rb"|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0))"
+OTHER_LICENSE = re.compile(
+    rb"\b((BSD|[AL]?GPL|MPL|EPL|CDDL|FSL|BUSL|SSPL)([- ]?v?\d[\d.]*)?|CC[ -]BY|CC0)\b|(?i:general public license|mozilla public|eclipse public"
+    rb"|business source license|functional source license|server side public|elastic license|commons clause"
+    rb"|redistribution and use in source|creative commons|ISC license|zlib license|boost software license)"
 )
+OTHER_HEADER = re.compile(rb"(?i:all rights reserved|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
+LICENSE_FILE = re.compile(r"(?i)(un)?(licen[sc]e|copying|notice)")
+MIT_GRANT = b"permission is hereby granted, free of charge, to any person obtaining a copy"
 
 
 def others_code(git_dir, commit, path):
-    """The file is in a folder that usually holds bundled code, or its first lines name another license. One
-    that the commit deletes is read as it was before, since the diff holds its text."""
+    """The file is in a folder that usually holds bundled code, or its first lines name another license.
+    For a file the commit deleted, those are its last version's."""
     if BUNDLED.search(path):
         return True
     for at in (commit, f"{commit}^"):
         done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{at}:{path}"], env=clean_env(), capture_output=True, check=False)
         if done.returncode == 0:
-            return ELSEWHERE.search(done.stdout[:4096]) is not None
-    return False
-
-
-# These name Apache-2.0 or MIT as the license a version gets later, or limit it.
-NOT_YET_OPEN = re.compile(rb"functional source license|business source license|commons clause")
-
-
-def permissive(text):
-    """A license file's text is that of MIT or Apache-2.0, and not of a license that only mentions one."""
-    text = b" ".join(text.split()).lower()
-    apache = b"apache license" in text and b"version 2.0" in text
-    mit = b"permission is hereby granted, free of charge, to any person obtaining a copy" in text
-    return (apache or mit) and not NOT_YET_OPEN.search(text)
+            head = done.stdout[:4096]
+            return bool(OTHER_LICENSE.search(head) or OTHER_HEADER.search(head))
+    raise Problem(f"{git_dir.name}: neither {commit} nor its parent has a file it changed")
 
 
 def licensed(git_dir, commit, texts):
-    """The commit has an MIT or Apache-2.0 license file at its root. `texts` keeps the answer per file."""
+    """The commit's license files at the root are MIT or Apache-2.0 and name no other license, not even
+    for a part of the project. `texts` keeps the answer per file."""
+    answers = set()
     for line in git(git_dir, "ls-tree", commit).decode(errors="replace").splitlines():
         meta, name = line.split("\t", 1)
         mode, kind, blob = meta.split(" ")
-        if kind == "blob" and mode != "120000" and re.match(r"(?i)(un)?(licen[sc]e|copying)", name):
+        if mode != "120000" and LICENSE_FILE.match(name):
+            if kind != "blob":
+                return False  # a folder of licenses: which one holds is not for a rule to say
             if blob not in texts:
-                texts[blob] = permissive(git(git_dir, "cat-file", "blob", blob))
-            if texts[blob]:
-                return True
-    return False
+                texts[blob] = license_of(git(git_dir, "cat-file", "blob", blob))
+            answers.add(texts[blob])
+    return "yes" in answers and "no" not in answers
+
+
+def license_of(data):
+    """`yes` for an MIT or Apache-2.0 text, `no` for one that names another license, else `unsaid`."""
+    text = b" ".join(data.split())
+    if OTHER_LICENSE.search(text):
+        return "no"
+    text = text.lower()
+    apache = b"apache license" in text and b"version 2.0" in text
+    return "yes" if apache or MIT_GRANT in text else "unsaid"
+
+
+STATED = re.compile(r"(?i)(portions )?\bcopyright\b.*(\b(19|20)\d\d|\(c\)|©).*|^\W*copyright:?\s+(by\s+)?\[?[A-Z].*")
+NOT_STATED = re.compile(r"(?i)yyyy|name of|copyright (and|holders?|notices?|owners?|laws?|licen[sc]es?|statements?|interest|act)\b|badge|\bto your modif")
+ADDRESS = re.compile(r"(?i)\S+@\S+|\S+\s*[\[(<]?\s*\b(at|dot)\b\s*[\])>]?\s*\S+\s*[\[(<]?\s*\bdot\b\s*[\])>]?\s*\w+")
+MOST_LINES = 8
 
 
 def copyright_of(git_dir, commit):
@@ -699,14 +712,15 @@ def copyright_of(git_dir, commit):
             if git(git_dir, "cat-file", "-t", f"{commit}:{name}").strip() != b"blob":
                 continue
             for line in git(git_dir, "cat-file", "blob", f"{commit}:{name}").decode(errors="replace").splitlines():
-                stated = re.search(r"(?i)(portions )?\bcopyright\b(?=.*(\b(19|20)\d\d|\(c\)|©)).*", line)
-                if stated and "yyyy" not in stated[0] and "name of" not in stated[0].lower():
+                stated = STATED.search(line)
+                if stated and not NOT_STATED.search(stated[0]):
                     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", stated[0])
-                    text = re.sub(r"\s*[<(][^>)]*(@|://| at )[^>)]*[>)]|\S+@\S+|https?://\S+|<[^>]*>", "", text)
-                    text = re.sub(r"[|`*\[\]]", "", text).strip(" ,-/#")[:160]
+                    text = re.sub(r"\s*[<(\[][^>)\]]*(@|://| at )[^>)\]]*[>)\]]|https?://\S+|<[^>]*>", "", text)
+                    text = re.sub(r"[|`*\[\]]", "", ADDRESS.sub("", text)).strip(" ,-/#")[:160]
                     lines.setdefault(re.sub(r"(?i)\(c\) ?|\W+$", "", text).lower(), text)
         if lines:
-            return files, list(lines.values())[:8]
+            more = [f"and {len(lines) - MOST_LINES} more in its files"] if len(lines) > MOST_LINES else []
+            return files, list(lines.values())[:MOST_LINES] + more
     return files, []
 
 

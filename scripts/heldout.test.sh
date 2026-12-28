@@ -56,9 +56,9 @@ class Filters(unittest.TestCase):
 
     def test_a_license_named_with_its_version_is_another_license(self):
         for name in ("GPL", "GPLv3", "GPL-3.0", "LGPLv2.1", "AGPLv3+", "MPLv2", "MPL 2.0", "GPLv2-or-later", "BSD"):
-            self.assertTrue(heldout.ELSEWHERE.search(f"under the {name} license".encode()), name)
+            self.assertTrue(heldout.OTHER_LICENSE.search(f"under the {name} license".encode()), name)
         for name in ("MIT", "Apache-2.0", "GPLvendor", "SPDX-License-Identifier: MIT"):
-            self.assertFalse(heldout.ELSEWHERE.search(name.encode()), name)
+            self.assertFalse(heldout.OTHER_LICENSE.search(name.encode()), name)
 
     def test_a_license_that_only_mentions_an_open_one_is_not_it(self):
         fsl = (HERE.parent / "LICENSE-FSL.md").read_text(encoding="utf-8")
@@ -67,6 +67,19 @@ class Filters(unittest.TestCase):
             self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=text), {}), text[:40])
         for text in (APACHE, MIT):
             self.assertTrue(heldout.licensed(self.repo, self.commit(LICENSE=text), {}), text[:40])
+
+    def test_a_project_partly_under_another_license_is_left_out(self):
+        notice = "Code is under the MIT License, documentation under CC BY 4.0."
+        self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, NOTICE=notice), {}))
+        self.assertFalse(heldout.licensed(self.repo, self.commit(NOTICE=None, **{"LICENSE.md": "GNU AFFERO\nGENERAL PUBLIC LICENSE"}), {}))
+        self.assertTrue(heldout.licensed(self.repo, self.commit(NOTICE="Made by A.", **{"LICENSE.md": APACHE}), {}))
+
+    def test_copyright_lines_hold_no_address(self):
+        lines = "Copyright (c) 2011 A Name [me at example dot com](x)\nCopyright 2012 B <b@example.com>\nCopyright C Name\n"
+        commit = self.commit(LICENSE=lines + "The above copyright notice and\nCopyright [yyyy] [name of copyright owner]\n" + MIT)
+        self.assertEqual(heldout.copyright_of(self.repo, commit)[1], ["Copyright (c) 2011 A Name", "Copyright 2012 B", "Copyright C Name"])
+        many = "".join(f"Copyright 2000 N{n}\n" for n in range(11))
+        self.assertEqual(heldout.copyright_of(self.repo, self.commit(LICENSE=many))[1][-1], "and 3 more in its files")
 
     def test_a_run_stopped_while_it_writes_an_answer_can_go_on(self):
         commit = self.commit(LICENSE=MIT)
