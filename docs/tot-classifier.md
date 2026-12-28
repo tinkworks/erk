@@ -10,6 +10,31 @@ erk is a best effort, not a guarantee. A classifier can only make the entropy de
 wrong confident "not a secret" suppresses a real finding, and with no model attached erk behaves
 exactly as it does today.
 
+## What is tot's and what is erk's
+
+**tot builds and trains the model. erk runs it and tests it, and never trains one** (owner's decision,
+tot#33). erk finds the candidates; the model only answers whether one is a secret.
+
+| | tot | erk |
+| --- | --- | --- |
+| Finding strings that may be secrets | | the detectors |
+| Training data | owns it and builds it | |
+| Features, training, the model file | owns them | |
+| Library that loads and runs a model | `tot-model` | calls it through `crates/erk-tot` |
+| Which model version runs | releases them | pins one, by commit and id |
+| What a score does: keep, suppress, redact | | `DecisionPolicy` |
+| Test of a model by itself | `tot eval`, on tot's own sets | |
+| Test of a model on what erk really flags | runs it with `tot eval` | owns the [held-out set](../corpus/README.md#held-out-set) |
+| Default threshold | open, tot#13 | open, tot#13 |
+
+Three rules keep the two apart:
+
+1. **tot never trains or tunes on erk's held-out set**, and neither repository list may hold a repository
+   of the other's: `scripts/heldout.py disjoint` fails on one. A test the model has seen measures nothing.
+2. **A larger held-out set makes the measurement better, not the model.** To improve the model, tot needs more
+   training data, from other repositories.
+3. erk works in full without a model, and tot knows nothing of erk's detectors but the strings they flag.
+
 ## Why only entropy candidates
 
 The entropy detector finds what format, context and known-secret detectors miss, at the price of
@@ -254,9 +279,13 @@ a comment, alone in a diff, is lost 28 times of 30, and never by the linear mode
 ## Evaluation on the held-out set
 
 The larger set of #120 ([corpus/README.md](../corpus/README.md#held-out-set)) shares no repository and no
-generator family with tot's training data. Measured 2026-12-28 (Linux x86_64 cloud VM, 4 cores) with the
-pinned trees: 465 secrets and 1,378 harmless strings the entropy detector flags, 923 of those from
+generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 128 GB, macOS 27.3) with the
+pinned trees: 648 secrets and 2,701 harmless strings the entropy detector flags, 2,246 of those from 488
 public repositories.
+
+**The secrets were measured before #187**, which moved some planted secrets into a diff's hunk and dropped those
+that had none to go in. The secret counts below have not been measured again since. The harmless strings are the
+same as before it.
 
 ```sh
 python3 scripts/heldout.py generate --work DIR ITEMS.jsonl       # outside every repository
@@ -266,22 +295,22 @@ tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real -
 
 | Policy | Secrets kept | Harmless strings suppressed | of the real ones | of the made-up ones |
 | --- | --- | --- | --- | --- |
-| none | 465 of 465 | 0% | 0% | 0% |
-| margin threshold -2.1972 (score 0.10) | 465 of 465 (100%) | 31.3% | 46.7% | 0.0% |
-| margin threshold -2.0 | 465 of 465 (100%) | 34.2% | 51.0% | 0.0% |
-| margin threshold -1.0 | 459 of 465 (98.7%) | 43.4% | 64.2% | 1.1% |
-| margin threshold 0.0 | 425 of 465 (91.4%) | 53.8% | 74.0% | 12.7% |
+| none | 648 of 648 | 0% | 0% | 0% |
+| margin threshold -2.1972 (score 0.10) | 648 of 648 (100%) | 40.6% | 48.8% | 0.0% |
+| margin threshold -2.0 | 648 of 648 (100%) | 42.5% | 51.1% | 0.0% |
+| margin threshold -1.0 | 644 of 648 (99.4%) | 51.3% | 61.5% | 1.1% |
+| margin threshold 0.0 | 597 of 648 (92.1%) | 62.3% | 72.3% | 12.7% |
 
-- At the first two thresholds the model keeps every secret and suppresses over 30% of the harmless
-  strings: the target set in tot#126 for now is to keep 99% and suppress 30%. At -1.0, tot's operating
-  margin, it falls just short of keeping 99%.
-- The first threshold has no room to spare. Before 47 doubtful slices were taken out of the set, it
-  suppressed 29.9% and -2.0 suppressed 32.8%, both with every secret kept. The -2.0 row was added after
-  seeing results on this set, so a later set should confirm it.
+- At the first three thresholds the model meets the target set in tot#126 for now: keep 99% of the secrets and
+  suppress 30% of the harmless strings.
+- **Read the two right columns, not the one before them.** The share over all harmless strings follows how many of them
+  are real: the first version of the set had fewer (923 of 1,378), and there -2.0 suppressed 34.2%.
+- -2.0 was chosen on that first version (#181). This one takes at most four slices
+  of a repository and searched 1,000 more of them, and gives the same result on real text: 51.0% then, 51.1% now.
 - `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
-  0.75. In erk itself it finds the same 465 secrets with the model as without. That is measured with `erk-eval
+  0.75. In erk itself it finds the same 648 secrets with the model as without. That is measured with `erk-eval
   corpus --corpus ITEMS.jsonl`, built and configured as [above](#evaluation-on-the-23-corpus); its recall
-  also counts the ten secrets the entropy detector never flags (465 of 475).
+  also counts the 13 secrets the entropy detector never flags (648 of 661).
 - **It can't tell the made-up look-alikes from secrets.** An ETag, a request id or a public key beside its
   plain name is kept as often as a secret is. What it suppresses is real text, mostly in diffs.
 - The secrets are made up, so these rates are likely better than those on real secrets.

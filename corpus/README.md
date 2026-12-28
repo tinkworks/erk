@@ -227,19 +227,23 @@ python3 scripts/heldout.py disjoint PATH/TO/tot               # nothing is share
 cargo run -p erk-eval -- candidates --corpus OUT.jsonl --out DATASET   # a dataset `tot eval` loads
 ```
 
-Its 1,411 documents hold 1,843 strings that erk flags:
+Its 2,337 documents hold 3,349 strings that erk flags:
 
 | Strings | Transcripts | Diffs | Logs | Configs | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | secret, in a made-up document | 88 | 106 | 73 | 82 | 349 |
-| secret, planted in a real slice | 3 | 111 | 2 | 0 | 116 |
+| secret, planted in a real slice | 24 | 268 | 5 | 2 | 299 |
 | harmless, made up | 81 | 114 | 134 | 126 | 455 |
-| harmless, real | 15 | 903 | 5 | 0 | 923 |
+| harmless, real | 159 | 2,032 | 38 | 17 | 2,246 |
 
-The 923 real strings are 565 different ones, and one repository has 124 of them. Ten more secrets and one
-look-alike are not flagged, so no classifier sees them. The real slices are 480, from 61 of the 109
-repositories listed; the others gave none. Nearly all are diffs, since
-that is where repositories hold such strings: for the other kinds, the set relies on made-up documents.
+The 2,246 real strings are 1,605 different ones, and no repository has more than 21 of them. Thirteen more secrets
+and one look-alike are not flagged, so no classifier sees them. The real slices are 1,220, from 488 of the
+1,079 repositories listed; the others gave none. Nine in ten are diffs, since that is where repositories
+hold such strings: for logs and configs, the set relies on made-up documents.
+
+The counts of documents, of planted secrets and of secrets not flagged were taken before #187, which plants a
+secret only in a diff's hunk or not at all. They have not been counted again, so they may differ a little from what
+`generate` gives now. The harmless strings are the same.
 
 **No repository, family or template line is shared with tot's training data.** `disjoint` compares this set with a tot checkout and
 fails when a repository here is one tot has read (for training, development or tests), when a family
@@ -250,13 +254,19 @@ either side; CI doesn't, as it has no tot checkout. A checkout of the commit erk
 its newest repositories (`fresh.tsv`) later, and `disjoint` says when it could not compare those. Kinds of string are shared on purpose: tot trains
 on ETags, nonces and keys too, written in other lines.
 
-**How the slices were chosen.** `pick` scans each repository's history, docs and lockfiles with erk,
-and leaves out a flagged string when a rule says it may be a secret or is near one, near a person's
-name, or in vendored code. These are the rules tot's own set is built with. It keeps slices with at most eight
-flagged strings, and at most two slices of a string, four of a file and 25 of a repository, chosen by digest and not by what a model says.
+**How the slices were chosen.** The repositories are MIT or Apache-2.0 by GitHub's reading. Nearly all are among the
+most starred in one of 28 languages, one per account; a few are tinkworks' own. tot has read none of them. `pick` scans each one's docs, lockfiles
+and up to 400 commits with erk. It reads a commit only when an MIT or Apache-2.0 license file is at its root.
+It leaves out a flagged string when a rule says it may be a secret or is near one or near a person's name
+(the rules tot's own set is built with), and files that look like someone else's code: in a folder with a
+usual name for that, or with another license named in their first lines. The committed slices were chosen before two of these license rules
+were fixed, so a few may break them ([ATTRIBUTION.md](ATTRIBUTION.md) says how). It keeps slices with at most eight
+flagged strings, and at most two slices of a string, two of a file and four of a repository, chosen by digest
+and not by what a model says.
 Then readers (language models, not the one judged) read each string with the text beside it and took out
 every slice with a credential, a test or example one included, or one they could not tell. Hashes of
-passwords count as harmless, as in tot's data. Those 47 are in
+passwords count as harmless, as in tot's data. Two readers read each
+slice added with the 1,000 repositories of 2026-12-28: one alone misses about one in eight. All 168 are in
 [`heldout-excluded.txt`](heldout-excluded.txt), by digest.
 
 **What it can't tell.**
