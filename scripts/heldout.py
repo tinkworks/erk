@@ -45,6 +45,7 @@ SPEC_FIELDS = {"family", "kind", "label", "count", "value", "templates"}
 VALUE_FIELDS = {"alphabet", "len", "prefix", "suffix", "ensure", "encode"}
 SYNTAXES = ("code", "data", "shell", "text")
 SOURCES = ROOT / "corpus" / "heldout-sources.tsv"
+EXCLUDED = ROOT / "corpus" / "heldout-excluded.txt"
 SOURCE_HEADER = "repo\tcommit\tlicense\n"
 LICENSES = ("Apache-2.0", "FSL-1.1-ALv2", "MIT", "none (owner's own)")
 PIN_HEADER = "repo\tcommit\tsource\tkind\tpath\tstart\tend\tsha256\n"
@@ -118,6 +119,8 @@ def load_specs(path=SPECS):
             raise Problem(f"{where}: length or count out of range")
         if any(t.count("{v}") != 1 or not t.isascii() for t in spec["templates"]) or not spec["templates"]:
             raise Problem(f"{where}: each template is ASCII and holds {{v}} once")
+        if not all(fixed_parts(t) for t in spec["templates"]):
+            raise Problem(f"{where}: a template needs 8 characters of its own, for `disjoint` to compare")
         specs.append(spec)
     return specs
 
@@ -185,6 +188,14 @@ def made_up(specs):
 # --- Real slices ---------------------------------------------------------------------------------
 
 
+def load_excluded(path=EXCLUDED):
+    """The digests of slices that a reader found to hold a credential, or something that may be one."""
+    digests = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+    if digests != sorted(set(digests)) or not all(map(DIGEST_RE.match, digests)):
+        raise Problem(f"{path.name}: needs sorted digests, each once")
+    return set(digests)
+
+
 def load_sources(path=SOURCES):
     header, *lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     if header != SOURCE_HEADER:
@@ -223,6 +234,8 @@ def load_pins(path=PINS):
         pins.append({"repo": repo, "commit": commit, "source": source, "kind": kind, "path": name, "start": int(start), "end": int(end), "sha256": digest})
     if {p["repo"] for p in pins} - set(load_sources()):
         raise Problem(f"{path.name}: a repository is not in {SOURCES.name}")
+    if seen & load_excluded():
+        raise Problem(f"{path.name}: holds a slice that {EXCLUDED.name} excludes")
     if pins != sorted(pins, key=pin_order):
         raise Problem(f"{path.name}: rows are not sorted")
     return pins
@@ -234,7 +247,7 @@ def pin_order(pin):
 
 def bare(work, repo):
     """A bare repository in `work` that fetches from GitHub, and gets a file's bytes when they are read."""
-    path = work / f"{repo.replace('/', '_')}.git"
+    path = work / f"{repo.replace('/', '_')}.pinned.git"  # `pick` keeps whole histories beside these
     if not (path / "HEAD").exists():
         path.mkdir(parents=True, exist_ok=True)
         git(path, "init", "-q", "--bare", ".")
@@ -292,7 +305,8 @@ def planted(pin, name, text, specs):
     families = [s for s in specs if s.get("syntax") == syntax]
     spec = families[rng.below(len(families))]
     line = fill(rng, spec["templates"][rng.below(len(spec["templates"]))]).strip("\n").split("\n")
-    line = next(part for part in line if "{v}" in part).strip()
+    line = next(part for part in line if "{v}" in part)
+    line = (line[1:] if spec["templates"][0].startswith("diff ") else line).strip()  # without a diff's own `+`
     value = make_value(rng, spec["value"])
     starts = [0] + [m.end() for m in re.finditer("\n", text) if m.end() < len(text)]
     if pin["source"] == "diff":  # only between the lines a commit added, as one more of them
@@ -322,9 +336,9 @@ def real(pins, specs, work):
 
 
 def outside_git(path):
-    """Real text is never committed: refuse to write it where git would see it."""
-    parent = path.resolve().parent
-    for folder in (parent, *parent.parents):
+    """Real text is never committed: refuse to write it, or fetch it, where git would see it."""
+    whole = path.resolve()
+    for folder in (whole, *whole.parents):
         if (folder / ".git").exists() or (folder / ".jj").exists():
             raise Problem(f"{path} is inside a repository: real text must stay outside every one")
 
@@ -336,6 +350,7 @@ def command_generate(args):
         if args.work is None:
             raise Problem("generate needs --work DIR, or --made-up")
         outside_git(args.out)
+        outside_git(args.work)
         items += real(load_pins(), specs, args.work.resolve())
     lines = [json.dumps(i, ensure_ascii=True, separators=(",", ":")) for i in items]
     args.out.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -348,6 +363,19 @@ def summary(items):
     return f"heldout: {len(items)} items: " + ", ".join(parts)
 
 
+def check_planting(specs):
+    """A planted line has the marker of a diff's added line in a diff, and none in a file."""
+    for n in range(400):
+        source, name = ("diff", "file")[n % 2], ("a.rs", "a.json", "a.sh", "a.md")[n // 2 % 4]
+        pin = {"sha256": f"{n:064x}", "source": source, "path": name, "kind": "diff", "repo": "a/b"}
+        text = "@@ -1,2 +1,3 @@\n one\n+  two\n three\n" if source == "diff" else "one\n  two\nthree\n"
+        made = planted(pin, "check", text, specs)
+        start = made["secret_start"]
+        line = made["text"][made["text"].rfind("\n", 0, start) + 1 : start]
+        if not re.match(r"\+[ \t]*(?!\+)" if source == "diff" else r"[ \t]*(?![+ \t])", line) or re.match(r"[ +]*\+[ \t]*\+", line):
+            raise Problem("a planted line has a wrong diff marker")
+
+
 def command_check(_):
     specs, pins, sources = load_specs(), load_pins(), load_sources()
     values = [i["text"] for i in made_up(specs)]
@@ -356,6 +384,7 @@ def command_check(_):
     planted_too = {s.get("syntax") for s in specs}
     if not set(SYNTAXES) <= planted_too:
         raise Problem("a syntax has no secret family to plant")
+    check_planting(specs)
     print(f"heldout: ok ({len(specs)} families, {len(values)} made-up items, {len(pins)} real slices of {len(sources)} repositories)")
 
 
@@ -392,8 +421,9 @@ def command_disjoint(args):
         raise Problem(f"tot has read {', '.join(read)}")
     scripts = "\n".join(p.read_text(encoding="utf-8") for p in sorted((tot / "tools" / "datasets").glob("gen_secret*.py")))
     examples = (tot / "datasets" / "secret-vs-not" / "examples.jsonl").read_text(encoding="utf-8")
+    # Every quoted word, as the generators name their families in several ways.
     families = {json.loads(line)["meta"]["source"] for line in examples.splitlines() if line}
-    families |= set(re.findall(r'add\("([a-z0-9_]+)"', scripts)) | set(re.findall(r'\("([a-z0-9_]+)", "(?:token|password)"', scripts))
+    families |= set(re.findall(r'"([a-z0-9_]{4,})"', scripts))
     same = sorted(s["family"] for s in specs if s["family"].replace("-", "_") in families)
     if same:
         raise Problem(f"tot has families of the same name: {', '.join(same)}")
@@ -401,7 +431,7 @@ def command_disjoint(args):
     shared = sorted({s["family"] for s in specs for t in s["templates"] for part in fixed_parts(t) if part in texts})
     if shared:
         raise Problem(f"tot's generators hold a line of: {', '.join(shared)}")
-    print(f"heldout: disjoint ({len(ours)} repositories, {len(specs)} families against {len(families)} of tot's)")
+    print(f"heldout: disjoint ({len(ours)} repositories, {len(specs)} families against {len(families)} names in tot's generators)")
 
 
 # --- Choosing the slices -------------------------------------------------------------------------
@@ -417,9 +447,11 @@ def whole_lines(data, start, end):
 def command_pick(args):
     """The strings erk flags in the listed repositories, but for those that may be a secret, are near one
     or near a person's name, by the rules tot's own set is built with, and those tot's set holds too."""
+    outside_git(args.work)
     g = tot_module(args.tot, "gen_secret_real_text")
     sources = load_sources()
     examples = (args.tot_set / "examples.jsonl").read_text(encoding="utf-8").split("\n")
+    excluded = load_excluded()
     known = {run for line in examples if line for run in g.RUNS_OF.findall(json.loads(line)["input"].encode())}
     args.work.mkdir(parents=True, exist_ok=True)
     state = tempfile.TemporaryDirectory(prefix="erk-heldout-")
@@ -471,7 +503,9 @@ def command_pick(args):
             pins += chosen
             print(f"{repo}: {len(chosen)} slices from {len(wanted)} places", file=sys.stderr, flush=True)
     unique = {p["sha256"]: p for p in sorted(pins, key=pin_order, reverse=True)}
-    rows = sorted(unique.values(), key=pin_order)
+    # Last, so that no slice nobody has read takes the place of one a reader took out.
+    rows = sorted((p for p in unique.values() if p["sha256"] not in excluded), key=pin_order)
+    dropped["taken out by a reader"] = len(unique) - len(rows)
     lines = ["\t".join(str(p[k]) for k in PIN_HEADER.split()) + "\n" for p in rows]
     PINS.write_text(PIN_HEADER + "".join(lines), encoding="utf-8")
     print(f"heldout: {len(rows)} slices of {len({p['repo'] for p in rows})} repositories; left out: {dict(sorted(dropped.items()))}")

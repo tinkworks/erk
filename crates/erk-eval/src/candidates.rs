@@ -218,15 +218,26 @@ mod tests {
     #[cfg(unix)]
     #[expect(clippy::disallowed_methods, reason = "the set's generator is a script, run twice")]
     fn the_held_out_set_gives_enough_candidates_that_tot_loads() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let root = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("../..");
         let dir = Scratch::new("held-out");
         let items = dir.path().join("items.jsonl");
         let script = |args: &[&std::ffi::OsStr]| {
             let out = std::process::Command::new("python3").arg(root.join("scripts/heldout.py")).args(args).output().expect("python3");
-            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).into_owned()) }
         };
-        script(&["check".as_ref()]);
-        script(&["generate".as_ref(), "--made-up".as_ref(), items.as_os_str()]);
+        script(&["check".as_ref()]).expect("check");
+        script(&["generate".as_ref(), "--made-up".as_ref(), items.as_os_str()]).expect("generate");
+
+        // Neither the clones nor the items may be in a repository; refused before anything is fetched.
+        let inside = dir.path().join("repository");
+        std::fs::create_dir_all(inside.join(".git")).expect("mark a repository");
+        let (work, out) = (inside.join("work"), inside.join("out.jsonl"));
+        let outside = (dir.path().join("work"), dir.path().join("real.jsonl"));
+        for (work, out) in [(&work, &outside.1), (&inside, &outside.1), (&outside.0, &out)] {
+            let refused = script(&["generate".as_ref(), "--work".as_ref(), work.as_os_str(), out.as_os_str()]);
+            assert!(refused.expect_err("refused").contains("is inside a repository"));
+            assert!(!work.join("HEAD").exists() && !out.exists() && !outside.0.exists());
+        }
 
         let candidates = collect(&read_items(&items).expect("items")).expect("candidates");
         let secrets = candidates.examples.iter().filter(|e| e.label == "secret").count();

@@ -255,26 +255,29 @@ a comment, alone in a diff, is lost 28 times of 30, and never by the linear mode
 
 The larger set of #120 ([corpus/README.md](../corpus/README.md#held-out-set)) shares no repository and no
 generator family with tot's training data. Measured 2026-12-28 (Apple M3 Max, 128 GB, macOS 27.3) with the
-pinned trees: 480 secrets and 1,480 harmless strings the entropy detector flags, 1,025 of those from
+pinned trees: 466 secrets and 1,378 harmless strings the entropy detector flags, 923 of those from
 public repositories.
 
 ```sh
 python3 scripts/heldout.py generate --work DIR ITEMS.jsonl       # outside every repository
 cargo run --locked --quiet -p erk-eval -- candidates --corpus ITEMS.jsonl --out DATASET
-tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real --slice source --threshold -1.0
+tot eval PATH/TO/tot/models/secret.json DATASET --positive secret --allow-real --slice source --threshold -2.0
 ```
 
 | Policy | Secrets kept | Harmless strings suppressed | of the real ones | of the made-up ones |
 | --- | --- | --- | --- | --- |
-| none | 480 of 480 | 0% | 0% | 0% |
-| margin threshold -2.1972 (score 0.10) | 480 of 480 (100%) | 29.9% | 43.2% | 0.0% |
-| margin threshold -1.0 | 476 of 480 (99.2%) | 42.0% | 60.2% | 1.1% |
-| margin threshold 0.0 | 446 of 480 (92.9%) | 52.4% | 70.0% | 12.7% |
+| none | 466 of 466 | 0% | 0% | 0% |
+| margin threshold -2.1972 (score 0.10) | 466 of 466 (100%) | 31.3% | 46.7% | 0.0% |
+| margin threshold -2.0 | 466 of 466 (100%) | 34.2% | 51.0% | 0.0% |
+| margin threshold -1.0 | 460 of 466 (98.7%) | 43.4% | 64.2% | 1.1% |
+| margin threshold 0.0 | 426 of 466 (91.4%) | 53.8% | 74.0% | 12.7% |
 
-- At margin threshold -1.0 the model keeps over 99% of the secrets and suppresses over 30% of the harmless
-  strings, the target set in tot#126 for now.
+- At the first two thresholds the model keeps every secret and suppresses over 30% of the harmless
+  strings: the target set in tot#126 for now is to keep 99% and suppress 30%.
 - `DecisionPolicy::DEFAULT` keeps at the same score as the second row and also wants a confidence of
-  0.75. `erk-eval corpus --corpus ITEMS.jsonl` gives erk's own count with it: 480 of 480 kept.
+  0.75. In erk itself it finds the same 466 secrets with the model as without. That is measured with `erk-eval
+  corpus --corpus ITEMS.jsonl`, built and configured as [above](#evaluation-on-the-23-corpus); its recall
+  also counts the ten secrets the entropy detector never flags (466 of 476).
 - **It can't tell the made-up look-alikes from secrets.** An ETag, a request id or a public key beside its
   plain name is kept as often as a secret is. What it suppresses is real text, mostly in diffs.
 - The secrets are made up, so these rates are likely better than those on real secrets.
