@@ -34,8 +34,10 @@ def crate_files():
         visibility = ["//visibility:public"],
     )
 
-def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_features = [], rustc_env = {}):
-    """A library crate. `deps` and `dev_deps` are the workspace's own crates; the rest is in Cargo.toml."""
+def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_features = [], rustc_env = {}, test_data = []):
+    """A library crate. `deps` and `dev_deps` are the workspace's own crates; the rest is in Cargo.toml.
+
+    `test_data` is what the unit tests read from outside the crate."""
     crate_files()
     rust_library(
         name = name,
@@ -55,7 +57,7 @@ def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_feature
         size = "small",
         aliases = aliases(normal_dev = True, proc_macro_dev = True),
         crate = ":" + name,
-        data = [":repo_files", "//:Cargo.toml"],
+        data = [":repo_files", "//:Cargo.toml"] + test_data,
         env = {"CARGO_MANIFEST_DIR": native.package_name()},
         lint_config = ":lints",
         proc_macro_deps = all_crate_deps(proc_macro_dev = True),

@@ -51,3 +51,17 @@ filegroup(
     ],
     visibility = ["//visibility:public"],
 )
+
+# What erk-eval's unit tests run: the held-out set's generator and the files it reads.
+filegroup(
+    name = "heldout_files",
+    srcs = [
+        "corpus/heldout.jsonl",
+        "corpus/heldout-excluded.txt",
+        "corpus/heldout-real.tsv",
+        "corpus/heldout-sources.tsv",
+        "scripts/corpus.py",
+        "scripts/heldout.py",
+    ],
+    visibility = ["//crates/erk-eval:__pkg__"],
+)
