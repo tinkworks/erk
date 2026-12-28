@@ -200,6 +200,73 @@ context detector (`secret-assignment`, `env-secret`, `json-secret`, `yaml-secret
 `authorization-header`, `api-key-header`, `session-cookie`, `url-password`,
 `connection-string-password`, `high-entropy`).
 
+## Held-out set
+
+A second, larger set, for judging tot's secret classifier (#120). It holds only documents with a string
+the entropy detector flags, because those are the only ones the classifier is asked about. It is
+apart from the 74 items above, whose e2e test names every flagged negative.
+
+- [`heldout.jsonl`](heldout.jsonl): families of made-up documents, about half secrets and half
+  harmless look-alikes, each with templates and a recipe for its string.
+- [`heldout-sources.tsv`](heldout-sources.tsv): public repositories with their commit and license.
+  [ATTRIBUTION.md](ATTRIBUTION.md) credits the projects the set has slices of.
+- [`heldout-real.tsv`](heldout-real.tsv): slices of those repositories (files, and what single commits
+  changed) whose flagged strings are harmless: repository, commit, path, byte range and SHA-256, never
+  the text. Every fourth slice also gives a copy with a made-up secret planted in it.
+- [`heldout-excluded.txt`](heldout-excluded.txt): slices taken out after reading them.
+- [`../scripts/heldout.py`](../scripts/heldout.py) builds the documents. What it builds from the
+  slices is real text and must stay outside every repository: `generate` and `erk-eval candidates`
+  refuse to write it inside one.
+
+```sh
+python3 scripts/heldout.py check                              # the committed files
+python3 scripts/heldout.py generate --made-up OUT.jsonl       # no network
+python3 scripts/heldout.py generate --work DIR OUT.jsonl      # everything: fetches the pinned commits
+python3 scripts/heldout.py disjoint PATH/TO/tot               # nothing is shared with tot's data
+cargo run -p erk-eval -- candidates --corpus OUT.jsonl --out DATASET   # a dataset `tot eval` loads
+```
+
+Its 1,412 documents hold 1,844 strings that erk flags:
+
+| Strings | Transcripts | Diffs | Logs | Configs | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| secret, in a made-up document | 88 | 106 | 73 | 82 | 349 |
+| secret, planted in a real slice | 3 | 112 | 2 | 0 | 117 |
+| harmless, made up | 81 | 114 | 134 | 126 | 455 |
+| harmless, real | 15 | 903 | 5 | 0 | 923 |
+
+The 923 real strings are 565 different ones, and one repository has 124 of them. Ten more secrets and one
+look-alike are not flagged, so no classifier sees them. The real slices are 480, from 61 of the 109
+repositories listed; the others gave none. Nearly all are diffs, since
+that is where repositories hold such strings: for the other kinds, the set relies on made-up documents.
+
+**No repository, family or template line is shared with tot's training data.** `disjoint` compares this set with a tot checkout and
+fails when a repository here is one tot has read (for training, development or tests), when a family
+has a name that tot's generators use, or when a fixed part of a template, eight characters or longer, is in
+tot's generators or its committed examples. `pick`, which chose the slices, also left out every string
+that shares a long run of letters and digits with tot's own real-text set. Run `disjoint` after a change to
+either side; CI doesn't, as it has no tot checkout. Kinds of string are shared on purpose: tot trains
+on ETags, nonces and keys too, written in other lines.
+
+**How the slices were chosen.** `pick` scans each repository's history, docs and lockfiles with erk,
+and leaves out a flagged string when a rule says it may be a secret or is near one, near a person's
+name, or in vendored code. These are the rules tot's own set is built with. It keeps slices with at most eight
+flagged strings, and at most two slices of a string, four of a file and 25 of a repository, chosen by digest and not by what a model says.
+Then readers (language models, not the one judged) read each string with the text beside it and took out
+every slice with a credential, a test or example one included, or one they could not tell. Hashes of
+passwords count as harmless, as in tot's data. Those 47 are in
+[`heldout-excluded.txt`](heldout-excluded.txt), by digest.
+
+**What it can't tell.**
+
+- The secrets are made up, by the kind of author that also made tot's, so finding them is easier
+  than finding real ones.
+- A harmless string beside a word like `password` or `token` is left out of the real slices, since no rule
+  can tell it from a secret. Only made-up look-alikes cover that, so the real harmless strings are easier too.
+- The labels of the slices come from rules and language models. No person has read each one.
+- It is held out only as long as nobody trains or tunes on it, or picks a model by it more than once
+  in a while.
+
 ## Limitations
 
 - Synthetic and template-based: the structure is realistic, but it is not drawn from real traffic

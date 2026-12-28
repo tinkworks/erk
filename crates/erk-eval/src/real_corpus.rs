@@ -9,6 +9,7 @@
 //! use this module and its baseline stays unchanged.
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -25,24 +26,35 @@ pub struct Corpus {
     pub negatives: Vec<(PathBuf, Vec<u8>)>,
 }
 
-#[derive(Deserialize)]
-struct Item {
-    id: String,
-    kind: String,
+/// One document of a materialized corpus. [`parse_items`] checks its fields.
+#[derive(Debug, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub kind: String,
     label: String,
     secret_kind: Option<String>,
     secret_start: Option<usize>,
     secret_end: Option<usize>,
-    text: String,
+    /// The generator family, in the held-out set.
+    pub family: Option<String>,
+    /// `made-up` or the repository the text is from, in the held-out set.
+    pub source: Option<String>,
+    pub text: String,
 }
 
-/// Parses materialized `items.jsonl` bytes/text into [`Corpus`].
+impl Item {
+    /// The secret's bytes in `text`; `None` for a document without one.
+    pub fn secret(&self) -> Option<Range<usize>> {
+        Some(self.secret_start?..self.secret_end?)
+    }
+}
+
+/// Parses materialized `items.jsonl` text into its items.
 ///
 /// Malformed JSON, unknown labels or missing or out-of-range secret fields fail with a message
 /// naming only the line and reason, never the document text.
-pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
-    let mut positives = Vec::new();
-    let mut negatives = Vec::new();
+pub fn parse_items(text: &str) -> Result<Vec<Item>, String> {
+    let mut items = Vec::new();
     for (index, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -52,33 +64,51 @@ pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
         if !matches!(item.kind.as_str(), "transcript" | "diff" | "log" | "config") {
             return Err(format!("corpus line {line_no}: unknown item kind"));
         }
-        let bytes = item.text.into_bytes();
+        if item.id.is_empty() {
+            return Err(format!("corpus line {line_no}: item id is empty"));
+        }
         match item.label.as_str() {
             "secret" => {
-                let kind = item.secret_kind.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_kind"))?;
+                let kind = item.secret_kind.as_deref().ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_kind"))?;
                 if kind.is_empty() {
                     return Err(format!("corpus line {line_no}: secret_kind is empty"));
                 }
                 let start = item.secret_start.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_start"))?;
                 let end = item.secret_end.ok_or_else(|| format!("corpus line {line_no}: secret item needs secret_end"))?;
-                if start >= end || end > bytes.len() {
+                if start >= end || end > item.text.len() {
                     return Err(format!("corpus line {line_no}: secret range is out of bounds"));
                 }
-                positives.push(Positive { kind, text: bytes, secret: start..end });
             }
             "not-secret" => {
                 if item.secret_kind.is_some() || item.secret_start.is_some() || item.secret_end.is_some() {
                     return Err(format!("corpus line {line_no}: not-secret item has secret fields"));
                 }
-                if item.id.is_empty() {
-                    return Err(format!("corpus line {line_no}: item id is empty"));
-                }
-                negatives.push((PathBuf::from(item.id), bytes));
             }
             _ => return Err(format!("corpus line {line_no}: unknown label")),
         }
+        items.push(item);
     }
-    Ok(Corpus { positives, negatives })
+    Ok(items)
+}
+
+/// Parses materialized `items.jsonl` text into [`Corpus`], with the errors of [`parse_items`].
+pub fn parse_corpus(text: &str) -> Result<Corpus, String> {
+    let mut corpus = Corpus { positives: Vec::new(), negatives: Vec::new() };
+    for item in parse_items(text)? {
+        let secret = item.secret();
+        let text = item.text.into_bytes();
+        match (item.secret_kind, secret) {
+            (Some(kind), Some(secret)) => corpus.positives.push(Positive { kind, text, secret }),
+            _ => corpus.negatives.push((PathBuf::from(item.id), text)),
+        }
+    }
+    Ok(corpus)
+}
+
+/// Reads and parses a materialized corpus file into its items.
+pub fn read_items(path: &Path) -> Result<Vec<Item>, String> {
+    let text = std::fs::read_to_string(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    parse_items(&text)
 }
 
 /// Reads and parses a materialized corpus file.

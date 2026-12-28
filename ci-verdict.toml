@@ -105,6 +105,7 @@ paths = [
     "scripts/cloud-env-setup.sh",
     "scripts/corpus.py",
     "scripts/cross-clippy.sh",
+    "scripts/heldout.py",
     "scripts/leak-check.sh",
     "scripts/release/**",
     "scripts/stub-cc.sh",

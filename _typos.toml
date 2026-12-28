@@ -3,7 +3,14 @@
 locale = "en-us"
 # Secrets that start with `$` in erk-scan's tests and docs (`$ecretP4ss`): a `$` value that is
 # no variable.
-extend-ignore-re = ['\$[Ee]cret[A-Za-z0-9]*']
+# `licence-serial-public`: a family in corpus/heldout.jsonl. Its name seeds the values made for it, so
+# respelling it would change the set that docs/tot-classifier.md's results were measured on.
+# `LICENCE`: the name of a project's license file in corpus/ATTRIBUTION.md.
+extend-ignore-re = [
+    '\$[Ee]cret[A-Za-z0-9]*',
+    'licence-serial-public',
+    'LICENCE\b',
+]
 
 [default.extend-words]
 # mek, the source-control service in tinkworks.
