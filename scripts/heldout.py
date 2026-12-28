@@ -657,7 +657,11 @@ OTHER_LICENSE = re.compile(
     rb"|business source license|functional source license|server side public|elastic license|commons clause"
     rb"|redistribution and use in source|creative ?commons|ISC license|zlib license|altered source versions|boost software license)"
 )
-OTHER_HEADER = re.compile(rb"(?i:all rights reserved|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
+OTHER_HEADER = re.compile(rb"(?i:all rights reserved|non-?commercial|research (use |purposes? )?only|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
+# Only a project's own license file can say it is open; a notice, or a part's license, can only say it is not.
+OWN_LICENSE = re.compile(r"(?i)^((mit|apache)[-_. ]?(2|2\.0)?[-_. ]?)?(licen[sc]e|copying)")
+# A README's words that limit what the license covers, or what for.
+LIMITED = re.compile(rb"(?i)exclud|\bexcept (for|the|that|where)\b|non-?commercial|(not|no) (for )?commercial|research (use |purposes? )?only|does not (cover|apply)")
 LICENSE_FILE = re.compile(r"(?i)^(.*[-_. ])?(un)?(licen[sc]es?|copying|notices?)([-_. ].*)?$")
 SOURCE_FILE = re.compile(r"(?i)\.(c|cc|cpp|cs|css|go|h|java|js|json|kt|lua|m|php|png|ps1|py|rb|rs|scala|sh|svg|swift|toml|ts|tsx|vue|xml|ya?ml)$")
 MIT_GRANT = b"permission is hereby granted, free of charge, to any person obtaining a copy"
@@ -699,15 +703,20 @@ def license_files(git_dir, commit, folder, texts):
         if blob not in texts:
             data = git(git_dir, "cat-file", "blob", blob)
             texts[blob] = readme_says(data) if readme else license_of(data)
-        answers.add(texts[blob])
+        answer = texts[blob]
+        if not readme and not OWN_LICENSE.match(name) and answer == "yes":
+            answer = "unsaid"
+        elif not readme and answer == "unsaid" and not re.search(r"(?i)notice", name):
+            answer = "no"  # a license, and not one of the two
+        answers.add(answer)
     return answers
 
 
 def readme_says(data):
-    """`no` when a README names another license within two lines of the word license, else `unsaid`."""
+    """`no` when a README names another license or a limit within two lines of the word license, else `unsaid`."""
     lines = data.splitlines()
     near = {m for n, line in enumerate(lines) if re.search(rb"(?i)licen[sc]e", line) for m in range(max(0, n - 2), n + 3)}
-    return "no" if any(OTHER_LICENSE.search(lines[n]) for n in near if n < len(lines)) else "unsaid"
+    return "no" if any(OTHER_LICENSE.search(lines[n]) or LIMITED.search(lines[n]) for n in near if n < len(lines)) else "unsaid"
 
 
 def license_of(data):

@@ -83,6 +83,22 @@ class Filters(unittest.TestCase):
         gone = self.commit(**{"docs/a/b.md": None})
         self.assertTrue(heldout.others_code(self.repo, gone, "docs/a/b.md", {}))
 
+    def test_only_a_projects_own_license_file_says_it_is_open(self):
+        own = {"LICENSE.md": "You may use this in games you made."}
+        self.assertFalse(heldout.licensed(self.repo, self.commit(**own, **{"THIRD PARTY NOTICE.md": MIT}), {}))
+        self.assertFalse(heldout.licensed(self.repo, self.commit(**{"LICENSE.md": None}), {}))
+        self.assertTrue(heldout.licensed(self.repo, self.commit(**{"MIT-LICENSE": MIT}), {}))
+        self.assertFalse(heldout.licensed(self.repo, self.commit(DATA_LICENSE="Open Data Commons Attribution"), {}))
+
+    def test_a_readme_that_limits_the_license_is_left_out(self):
+        for says in ("Licensed under MIT.\nThis excludes the `blog` directory.", "License: research purposes only", "License: MIT, non-commercial"):
+            self.assertFalse(heldout.licensed(self.repo, self.commit(**{"LICENSE": MIT, "README.md": says}), {}), says)
+        says = "Licensed under Apache 2.0; you may not use this file except in compliance with the License."
+        self.assertTrue(heldout.licensed(self.repo, self.commit(**{"README.md": says}), {}))
+
+    def test_a_packed_library_is_someone_elses(self):
+        self.assertTrue(heldout.others_code(self.repo, self.commit(LICENSE=MIT, **{"js/box.pack.js": "x"}), "js/box.pack.js", {}))
+
     def test_a_folder_of_licenses_is_left_out(self):
         self.assertFalse(heldout.licensed(self.repo, self.commit(LICENSE=MIT, **{"licenses/a.txt": "x"}), {}))
 
