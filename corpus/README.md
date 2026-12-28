@@ -209,6 +209,7 @@ apart from the 74 items above, whose e2e test names every flagged negative.
 - [`heldout.jsonl`](heldout.jsonl): families of made-up documents, about half secrets and half
   harmless look-alikes, each with templates and a recipe for its string.
 - [`heldout-sources.tsv`](heldout-sources.tsv): public repositories with their commit and license.
+  [ATTRIBUTION.md](ATTRIBUTION.md) credits the projects the set has slices of.
 - [`heldout-real.tsv`](heldout-real.tsv): slices of those repositories (files, and what single commits
   changed) whose flagged strings are harmless: repository, commit, path, byte range and SHA-256, never
   the text. Every fourth slice also gives a copy with a made-up secret planted in it.

@@ -46,6 +46,7 @@ VALUE_FIELDS = {"alphabet", "len", "prefix", "suffix", "ensure", "encode"}
 SYNTAXES = ("code", "data", "shell", "text")
 SOURCES = ROOT / "corpus" / "heldout-sources.tsv"
 EXCLUDED = ROOT / "corpus" / "heldout-excluded.txt"
+ATTRIBUTION = ROOT / "corpus" / "ATTRIBUTION.md"
 SOURCE_HEADER = "repo\tcommit\tlicense\n"
 LICENSES = ("Apache-2.0", "FSL-1.1-ALv2", "MIT", "none (owner's own)")
 PIN_HEADER = "repo\tcommit\tsource\tkind\tpath\tstart\tend\tsha256\n"
@@ -363,6 +364,15 @@ def summary(items):
     return f"heldout: {len(items)} items: " + ", ".join(parts)
 
 
+def check_attribution(pins, sources):
+    """Each repository the set has a slice of is credited, at the commit and license it is listed with."""
+    credited = re.findall(r"(?m)^\| \[([^\]]+)\]\(https://github\.com/([^)]+)\) \| ([^:]+):", ATTRIBUTION.read_text(encoding="utf-8"))
+    used = {p["repo"] for p in pins}
+    expected = [(r, f"{r}/tree/{s['commit']}", s["license"]) for r, s in sources.items() if r in used]
+    if credited != expected:
+        raise Problem(f"{ATTRIBUTION.name}: its table differs from the repositories in {PINS.name}")
+
+
 def check_planting(specs):
     """A planted line has the marker of a diff's added line in a diff, and none in a file."""
     for n in range(400):
@@ -385,6 +395,7 @@ def command_check(_):
     if not set(SYNTAXES) <= planted_too:
         raise Problem("a syntax has no secret family to plant")
     check_planting(specs)
+    check_attribution(pins, sources)
     print(f"heldout: ok ({len(specs)} families, {len(values)} made-up items, {len(pins)} real slices of {len(sources)} repositories)")
 
 
