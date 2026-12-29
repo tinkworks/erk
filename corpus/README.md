@@ -214,7 +214,7 @@ apart from the 74 items above, whose e2e test names every flagged negative.
   changed) whose flagged strings are harmless: repository, commit, path, byte range and SHA-256, never
   the text. Every fourth slice also gives a copy with a made-up secret planted in it, but for one that
   shows only a commit message: in a diff, a secret goes in a hunk or nowhere.
-- [`heldout-excluded.txt`](heldout-excluded.txt): slices taken out after reading them.
+- [`heldout-excluded.txt`](heldout-excluded.txt): slices taken out after `pick` chose them.
 - [`../scripts/heldout.py`](../scripts/heldout.py) builds the documents. What it builds from the
   slices is real text and must stay outside every repository: `generate` and `erk-eval candidates`
   refuse to write it inside one.
@@ -227,18 +227,18 @@ python3 scripts/heldout.py disjoint PATH/TO/tot               # nothing is share
 cargo run -p erk-eval -- candidates --corpus OUT.jsonl --out DATASET   # a dataset `tot eval` loads
 ```
 
-Its 2,163 documents hold 3,084 strings that erk flags:
+Its 1,999 documents hold 2,763 strings that erk flags:
 
 | Strings | Transcripts | Diffs | Logs | Configs | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | secret, in a made-up document | 88 | 106 | 73 | 82 | 349 |
-| secret, planted in a real slice | 17 | 246 | 3 | 0 | 266 |
+| secret, planted in a real slice | 15 | 212 | 2 | 3 | 232 |
 | harmless, made up | 81 | 114 | 134 | 126 | 455 |
-| harmless, real | 129 | 1,835 | 35 | 15 | 2,014 |
+| harmless, real | 125 | 1,556 | 31 | 15 | 1,727 |
 
-The 2,014 real strings are 1,421 different ones, and no repository has more than 21 of them. Ten more secrets
-and one look-alike are not flagged, so no classifier sees them. The real slices are 1,082, from 441 of the
-1,079 repositories listed; the others gave none. Nine in ten are diffs, since that is where repositories
+The 1,727 real strings are 1,198 different ones, and no repository has more than 21 of them. Thirteen more secrets
+and one look-alike are not flagged, so no classifier sees them. The real slices are 949, from 397 of the
+1,079 repositories listed; the others have none in the set. Nine in ten are diffs, since that is where repositories
 hold such strings: for logs and configs, the set relies on made-up documents.
 
 **No repository, family or template line is shared with tot's training data.** `disjoint` compares this set with a tot checkout and
@@ -265,13 +265,18 @@ judged) read each string with the text beside it and took out every slice with a
 one included, or one they could not tell. Hashes of passwords count as harmless, as in tot's data. Two readers
 read each slice added with the 1,000 repositories of 2026-12-28: they took out 134, fifteen of which only the
 second had found. Six more were saved copies of other sites' pages, seven were of two projects whose README
-limits their use to research or education, and one was a prompt someone else wrote. All 195 are in
-[`heldout-excluded.txt`](heldout-excluded.txt), by digest.
+limits their use to research or education, and one was a prompt someone else wrote. One more, possibly a
+credential, went when the slices were chosen again with stricter license rules (#189). The next paragraph's 101
+make it 297, all in [`heldout-excluded.txt`](heldout-excluded.txt), by digest.
 
-**The slices predate the last fix of the license rules** (#193). Until then `pick` missed license names in lower
-case, the Open Font License and the WTFPL, didn't read a `COPYRIGHT` file, some notices and READMEs with other
-endings, and didn't leave out folders of fonts. So a few slices may break the rules above, most likely the 22 in
-folders of fonts. How many is unknown until `pick` runs again and the results are measured again (#189).
+**The license rules miss things, so the slices were checked once more** (#189). Another language model went
+through the 1,050 slices the rules had let pass, each at its own commit, and flagged 71: 34 as text under
+another license or none, mostly someone else's (libraries inside a built bundle, saved web pages, map data, an
+SDK archive), and 37 where it couldn't tell. All 71 are out. So are nine it named as open, and 21 taken out
+after a look at the paths left: copied or built files, logos, and slices of files that had already lost one.
+The check compared license files with the standard texts, searched the READMEs by pattern, and read the files'
+license lines and opening lines, not every file in full, and not every bundle was traced to its parts. So a
+slice may still hold code that a project took from someone else without saying so.
 
 **What it can't tell.**
 
