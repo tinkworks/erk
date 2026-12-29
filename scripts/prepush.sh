@@ -31,7 +31,7 @@ clippy test"
 # job is a step above (static_checks), and scripts/prepush.test.sh compares the two lists with the
 # workflow, so a check added to one side alone fails it.
 # shellcheck disable=SC2034 # read by prepush.test.sh
-# tla needs Java and a pinned tla2tools.jar, only when a spec changed (scripts/verify.sh); the
+# tla downloads the pinned tlala, only when a spec changed (scripts/verify.sh); the
 # corpus-tokens scan (scripts/corpus.py tokens) is CI's static job's, cheap enough to run there on
 # every change but not part of this gate.
 CI_ONLY_STATIC="tla corpus-tokens"
