@@ -3,8 +3,15 @@
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 
-use erk_scan::{Classifier, DecisionPolicy, Limits, Report, ReportDoc, Scan, Scanner, builtin, builtin_with_classifier};
+use erk_scan::{
+    Classifier, DecisionPolicy, Limits, Report, ReportDoc, Scan, Scanner, builtin, builtin_with_classifier, builtin_with_harmless,
+};
 use erk_store::Store;
+
+/// The store of known secrets, in the state directory.
+pub(crate) const KNOWN_FILE: &str = "known.json";
+/// The store of strings marked as harmless, in the state directory.
+pub(crate) const HARMLESS_FILE: &str = "harmless.json";
 
 /// Reads the whole input, bounded one byte past the scanner's limit so an oversized input
 /// fails in the scanner (exit 2) instead of being read without bound. `-` or no file is stdin.
@@ -57,39 +64,52 @@ fn builtin_scanner(classifier: Option<Box<dyn Classifier>>) -> Scanner {
     }
 }
 
-/// Builds the scanner for a run from `state_dir` without creating or changing anything.
+/// The store at `<state_dir>/<file>`, or `None` if there is neither that file nor a key; creates
+/// nothing. A key with no store file is still checked, and gives an empty store.
 ///
-/// With neither `<state-dir>/known.json` nor `<state-dir>/key`, the built-in detectors run as
-/// before (plus the configured classifier on entropy candidates, if any). With a store, its
-/// entries become a known-secret matcher after the built-in detectors; an empty store leaves the
-/// built-in scanner. A store file whose key file is missing is an error: the key cannot be
-/// recreated and the known secrets would be silently unmatched, so we fail closed instead. Errors
-/// quote no secret or file content.
-fn scanner_for(state_dir: &Path, classifier: Option<Box<dyn Classifier>>) -> Result<Scanner, String> {
-    let store_path = state_dir.join("known.json");
+/// A store whose key file is missing is an error: the key cannot be made again, so nothing in the
+/// store would match, and we fail closed instead of skipping it silently.
+pub(crate) fn existing_store(state_dir: &Path, file: &str) -> Result<Option<Store>, String> {
+    let store_path = state_dir.join(file);
     let key_path = state_dir.join("key");
     let store_exists = path_exists(&store_path)?;
-    let key_exists = path_exists(&key_path)?;
-    if !store_exists && !key_exists {
-        return Ok(builtin_scanner(classifier));
-    }
-    if store_exists && !key_exists {
+    if !path_exists(&key_path)? {
+        if !store_exists {
+            return Ok(None);
+        }
+        let (name, unmatched) = if file == HARMLESS_FILE { ("harmless", "strings marked as harmless") } else { ("known", "known secrets") };
         return Err(format!(
-            "erk: known store {} has no key file {}; known secrets cannot be matched (re-enroll or remove the store)",
+            "erk: {name} store {} has no key file {}; {unmatched} cannot be matched (re-enroll or remove the store)",
             store_path.display(),
             key_path.display()
         ));
     }
-    let store = Store::open(&store_path, &key_path).map_err(|err| format!("erk: {err}"))?;
-    if store.entries().is_empty() {
+    Store::open(&store_path, &key_path).map(Some).map_err(|err| format!("erk: {err}"))
+}
+
+/// Builds the scanner for a run from `state_dir` without creating or changing anything.
+///
+/// With no store, the built-in detectors run (plus the configured classifier on entropy
+/// candidates, if any). The entries of `known.json` become a known-secret matcher after the
+/// built-in detectors, and the entropy detector drops the strings of `harmless.json`; an empty
+/// store changes nothing. Errors ([`existing_store`]) quote no secret or file content.
+fn scanner_for(state_dir: &Path, classifier: Option<Box<dyn Classifier>>) -> Result<Scanner, String> {
+    let filled = |file| existing_store(state_dir, file).map(|store| store.filter(|store| !store.entries().is_empty()));
+    let known = filled(KNOWN_FILE)?;
+    let harmless = filled(HARMLESS_FILE)?;
+    if known.is_none() && harmless.is_none() {
         return Ok(builtin_scanner(classifier));
     }
-    let matcher = store.matcher().map_err(|err| format!("erk: {err}"))?;
-    let mut detectors = match classifier {
-        Some(classifier) => builtin_with_classifier(classifier, DecisionPolicy::DEFAULT),
-        None => builtin(),
+    let mut detectors = match (harmless, classifier) {
+        (Some(store), classifier) => {
+            builtin_with_harmless(store.harmless(), classifier.map(|classifier| (classifier, DecisionPolicy::DEFAULT)))
+        }
+        (None, Some(classifier)) => builtin_with_classifier(classifier, DecisionPolicy::DEFAULT),
+        (None, None) => builtin(),
     };
-    detectors.push(Box::new(matcher));
+    if let Some(store) = known {
+        detectors.push(Box::new(store.matcher().map_err(|err| format!("erk: {err}"))?));
+    }
     Ok(Scanner::new(detectors))
 }
 

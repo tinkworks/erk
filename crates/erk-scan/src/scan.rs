@@ -1021,8 +1021,8 @@ mod tests {
 
         use super::*;
         use crate::classifier::{ClassifyError, Context, Decision, FeatureContribution};
-        use crate::known::{Key, Matcher, enroll};
-        use crate::{builtin, builtin_with_classifier};
+        use crate::known::{Harmless, Key, Matcher, enroll};
+        use crate::{builtin, builtin_with_classifier, builtin_with_harmless};
 
         const ALNUM: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 
@@ -1189,6 +1189,79 @@ mod tests {
             };
             assert_eq!(shape(&default), shape(&built));
             assert!(default.report.findings().iter().any(|f| f.kind().name() == "high-entropy"));
+        }
+
+        /// The set of `strings`, and a matcher of them as known secrets.
+        fn marked(strings: &[&str]) -> (Harmless, Matcher) {
+            let key = Key::from_bytes([3; crate::known::KEY_LEN]);
+            let entries: Vec<_> =
+                strings.iter().enumerate().map(|(i, s)| enroll(&key, &format!("m{i}"), s.as_bytes()).expect("enroll")).collect();
+            (Harmless::new(&key, &entries), Matcher::new(&key, &entries).expect("matcher"))
+        }
+
+        #[test]
+        fn a_marked_string_is_dropped_whole_only_and_wherever_it_stands() {
+            let candidate = token(401, 32);
+            let scanner = Scanner::new(builtin_with_harmless(marked(&[&candidate]).0, None));
+            for text in [candidate.clone(), format!("deploy with {candidate} today\n"), format!("a \"{candidate}\", b")] {
+                assert_eq!(found_kinds(&Scanner::default().scan(text.as_bytes()).expect("scans")), ["high-entropy"], "flagged unmarked");
+                let scan = scanner.scan(text.as_bytes()).expect("scans");
+                assert!(scan.report.is_empty());
+                assert_eq!(scan.redacted, text.as_bytes());
+            }
+            let longer = format!("{candidate}x");
+            for other in [&longer, &candidate[1..], &token(402, 32)] {
+                let scan = scanner.scan(format!("deploy with {other} today").as_bytes()).expect("scans");
+                assert_eq!(found_kinds(&scan), ["high-entropy"]);
+            }
+        }
+
+        #[test]
+        fn only_the_entropy_detector_heeds_a_mark() {
+            let pat = format!("ghp_{}", token(403, 36));
+            let value = token(404, 32);
+            let known = token(405, 32);
+            let text = format!("use {pat} now\npassword={value}\nknown {known} here\n");
+            let (harmless, _) = marked(&[&pat, &value, &known]);
+            let mut detectors = builtin_with_harmless(harmless, None);
+            detectors.push(Box::new(marked(&[&known]).1));
+            let scan = Scanner::new(detectors).scan(text.as_bytes()).expect("scans");
+            let kinds = found_kinds(&scan);
+            assert_eq!(kinds.len(), 3, "{kinds:?}");
+            assert!(kinds.contains(&"github-pat") && kinds.contains(&"known") && !kinds.contains(&"high-entropy"), "{kinds:?}");
+            for secret in [&pat, &value, &known] {
+                assert!(!contains(&scan.redacted, secret.as_bytes()));
+            }
+        }
+
+        #[test]
+        fn a_marked_string_never_reaches_the_classifier_and_the_others_do() {
+            let (candidate, other) = (token(406, 32), token(407, 32));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let classifier = Box::new(Fake { outcome: Outcome::Decision(decision(0.99, 0.99)), calls: calls.clone() });
+            let detectors = builtin_with_harmless(marked(&[&candidate]).0, Some((classifier, DecisionPolicy::DEFAULT)));
+            let scanner = Scanner::new(detectors);
+            assert!(scanner.scan(format!("deploy with {candidate} today").as_bytes()).expect("scans").report.is_empty());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+            let scan = scanner.scan(format!("deploy with {other} today").as_bytes()).expect("scans");
+            assert_eq!(found_kinds(&scan), ["high-entropy"]);
+            assert!(calls.load(Ordering::SeqCst) > 0);
+        }
+
+        #[test]
+        fn a_marked_string_split_across_stream_chunks_is_still_dropped() {
+            let (candidate, other) = (token(408, 32), token(409, 32));
+            let text = format!("deploy with {candidate} and {other} today\n");
+            let scanner = Scanner::new(builtin_with_harmless(marked(&[&candidate]).0, None));
+            let whole = scanner.scan(text.as_bytes()).expect("scans").redacted;
+            assert!(contains(&whole, candidate.as_bytes()) && !contains(&whole, other.as_bytes()));
+            for at in 0..=text.len() {
+                let mut stream = scanner.stream();
+                let mut out = stream.feed(&text.as_bytes()[..at]).expect("feeds");
+                out.extend(stream.feed(&text.as_bytes()[at..]).expect("feeds"));
+                out.extend(stream.finish().expect("finishes"));
+                assert_eq!(out, whole, "split at {at}");
+            }
         }
 
         #[test]

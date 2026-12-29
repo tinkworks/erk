@@ -64,6 +64,7 @@ use crate::anchors::PrefixId;
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
 use crate::formats::{blob, key_lines};
+use crate::known::Harmless;
 use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
@@ -145,11 +146,13 @@ pub(crate) struct Entropy {
     /// Optional tot classifier consulted by [`Self::judge`] for every candidate; none by default.
     classifier: Option<Arc<dyn Classifier>>,
     policy: DecisionPolicy,
+    /// The strings a person marked as harmless, which [`Self::judge`] drops; none by default.
+    harmless: Option<Arc<Harmless>>,
 }
 
 impl Entropy {
     pub(crate) fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds, pem: PrefixId::of(PEM_BEGIN), decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT }
+        Self { thresholds, pem: PrefixId::of(PEM_BEGIN), decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT, harmless: None }
     }
 
     /// Attaches a classifier and its policy; `Self::default()` and the other constructors build no
@@ -160,12 +163,24 @@ impl Entropy {
         self
     }
 
+    /// Drops the tokens in `harmless`, before any classifier is asked.
+    pub(crate) fn with_harmless(mut self, harmless: Harmless) -> Self {
+        self.harmless = Some(Arc::new(harmless));
+        self
+    }
+
     /// True if `text`, base64 of PEM text decoded, holds a hit when read as plain text is.
     fn finds_in_decoded(&self, text: &[u8]) -> bool {
         // Room for one hit: a second push overflows, and the detector stops.
         let mut found = Hits::after(1, 0, Vec::new());
-        let decoded =
-            Self { thresholds: self.thresholds, pem: self.pem, decodes: false, classifier: self.classifier.clone(), policy: self.policy };
+        let decoded = Self {
+            thresholds: self.thresholds,
+            pem: self.pem,
+            decodes: false,
+            classifier: self.classifier.clone(),
+            policy: self.policy,
+            harmless: self.harmless.clone(),
+        };
         decoded.detect(text, &mut found);
         found.len() > 0
     }
@@ -191,15 +206,19 @@ pub(crate) struct Candidate<'a> {
 impl Entropy {
     /// The last word on a [`Candidate`]: true to keep (report) the detector's hit.
     ///
-    /// With no classifier attached every candidate is kept, with no call and no allocation. With
+    /// A candidate whose bytes, padding included, a person marked as harmless is dropped first.
+    /// With no classifier attached every other candidate is kept, with no call and no allocation. With
     /// one, the candidate's hit range is passed with at most [`CONTEXT_BYTES`] bytes on each side
     /// to the classifier; only a valid, low-score, confident decision suppresses the hit. Errors,
     /// invalid decisions, invalid policies, low confidence and classifier panics all keep it.
     fn judge(&self, candidate: &Candidate<'_>) -> bool {
+        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
+        if self.harmless.as_deref().is_some_and(|harmless| harmless.contains(bytes)) {
+            return false;
+        }
         let Some(classifier) = self.classifier.as_deref() else {
             return true;
         };
-        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
         let context = Context::around(candidate.input, candidate.range.clone(), HighEntropy::NAME, CONTEXT_BYTES);
         let Ok(outcome) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| classifier.classify(bytes, &context))) else {
             return true;
@@ -216,6 +235,19 @@ pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
 /// The entropy detector with `classifier` and `policy` attached.
 pub(crate) fn detectors_with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Vec<Box<dyn Detector>> {
     vec![Box::new(Entropy::default().with_classifier(classifier, policy))]
+}
+
+/// The entropy detector without the strings in `harmless`, and with a classifier for the others if
+/// one is given.
+pub(crate) fn detectors_with_harmless(
+    harmless: Harmless,
+    classifier: Option<(Box<dyn Classifier>, DecisionPolicy)>,
+) -> Vec<Box<dyn Detector>> {
+    let entropy = Entropy::default().with_harmless(harmless);
+    vec![Box::new(match classifier {
+        Some((classifier, policy)) => entropy.with_classifier(classifier, policy),
+        None => entropy,
+    })]
 }
 
 impl Detector for Entropy {

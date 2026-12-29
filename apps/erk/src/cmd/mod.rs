@@ -1,3 +1,4 @@
+pub(crate) mod harmless;
 pub(crate) mod hook;
 pub(crate) mod inspect;
 pub(crate) mod io;

@@ -35,7 +35,9 @@ use serde::{Deserialize, Serialize};
 use crate::detect::{Detector, Hits};
 use crate::report::{Kind, KindName};
 
+mod harmless;
 mod matcher;
+pub use harmless::Harmless;
 pub use matcher::{KnownHit, Matcher, MatcherError};
 
 /// The kind name of every known-secret hit: `known`.

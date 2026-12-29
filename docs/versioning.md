@@ -146,6 +146,11 @@ crate version and documented in [known-secrets.md](known-secrets.md) and the
   scheme is an incompatible change requiring new domain versions, new key or re-enrollment, never
   a silent re-interpretation of old entries.
 
+### Harmless-string store
+
+`harmless.json` ([harmless.md](harmless.md)) has the format, the version and the key file of `known.json`,
+and changes with it.
+
 ### Claude Code hook JSON
 
 `erk-scan`'s `hook` module and `erk hook` speak Claude Code's command-hook JSON contract, whose
