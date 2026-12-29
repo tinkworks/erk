@@ -110,6 +110,7 @@ blakewatters/TransitionKit	2851fa8b1b630ccdf4c6c26849989af6a95b90f9	Apache-2.0
 blitzdotdev/blitz-mac	b20f10633956b5d49ebe8d3deb7f8e65925a7f1a	Apache-2.0
 blue-yonder/tsfresh	5e5d84e4df6b6db840b8b8fa7226102202a847f7	MIT
 bluenviron/mediamtx	42e03cdf114d0981a9dea4ed070ce5c74e5b9f53	MIT
+bmild/nerf	14c55567a6d0fbd75d3fd12b0411f98160ba3237	MIT
 boltops-tools/terraspace	3d2023b38e7fbae7f273255382f609da61b7e6c2	Apache-2.0
 BookerLiu/GeekDesk	7f0e228f7827d0cb2b18a72549494f4fa637b990	Apache-2.0
 bootandy/dust	4ffd80333c4e812e5b2b111faf7ab0f736d86a0b	Apache-2.0
@@ -546,7 +547,6 @@ lewislulu/html-ppt-skill	fd1629067909ff55b36b905476de4e5f26062a1f	MIT
 lfnovo/open-notebook	c6e5d265ddec1db2958460f6abc0d39758615f8f	MIT
 lgvalle/Material-Animations	be755fe9ebe7f9093360e4263c4293de368da1c7	MIT
 liangjingkanji/BRV	ca013e5ad99f2d65d25f757651cf0650234e135c	MIT
-LianjiaTech/BELLE	645084d36454cdeb4e7f1ce9b2f3426bac39f1f9	Apache-2.0
 liaohuqiu/android-Ultra-Pull-To-Refresh	46fdc861243a3d90dca1f5d31f3c82559ee9e4fa	MIT
 LibChecker/LibChecker	dd52a175430ffef5293a46d9922dac2ec7e58ac2	Apache-2.0
 libracoder/kiri	7b1099cef4a1f73d55e0671c62ed2ec5eaa99091	Apache-2.0
@@ -753,7 +753,6 @@ permissions-dispatcher/PermissionsDispatcher	74b532bf1fe430fb12ad8414b80399f2d7c
 perrymanuk/hashi-homelab	4859f3b9a923bdcd66bac88d4eef54dc847597d3	Apache-2.0
 pfrest/pfSense-pkg-RESTAPI	c1be05261030b34b636a507821c41530018d9721	Apache-2.0
 phalapi/phalapi	ab808441b98d6a0bb4f0de0ed2ce04fbe9d00785	Apache-2.0
-phil-opp/blog_os	94c329cb4ac57ce8f179728dde47d9567d2314c1	Apache-2.0
 philipwalton/solved-by-flexbox	01af9bc0c2c80ce67955667e8413fe5996f140b3	MIT
 philss/floki	2b32382c2365187b1354b7943be03acd2bea2cf9	MIT
 phoenixframework/phoenix_live_dashboard	c08acf7af68c9104e76ced5cc8ed8735b97499a5	MIT
@@ -919,6 +918,7 @@ surface-ui/surface	b378f199a265e86afdf6efbc66dd174b6e002d89	MIT
 svenstaro/genact	b81df670131034e4a80704317c26d050702c446b	MIT
 SVProgressHUD/SVProgressHUD	ece669b5010693024572bcf7bfd5ebede904859f	MIT
 swannodette/lt-cljs-tutorial	6d40f6e855c8e1a84fb65d9ba2e2689890d051fd	MIT
+SwifterSwift/SwifterSwift	f89d2f7f377f951d5ce746bbe99b642b1b86d38e	MIT
 swiftlang/swift-corelibs-libdispatch	0c24308df108631e981a640ac47c4dd563689320	Apache-2.0
 swisskyrepo/PayloadsAllTheThings	22a2a5f0a3016efd5ecf83d77512d5db2d01ce0a	MIT
 swoole/docker-swoole	473508f9cda06ad04205d1e1f6d14c02cdaae4ad	Apache-2.0
@@ -942,7 +942,6 @@ TheAssassin/AppImageLauncher	589f7176db127f3836a99a1e2d24cb2668033462	MIT
 theatre-js/theatre	6ea82b938ea49609489f6377ded693ccc6ee8f5b	Apache-2.0
 TheLastGimbus/GooglePhotosTakeoutHelper	a9de187efd9ce7cd072c5803dabc45079d416e64	Apache-2.0
 themattharris/tmhOAuth	455552d6c57549632644b6c9ac9204766be2b5ee	Apache-2.0
-themesberg/flowbite	887ba50502e9e0c48a19dfff9426b5b030737034	MIT
 thephpleague/flysystem	53fd5d4aa1946d00b12406ad21743146b952aa79	MIT
 ThePrimeagen/harpoon	1bc17e3e42ea3c46b33c0bbad6a880792692a1b3	MIT
 thewh1teagle/vibe	0a957b082d862e9e3b53285423bdc7fdf95d9df6	MIT
@@ -1049,6 +1048,7 @@ xxnuo/MTranServer	778a5264e755c6df819990855a70e97d20d9881a	Apache-2.0
 yagiz/Bagel	763aadbf6a099681a66e69522f902e33094f6a55	Apache-2.0
 yahoo/CMAK	30abfde3d303134db171f140784c5d506885eaf8	Apache-2.0
 yanfeizhang/coder-kung-fu	6b77962af89b81282a627fd298856cb0fc91c990	Apache-2.0
+yangzongzhuan/RuoYi	48f8ea19f32c203bab1960d5bba008c42f4a4eb0	MIT
 ybblab/Jiumi	079d2e2f21f3701dd0ed2466e95f2a20b2fb9966	Apache-2.0
 ybq/Android-SpinKit	aa83e4d0a42c76eae15e8b18b79aa2a231cca5f8	MIT
 yc9559/uperf	49c7f877d6dac0e33c90f81725e0e708098051bd	Apache-2.0

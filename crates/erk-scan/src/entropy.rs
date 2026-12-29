@@ -64,6 +64,7 @@ use crate::anchors::PrefixId;
 use crate::classifier::{CONTEXT_BYTES, Classifier, Context, DecisionPolicy, Verdict, classify_decision};
 use crate::detect::{Detector, Hits};
 use crate::formats::{blob, key_lines};
+use crate::known::Harmless;
 use crate::report::{Kind, KindName};
 
 pub(crate) struct HighEntropy;
@@ -145,11 +146,13 @@ pub(crate) struct Entropy {
     /// Optional tot classifier consulted by [`Self::judge`] for every candidate; none by default.
     classifier: Option<Arc<dyn Classifier>>,
     policy: DecisionPolicy,
+    /// The strings a person marked as harmless, which [`Self::judge`] drops; none by default.
+    harmless: Option<Arc<Harmless>>,
 }
 
 impl Entropy {
     pub(crate) fn new(thresholds: Thresholds) -> Self {
-        Self { thresholds, pem: PrefixId::of(PEM_BEGIN), decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT }
+        Self { thresholds, pem: PrefixId::of(PEM_BEGIN), decodes: true, classifier: None, policy: DecisionPolicy::DEFAULT, harmless: None }
     }
 
     /// Attaches a classifier and its policy; `Self::default()` and the other constructors build no
@@ -160,12 +163,24 @@ impl Entropy {
         self
     }
 
+    /// Drops the tokens in `harmless`, before any classifier is asked.
+    pub(crate) fn with_harmless(mut self, harmless: Harmless) -> Self {
+        self.harmless = Some(Arc::new(harmless));
+        self
+    }
+
     /// True if `text`, base64 of PEM text decoded, holds a hit when read as plain text is.
     fn finds_in_decoded(&self, text: &[u8]) -> bool {
         // Room for one hit: a second push overflows, and the detector stops.
         let mut found = Hits::after(1, 0, Vec::new());
-        let decoded =
-            Self { thresholds: self.thresholds, pem: self.pem, decodes: false, classifier: self.classifier.clone(), policy: self.policy };
+        let decoded = Self {
+            thresholds: self.thresholds,
+            pem: self.pem,
+            decodes: false,
+            classifier: self.classifier.clone(),
+            policy: self.policy,
+            harmless: self.harmless.clone(),
+        };
         decoded.detect(text, &mut found);
         found.len() > 0
     }
@@ -189,13 +204,23 @@ pub(crate) struct Candidate<'a> {
 }
 
 impl Entropy {
+    /// True if a person marked the candidate's bytes, padding included, as harmless.
+    fn marked(&self, candidate: &Candidate<'_>) -> bool {
+        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
+        self.harmless.as_deref().is_some_and(|harmless| harmless.contains(bytes))
+    }
+
     /// The last word on a [`Candidate`]: true to keep (report) the detector's hit.
     ///
-    /// With no classifier attached every candidate is kept, with no call and no allocation. With
+    /// A candidate that a person marked as harmless ([`Self::marked`]) is dropped first.
+    /// With no classifier attached every other candidate is kept, with no call and no allocation. With
     /// one, the candidate's hit range is passed with at most [`CONTEXT_BYTES`] bytes on each side
     /// to the classifier; only a valid, low-score, confident decision suppresses the hit. Errors,
     /// invalid decisions, invalid policies, low confidence and classifier panics all keep it.
     fn judge(&self, candidate: &Candidate<'_>) -> bool {
+        if self.marked(candidate) {
+            return false;
+        }
         let Some(classifier) = self.classifier.as_deref() else {
             return true;
         };
@@ -216,6 +241,19 @@ pub(crate) fn detectors() -> Vec<Box<dyn Detector>> {
 /// The entropy detector with `classifier` and `policy` attached.
 pub(crate) fn detectors_with_classifier(classifier: Box<dyn Classifier>, policy: DecisionPolicy) -> Vec<Box<dyn Detector>> {
     vec![Box::new(Entropy::default().with_classifier(classifier, policy))]
+}
+
+/// The entropy detector without the strings in `harmless`, and with a classifier for the others if
+/// one is given.
+pub(crate) fn detectors_with_harmless(
+    harmless: Harmless,
+    classifier: Option<(Box<dyn Classifier>, DecisionPolicy)>,
+) -> Vec<Box<dyn Detector>> {
+    let entropy = Entropy::default().with_harmless(harmless);
+    vec![Box::new(match classifier {
+        Some((classifier, policy)) => entropy.with_classifier(classifier, policy),
+        None => entropy,
+    })]
 }
 
 impl Detector for Entropy {
@@ -534,7 +572,7 @@ impl Entropy {
             let more = padded < part.end && input.get(padded).is_some_and(|&b| is_base64(b) || b == b'=');
             let end = if more { body_end } else { padded };
             match self.token(input, at..body_end, end, word, hits) {
-                Piece::Hit => {
+                Piece::Hit | Piece::Dropped => {
                     if !claimed {
                         self.symbols(input, stretch..at, word, hits);
                     }
@@ -595,11 +633,18 @@ impl Entropy {
             return Piece::Miss;
         }
         let candidate = Candidate { input, range: body.start..end, word: word.clone(), charset };
-        if !is_excluded(&candidate) && self.judge(&candidate) {
-            hits.push(candidate.range);
-            return Piece::Hit;
+        // A mark comes first, so that it holds for a candidate the exclusions would claim.
+        if self.marked(&candidate) {
+            return Piece::Dropped;
         }
-        Piece::Claimed
+        if is_excluded(&candidate) {
+            return Piece::Claimed;
+        }
+        if !self.judge(&candidate) {
+            return Piece::Dropped;
+        }
+        hits.push(candidate.range);
+        Piece::Hit
     }
 
     /// True if `bytes` is long enough, mixed enough and of high enough entropy for `charset`.
@@ -617,6 +662,9 @@ impl Entropy {
 enum Piece {
     /// A secret, pushed.
     Hit,
+    /// A hit that a mark or the classifier dropped. It ends the stretch as a hit does, so what
+    /// stands beside it is read as it was before.
+    Dropped,
     /// Random but no secret (an exclusion), or base64 of PEM text with no secret in it (a
     /// certificate, a public key): the stretch it is in is not read as a password, which would find
     /// the same shape again.

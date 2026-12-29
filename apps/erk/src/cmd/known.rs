@@ -140,7 +140,7 @@ pub(crate) fn resolve_optional_state_dir(explicit: Option<&Path>) -> Result<Opti
 }
 
 fn open_store(state_dir: &Path) -> Result<Store, String> {
-    Store::open(state_dir.join("known.json"), state_dir.join("key")).map_err(|err| format!("erk: {err}"))
+    super::io::open_store(state_dir, super::io::KNOWN_FILE)
 }
 
 /// A label and its value, held only until it is enrolled and then dropped. No `Debug`.

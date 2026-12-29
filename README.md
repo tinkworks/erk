@@ -66,6 +66,7 @@ measurements.
 
 | Command | What it does |
 | --- | --- |
+| `erk harmless` | Mark a string as harmless once, so it is not flagged again; list and remove such marks. |
 | `erk hook` | Filter a Claude Code hook's JSON input: block or redact secrets. |
 | `erk inspect` | Event-bus demo: synthetic producers with a live counter report. |
 | `erk known` | Enroll, list and remove your own known secrets, by keyed hashes only. |
@@ -272,7 +273,8 @@ directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand,
 and `redact`) selects the directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME`
 is set and non-empty, else `$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. An empty
 file, `.known.json.lock`, stays beside the store. The key is separate from the store and never leaves
-its file; lose it and the store is useless, so re-enroll from the sources.
+its file; lose it and the store is useless: remove `known.json` and `harmless.json`, then
+re-enroll from the sources.
 
 `scan` and `redact` load the store when it exists and match each enrolled secret as kind
 `known`, with placeholder `[ERK:known:<digest>]`; the label is in the report (`label <label>` in
@@ -287,6 +289,24 @@ on stdout. No command prints or stores a secret in clear.
 
 erk is a best effort, not a guarantee: matching is exact bytes only, and a transformed, unenrolled
 or out-of-range secret is missed.
+
+### Strings that are harmless
+
+A `high-entropy` finding is a string that only looks random: a build ID or a test value looks the same
+as a token. When you know one is harmless, mark it where `erk scan` reports it, and erk doesn't flag
+it again:
+
+```console
+erk scan notes.txt                      # notes.txt:12:8 high-entropy [ERK:high-entropy:…]
+erk harmless add notes.txt --at 12:8
+erk harmless list
+erk harmless remove item-1
+```
+
+The mark holds for `scan`, `redact` and `hook`, in every text, for that exact string only. It is a
+keyed hash in `<state-dir>/harmless.json`; the string itself is never kept or printed. A provider key,
+the value of a name like `password` and a known secret can't be marked. erk takes your word for it: a
+real secret marked as harmless goes through. Details: [docs/harmless.md](docs/harmless.md).
 
 ## Where it sits in the platform
 

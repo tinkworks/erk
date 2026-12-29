@@ -82,8 +82,11 @@ class Problem(Exception):
 
 
 def clean_env():
+    """No attributes of the machine or the user: they change the `@@` lines of a diff. Apple's git has `*.m diff=objc`."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return env | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    env |= {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_ATTR_NOSYSTEM": "1"}
+    # Git reads ~/.config/git/attributes even without a user config, unless this names another file.
+    return env | {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile", "GIT_CONFIG_VALUE_0": os.devnull}
 
 
 def git(repo, *args):
@@ -194,7 +197,7 @@ def made_up(specs):
 
 
 def load_excluded(path=EXCLUDED):
-    """The digests of slices that a reader found to hold a credential, or something that may be one."""
+    """The digests of slices taken out after `pick` chose them; `corpus/README.md` gives the reasons."""
     digests = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
     if digests != sorted(set(digests)) or not all(map(DIGEST_RE.match, digests)):
         raise Problem(f"{path.name}: needs sorted digests, each once")
@@ -381,9 +384,16 @@ def summary(items):
     return f"heldout: {len(items)} items: " + ", ".join(parts)
 
 
+def holds_address(text):
+    """An e-mail address, spelled out or not, in the table; the targets of its links don't count."""
+    return ADDRESS.search(re.sub(r"\]\([^)]*\)", "", text.split("| --- |", 1)[1])) is not None
+
+
 def check_attribution(pins, sources):
     """Each repository the set has a slice of is credited, at the commit and license it is listed with."""
     credited = re.findall(r"(?m)^\| \[([^\]]+)\]\(https://github\.com/([^)]+)\) \| ([^:]+):", ATTRIBUTION.read_text(encoding="utf-8"))
+    if holds_address(ATTRIBUTION.read_text(encoding="utf-8")):
+        raise Problem(f"{ATTRIBUTION.name}: holds an e-mail address")
     used = {p["repo"] for p in pins}
     expected = [(r, f"{r}/tree/{s['commit']}", s["license"]) for r, s in sources.items() if r in used]
     if credited != expected:
@@ -455,8 +465,8 @@ def command_disjoint(args):
             if line and not line.startswith("#"):
                 fields = line.split("\t")
                 listed.setdefault(fields[0], set()).add(fields[3])
-    pins, specs = load_pins(), load_specs()
-    ours = {p["repo"].lower() for p in pins}
+    specs = load_specs()
+    ours = {repo.lower() for repo in load_sources()}
     read = sorted(ours & {repo.lower() for repo, uses in listed.items() if uses != {"erk"}})
     if read:
         raise Problem(f"tot has read {', '.join(read)}")
@@ -581,9 +591,9 @@ def look(repo, source, answer):
         git_dir.mkdir(parents=True, exist_ok=True)
         git(git_dir, "init", "-q", "--bare", ".")
         git(git_dir, "fetch", "-q", "--no-tags", f"https://github.com/{repo}", commit)
-    people, rows, dropped = g.people_of(git_dir, commit), [], Counter()
+    people, rows, dropped, texts = g.people_of(git_dir, commit), [], Counter(), {}
     for source_kind, at, path in flagged(repo, git_dir, commit):
-        if others_code(git_dir, at, path):
+        if others_code(git_dir, at, path, texts):
             dropped["in code of others"] += 1
             continue
         data = bounded(git_dir, source_kind, at, path)
@@ -591,9 +601,9 @@ def look(repo, source, answer):
             slices_of(data, {"repo": repo, "commit": at, "source": source_kind, "kind": doc_kind(source_kind, path), "path": path}, people, rows, dropped)
     files, lines = copyright_of(git_dir, commit)
     out = {"key": key, "rows": rows, "dropped": dropped, "licenses": files, "copyright": lines}
-    part = kept.with_suffix(".part")  # a run that stops here leaves no half-written answer to go on from
+    part = kept.with_suffix(".part")
     part.write_text(json.dumps(out), encoding="utf-8")
-    part.replace(kept)
+    part.replace(kept)  # so a run that is stopped leaves no half a file
     return out
 
 
@@ -642,51 +652,95 @@ def bounded(git_dir, source, commit, path=None):
 
 
 BUNDLED = re.compile(
-    r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|libs|node_modules|pods"
-    r"|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.min\.(js|css)(\.map)?$"
+    r"(?i)(^|/)(\.store|\.yarn|bower_components|carthage|deps|extern|external|externals|(web)?fonts?|font-?awesome[^/]*|libs"
+    r"|node_modules|pods|submodules|third[-_ ]?party|3rd[-_ ]?party|vendor|vendored|vendors)/|\.(min|pack)\.(js|css)(\.map)?$"
 )
-ELSEWHERE = re.compile(
-    rb"(?i)\b((BSD|[AL]?GPL|MPL|EPL|CDDL)([- ]?v?\d[\d.]*)?|ISC license|zlib license|public domain|boost software license)\b|general public license"
-    rb"|mozilla public|redistribution and use in source|creative commons|all rights reserved"
-    rb"|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0))"
+OTHER_LICENSE = re.compile(
+    rb"(?i)\b((0?BSD|[AL]?GPL|MPL|EPL|CDDL|FSL|BUSL|SSPL|OFL)([- ]?v?\d[\d.]*)?|CC[ -]BY|CC0|WTFPL)\b"
+    rb"|general public license|mozilla public|eclipse public|open font license|do what the f\S+ you want"
+    rb"|business source license|functional source license|server side public|elastic license|commons clause"
+    rb"|redistribution and use in source|creative ?commons|ISC license|zlib license|altered source versions|boost software license"
 )
+OTHER_HEADER = re.compile(rb"(?i:all rights reserved|non-?commercial|research (use |purposes? )?only|public domain|SPDX-License-Identifier:(?! *\(?(MIT|Apache-2\.0)))")
+# Only a project's own license file can say it is open; a notice, or a part's license, can only say it is not.
+OWN_LICENSE = re.compile(r"(?i)^((mit|apache)[-_. ]?(2|2\.0)?[-_. ]?)?(licen[sc]e|copying)")
+# A README's words that limit what the license covers, or what for.
+LIMITED = re.compile(rb"(?i)exclud|\bexcept (for|the|that|where)\b|non-?commercial|(not|no) (for )?commercial|research (use |purposes? )?only|does not (cover|apply)")
+LICENSE_FILE = re.compile(r"(?i)^(.*[-_. ]|third[-_ ]?party)?(un)?(licen[sc]es?|copying|copyrights?|notices?)([-_. ].*)?$")
+README_FILE = re.compile(r"(?i)^readme([-_. ].*)?$")
+SOURCE_FILE = re.compile(r"(?i)\.(c|cc|cpp|cs|css|go|h|java|js|json|kt|lua|m|php|png|ps1|py|rb|rs|scala|sh|svg|swift|toml|ts|tsx|vue|xml|ya?ml)$")
+MIT_GRANT = b"permission is hereby granted, free of charge, to any person obtaining a copy"
 
 
-def others_code(git_dir, commit, path):
-    """The file is in a folder that usually holds bundled code, or its first lines name another license. One
-    that the commit deletes is read as it was before, since the diff holds its text."""
+def others_code(git_dir, commit, path, texts):
+    """The file is in a folder that usually holds bundled code, its first lines name another license, or a
+    license file in a folder above it does. For a file the commit deleted, as it was before."""
     if BUNDLED.search(path):
         return True
     for at in (commit, f"{commit}^"):
         done = subprocess.run(["git", "-C", str(git_dir), "cat-file", "blob", f"{at}:{path}"], env=clean_env(), capture_output=True, check=False)
         if done.returncode == 0:
-            return ELSEWHERE.search(done.stdout[:4096]) is not None
-    return False
-
-
-# These name Apache-2.0 or MIT as the license a version gets later, or limit it.
-NOT_YET_OPEN = re.compile(rb"functional source license|business source license|commons clause")
-
-
-def permissive(text):
-    """A license file's text is that of MIT or Apache-2.0, and not of a license that only mentions one."""
-    text = b" ".join(text.split()).lower()
-    apache = b"apache license" in text and b"version 2.0" in text
-    mit = b"permission is hereby granted, free of charge, to any person obtaining a copy" in text
-    return (apache or mit) and not NOT_YET_OPEN.search(text)
+            head = done.stdout[:4096]
+            folders = ["/".join(path.split("/")[:n]) for n in range(1, path.count("/") + 1)]
+            return bool(OTHER_LICENSE.search(head) or OTHER_HEADER.search(head)) or any("no" in license_files(git_dir, at, f, texts) for f in folders)
+    raise Problem(f"{git_dir.name}: neither {commit} nor its parent has a file it changed")
 
 
 def licensed(git_dir, commit, texts):
-    """The commit has an MIT or Apache-2.0 license file at its root. `texts` keeps the answer per file."""
-    for line in git(git_dir, "ls-tree", commit).decode(errors="replace").splitlines():
+    """The commit's license files at the root are MIT or Apache-2.0 and name no other license, not even
+    for a part of the project, nor does the README where it speaks of the license."""
+    answers = license_files(git_dir, commit, "", texts)
+    return "yes" in answers and "no" not in answers
+
+
+def license_files(git_dir, commit, folder, texts):
+    """What the license files in a folder say, and at the root the README. `texts` keeps the answer per file."""
+    answers = set()
+    for line in git(git_dir, "ls-tree", f"{commit}:{folder}").decode(errors="replace").splitlines():
         meta, name = line.split("\t", 1)
         mode, kind, blob = meta.split(" ")
-        if kind == "blob" and mode != "120000" and re.match(r"(?i)(un)?(licen[sc]e|copying)", name):
-            if blob not in texts:
-                texts[blob] = permissive(git(git_dir, "cat-file", "blob", blob))
-            if texts[blob]:
-                return True
-    return False
+        readme = not folder and kind == "blob" and README_FILE.match(name)
+        if mode == "120000" or not (readme or LICENSE_FILE.match(name) and not SOURCE_FILE.search(name)):
+            continue
+        if kind != "blob":
+            answers.add("no")  # a folder of licenses: which one holds is not for a rule to say
+            continue
+        if blob not in texts:
+            data = git(git_dir, "cat-file", "blob", blob)
+            texts[blob] = readme_says(data) if readme else license_of(data)
+        answer = texts[blob]
+        if not readme and not OWN_LICENSE.match(name) and answer == "yes":
+            answer = "unsaid"
+        elif not readme and answer == "unsaid" and not re.search(r"(?i)notice|copyright", name):
+            answer = "no"  # a license, and not one of the two
+        answers.add(answer)
+    return answers
+
+
+def readme_says(data):
+    """`no` when a README names another license or a limit within two lines of the word license, else `unsaid`."""
+    lines = data.splitlines()
+    near = {m for n, line in enumerate(lines) if re.search(rb"(?i)licen[sc]e", line) for m in range(max(0, n - 2), n + 3)}
+    return "no" if any(OTHER_LICENSE.search(lines[n]) or LIMITED.search(lines[n]) for n in near if n < len(lines)) else "unsaid"
+
+
+def license_of(data):
+    """`yes` for an MIT or Apache-2.0 text, `no` for one that names another license, else `unsaid`."""
+    text = b" ".join(data.split())
+    if OTHER_LICENSE.search(text):
+        return "no"
+    text = text.lower()
+    apache = b"apache license" in text and b"version 2.0" in text
+    return "yes" if apache or MIT_GRANT in text else "unsaid"
+
+
+STATED = re.compile(r"(?i)(portions )?\bcopyright\b.*(\b(19|20)\d\d|\(c\)|©).*|^\W*copyright:?\s+(by\s+)?\[?[A-Z].*")
+NOT_STATED = re.compile(r"(?i)yyyy|name of|copyright (and|holders?|notices?|owners?|laws?|licen[sc]es?|statements?|interest|act)\b|badge|\bto your modif")
+ADDRESS = re.compile(
+    r"(?i)\S+@\S+|\S+\s*[\[(<]\s*at\s*[\])>]\s*\S+|\S+\s+at\s+\S+\.[a-z]{2,}\b"
+    r"|\S+\s*[\[(<]?\s*\b(at|dot)\b\s*[\])>]?\s*\S+\s*[\[(<]?\s*\bdot\b\s*[\])>]?\s*\w+"
+)
+MOST_LINES = 8
 
 
 def copyright_of(git_dir, commit):
@@ -699,14 +753,15 @@ def copyright_of(git_dir, commit):
             if git(git_dir, "cat-file", "-t", f"{commit}:{name}").strip() != b"blob":
                 continue
             for line in git(git_dir, "cat-file", "blob", f"{commit}:{name}").decode(errors="replace").splitlines():
-                stated = re.search(r"(?i)(portions )?\bcopyright\b(?=.*(\b(19|20)\d\d|\(c\)|©)).*", line)
-                if stated and "yyyy" not in stated[0] and "name of" not in stated[0].lower():
+                stated = STATED.search(line)
+                if stated and not NOT_STATED.search(stated[0]):
                     text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", stated[0])
-                    text = re.sub(r"\s*[<(][^>)]*(@|://| at )[^>)]*[>)]|\S+@\S+|https?://\S+|<[^>]*>", "", text)
-                    text = re.sub(r"[|`*\[\]]", "", text).strip(" ,-/#")[:160]
+                    text = re.sub(r"\s*[<(\[][^>)\]]*(@|://| at )[^>)\]]*[>)\]]|https?://\S+|<[^>]*>", "", text)
+                    text = re.sub(r"[|`*\[\]]", "", ADDRESS.sub("", text)).strip(" ,-/#")[:160]
                     lines.setdefault(re.sub(r"(?i)\(c\) ?|\W+$", "", text).lower(), text)
         if lines:
-            return files, list(lines.values())[:8]
+            more = [f"and {len(lines) - MOST_LINES} more in its files"] if len(lines) > MOST_LINES else []
+            return files, list(lines.values())[:MOST_LINES] + more
     return files, []
 
 

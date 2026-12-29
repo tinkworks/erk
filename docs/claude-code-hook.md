@@ -102,3 +102,6 @@ Windows). When a store exists its enrolled secrets are matched as kind `known` a
 `[ERK:known:<digest>]`; the label is never printed. An absent store directory behaves as built-in
 detectors only and is never created. A store whose `key` file is missing or whose `known.json` is
 malformed fails closed with exit `2`.
+
+Strings you marked with `erk harmless add` ([harmless.md](harmless.md)) are not flagged by the hook either. If
+the agent must not add marks itself, deny it `erk harmless` and writes to the state directory.

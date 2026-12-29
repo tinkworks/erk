@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use crate::anchors::{Anchors, PrefixId};
 use crate::classifier::{Classifier, DecisionPolicy};
+use crate::known::Harmless;
 use crate::report::Kind;
 
 /// Where one detector reports what it found: an append-only list of byte ranges of the input.
@@ -316,6 +317,18 @@ pub fn builtin_with_classifier(classifier: Box<dyn Classifier>, policy: Decision
     let mut all = crate::formats::detectors();
     all.extend(crate::context::detectors());
     all.extend(crate::entropy::detectors_with_classifier(classifier, policy));
+    all
+}
+
+/// The [`builtin`] detectors, of which the entropy detector drops the strings in `harmless`; with a
+/// `classifier`, it asks that about the others as in [`builtin_with_classifier`].
+///
+/// Only the entropy detector's tokens can be dropped. What a provider-format, context or
+/// known-secret detector finds is reported even if it is marked as harmless.
+pub fn builtin_with_harmless(harmless: Harmless, classifier: Option<(Box<dyn Classifier>, DecisionPolicy)>) -> Vec<Box<dyn Detector>> {
+    let mut all = crate::formats::detectors();
+    all.extend(crate::context::detectors());
+    all.extend(crate::entropy::detectors_with_harmless(harmless, classifier));
     all
 }
 

@@ -90,6 +90,8 @@ mod report;
 mod report_doc;
 mod scan;
 mod stream;
+#[cfg(test)]
+mod test_time;
 mod work;
 
 pub use blocks::Blocks;
@@ -97,10 +99,10 @@ pub use classifier::{
     CONTEXT_BYTES, Classifier, ClassifyError, Context, Decision, DecisionPolicy, FeatureContribution, Verdict, classify_decision,
 };
 pub use context::Field;
-pub use detect::{Detector, Hits, builtin, builtin_with_classifier};
+pub use detect::{Detector, Hits, builtin, builtin_with_classifier, builtin_with_harmless};
 pub use error::{Limits, ScanError};
 pub use known::{
-    EnrollError, Entry, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
+    EnrollError, Entry, Harmless, KEY_LEN, Key, KeyError, Known, KnownHit, MAX_SECRET_LEN, MIN_SECRET_LEN, Matcher, MatcherError, Record,
     RecordError, TAG_LEN, WINDOW_LEN, enroll,
 };
 pub use report::{Finding, Kind, KindName, Placeholder, REPORT_JSON_VERSION, Report};
