@@ -1237,10 +1237,10 @@ mod tests {
         fn a_dismissal_does_not_hide_a_password_beside_it() {
             struct Dismiss(Vec<u8>);
             impl Classifier for Dismiss {
-                fn model_id(&self) -> &str {
+                fn model_id(&self) -> &'static str {
                     "dismiss-one"
                 }
-                fn model_version(&self) -> &str {
+                fn model_version(&self) -> &'static str {
                     "test"
                 }
                 fn classify(&self, candidate: &[u8], _: &Context<'_>) -> Result<Decision, ClassifyError> {
