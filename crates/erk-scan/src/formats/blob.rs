@@ -674,6 +674,6 @@ pub(crate) mod tests {
             let text = piece.repeat((1 << 20) / piece.len());
             let _ = (Scanner::default().blocks_of(text.as_bytes(), 0), hits(&text));
         }
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_time::cap(20), "{:?}", started.elapsed());
     }
 }

@@ -1158,7 +1158,7 @@ fn scans_in_linear_time(units: &[&str]) {
         let started = std::time::Instant::now();
         let scan = Scanner::default().scan(text.as_bytes());
         assert!(scan.is_ok() || scan == Err(ScanError::TooManyHits { limit: Limits::DEFAULT_MAX_HITS }), "{unit:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{unit:?}: {:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_time::cap(60), "{unit:?}: {:?}", started.elapsed());
     }
 }
 
@@ -1264,7 +1264,7 @@ fn scans_chain_in_linear_time(heads: &[&str], unit: &str) {
         let text = format!("{head}{}", unit.repeat((1_usize << 20).checked_div(unit.len()).unwrap_or(0)));
         assert!(Scanner::default().scan(text.as_bytes()).is_ok(), "{head:?}");
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    assert!(started.elapsed() < crate::test_time::cap(60), "{:?}", started.elapsed());
 }
 
 #[test]

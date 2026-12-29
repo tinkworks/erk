@@ -55,3 +55,13 @@ slow-timeout = { period = "30s", terminate-after = 4 }
 
 [profile.ci.junit]
 path = "junit.xml"
+
+# scripts/stress.sh: more threads than cores under a CPU and fork burner, so the CPU-heavy tests take
+# many times longer. The limit only catches a hang. An override, because the default profile's
+# overrides outrank a profile's own `slow-timeout`.
+[profile.stress]
+fail-fast = false
+
+[[profile.stress.overrides]]
+filter = "all()"
+slow-timeout = { period = "60s", terminate-after = 10 }
