@@ -1232,6 +1232,36 @@ mod tests {
             }
         }
 
+        /// A classifier's dismissal ended the reading of the word too, as a mark did.
+        #[test]
+        fn a_dismissal_does_not_hide_a_password_beside_it() {
+            struct Dismiss(Vec<u8>);
+            impl Classifier for Dismiss {
+                fn model_id(&self) -> &'static str {
+                    "dismiss-one"
+                }
+                fn model_version(&self) -> &'static str {
+                    "test"
+                }
+                fn classify(&self, candidate: &[u8], _: &Context<'_>) -> Result<Decision, ClassifyError> {
+                    Ok(if candidate == self.0 { decision(0.0, 1.0) } else { decision(0.99, 0.99) })
+                }
+            }
+            let candidate = token(411, 24);
+            let beside = ["x7$Kq!", "2@pL#", "9vZm4&"].concat();
+            let classifier = Box::new(Dismiss(candidate.clone().into_bytes()));
+            let scanner = Scanner::with_classifier(classifier, DecisionPolicy::DEFAULT);
+            for text in [format!("{beside}:{candidate}"), format!("{candidate}:{beside}"), format!("{beside}:{candidate}:{beside}")] {
+                let before = Scanner::default().scan(text.as_bytes()).expect("scans");
+                assert!(!contains(&before.redacted, beside.as_bytes()), "found with no classifier");
+                let after = scanner.scan(text.as_bytes()).expect("scans");
+                assert!(!contains(&after.redacted, beside.as_bytes()), "hidden by the dismissal");
+                assert!(contains(&after.redacted, candidate.as_bytes()));
+                let again = scanner.scan(&after.redacted).expect("scans");
+                assert_eq!(again.redacted, after.redacted);
+            }
+        }
+
         #[test]
         fn only_the_entropy_detector_heeds_a_mark() {
             let pat = format!("ghp_{}", token(403, 36));

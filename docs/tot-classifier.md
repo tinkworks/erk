@@ -155,8 +155,8 @@ state:
 
 `Keep` means keep the detector's result: the candidate is redacted and reported exactly as the
 entropy detector does today. `Suppress` means the detector drops the candidate, so it is not
-redacted or reported; a suppressed base64-adjacent candidate also stops that stretch from being
-read again as a password. Errors, invalid values, low confidence and the gray band all fail safe
+redacted or reported; what stands beside it is still read, a password included, as it is beside a
+reported one. Errors, invalid values, low confidence and the gray band all fail safe
 to keep. A panic from a classifier is caught in the entropy seam and treated the same way (keep),
 though implementations must not panic and an abort-panic build cannot catch it.
 
