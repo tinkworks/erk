@@ -1,5 +1,5 @@
-# SHA-256 of slices a reader took out: a string in them is, or may be, a credential, or the text may not be
-# under MIT or Apache-2.0 (corpus/README.md).
+# SHA-256 of slices taken out after `pick` chose them: for a string that is, or may be, a credential, for text
+# that may not be under MIT or Apache-2.0, or after a look at the paths (corpus/README.md).
 001241fd80cbf5981dc6a86a5715d2a5d91e7d7813bc3be3dd16f08d1cfdb973
 0020415258acb8ac7228ae2f9ea5e1eb084e6f89c11b8c53f2eaa794c4d6c116
 00ace22679791de8ff390fef949f8e21a0e3b30d39426b28165109493349d5d1

@@ -194,7 +194,7 @@ def made_up(specs):
 
 
 def load_excluded(path=EXCLUDED):
-    """The digests of slices that a reader found to hold a credential, or something that may be one."""
+    """The digests of slices taken out after `pick` chose them; `corpus/README.md` gives the reasons."""
     digests = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
     if digests != sorted(set(digests)) or not all(map(DIGEST_RE.match, digests)):
         raise Problem(f"{path.name}: needs sorted digests, each once")
