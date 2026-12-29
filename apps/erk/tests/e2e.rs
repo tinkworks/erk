@@ -1671,7 +1671,7 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
     assert_eq!(String::from_utf8_lossy(&out), "");
 
     // A value that a URL encodes is read differently on its own, and can be marked in its URL.
-    let url = format!("https://a.example/?q={}%2B{}", random_looking("kL8"), random_looking("mN9"));
+    let url = ["https://a.example/?q=", "Xk7kL8Qw9Z", "%2B", "tLm5Rv8Bn2H", "j6Pd4Ys1Gc0"].concat();
     assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(1));
     assert_eq!(add(&url, &["--label", "query"]).1, "marked query\n");
     assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(0));
