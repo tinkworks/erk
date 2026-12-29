@@ -59,6 +59,8 @@ How CI is laid out, what a red main means and how to forward-fix it.
   own error, and all of them finish even when one fails. They share a job because every job waits
   for a runner: a pull request uses five (`static`, `lint`, `cross`, `test`, `ci`), and one for each of
   `attest` and `perf`, which `ci` does not wait for.
+  On pull requests only, it also runs `nagz`, which reads what the change adds for clippy's lints without
+  compiling it. That step is advisory: it warns and never fails the job.
 - **`cross`** lints the macOS and Windows code and runs the loom tests. `lint` and `test` decide when a
   pull request is done, so what needs neither's build runs beside them.
 - **`semver`** gets a runner only once a crate has a release. `static` looks that up, so from then on
