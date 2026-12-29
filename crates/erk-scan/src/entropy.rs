@@ -572,7 +572,7 @@ impl Entropy {
             let more = padded < part.end && input.get(padded).is_some_and(|&b| is_base64(b) || b == b'=');
             let end = if more { body_end } else { padded };
             match self.token(input, at..body_end, end, word, hits) {
-                Piece::Hit | Piece::Marked => {
+                Piece::Hit | Piece::Dropped => {
                     if !claimed {
                         self.symbols(input, stretch..at, word, hits);
                     }
@@ -633,14 +633,18 @@ impl Entropy {
             return Piece::Miss;
         }
         let candidate = Candidate { input, range: body.start..end, word: word.clone(), charset };
+        // A mark comes first, so that it holds for a candidate the exclusions would claim.
         if self.marked(&candidate) {
-            return Piece::Marked;
+            return Piece::Dropped;
         }
-        if !is_excluded(&candidate) && self.judge(&candidate) {
-            hits.push(candidate.range);
-            return Piece::Hit;
+        if is_excluded(&candidate) {
+            return Piece::Claimed;
         }
-        Piece::Claimed
+        if !self.judge(&candidate) {
+            return Piece::Dropped;
+        }
+        hits.push(candidate.range);
+        Piece::Hit
     }
 
     /// True if `bytes` is long enough, mixed enough and of high enough entropy for `charset`.
@@ -658,9 +662,9 @@ impl Entropy {
 enum Piece {
     /// A secret, pushed.
     Hit,
-    /// A string marked as harmless. It ends the stretch as a hit does, so what stands beside it is
-    /// read as it was before the mark.
-    Marked,
+    /// A hit that a mark or the classifier dropped. It ends the stretch as a hit does, so what
+    /// stands beside it is read as it was before.
+    Dropped,
     /// Random but no secret (an exclusion), or base64 of PEM text with no secret in it (a
     /// certificate, a public key): the stretch it is in is not read as a password, which would find
     /// the same shape again.
