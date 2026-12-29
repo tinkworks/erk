@@ -273,7 +273,8 @@ directory on Unix. `--state-dir <DIR>` (accepted before or after the subcommand,
 and `redact`) selects the directory; without it erk uses `$XDG_DATA_HOME/erk` if `XDG_DATA_HOME`
 is set and non-empty, else `$HOME/.local/share/erk` on Unix or `%APPDATA%\erk` on Windows. An empty
 file, `.known.json.lock`, stays beside the store. The key is separate from the store and never leaves
-its file; lose it and the store is useless, so re-enroll from the sources.
+its file; lose it and the store is useless: remove `known.json` and `harmless.json`, then
+re-enroll from the sources.
 
 `scan` and `redact` load the store when it exists and match each enrolled secret as kind
 `known`, with placeholder `[ERK:known:<digest>]`; the label is in the report (`label <label>` in

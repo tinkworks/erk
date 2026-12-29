@@ -69,14 +69,12 @@ fn builtin_scanner(classifier: Option<Box<dyn Classifier>>) -> Scanner {
 /// and never make a second key.
 pub(crate) fn check_key(state_dir: &Path) -> Result<(), String> {
     let key_path = state_dir.join("key");
-    if path_exists(&key_path)? {
-        return Ok(());
-    }
     for (file, name, unmatched) in [(KNOWN_FILE, "known", "known secrets"), (HARMLESS_FILE, "harmless", "strings marked as harmless")] {
         let store_path = state_dir.join(file);
-        if path_exists(&store_path)? {
+        // The store first: a first use at the same time makes the key before the store.
+        if path_exists(&store_path)? && !path_exists(&key_path)? {
             return Err(format!(
-                "erk: {name} store {} has no key file {}; {unmatched} cannot be matched (re-enroll or remove the store)",
+                "erk: {name} store {} has no key file {}; {unmatched} cannot be matched (put the key back, or remove the store and add them again)",
                 store_path.display(),
                 key_path.display()
             ));

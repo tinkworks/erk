@@ -162,8 +162,9 @@ fn still_found(state_dir: &Path, input: &[u8], range: &Range<usize>, place: &str
     let scan = |text: &[u8]| scanner.scan(text).map_err(|err| format!("erk: {err}"));
     let also = |found: &Finding| format!("erk: the string at {place} is also found as `{}`, so it cannot be marked", found.kind());
     // On its own first: in the text, a longer finding around it may hide that a detector finds it.
+    // A `high-entropy` finding there says nothing: a URL's value, say, is read differently outside its URL.
     let alone = scan(input.get(range.clone()).unwrap_or_default())?;
-    if let Some(found) = alone.report.findings().first() {
+    if let Some(found) = alone.report.findings().iter().find(|found| found.kind().name() != MARKABLE) {
         return Err(also(found));
     }
     let after = scan(input)?;
