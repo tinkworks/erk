@@ -52,4 +52,6 @@ library API, logged, or written into the store.
   `false` when absent.
 - `Store::list(&self) -> Vec<&str>`: sorted labels only, never secrets or lengths.
 - `Store::entries(&self) -> &[Entry]`: the in-memory entries for the matcher (issue #10).
+- `Store::harmless(&self) -> Harmless`: the entries as strings marked as harmless, for a store that
+  holds those in a file of its own ([docs/harmless.md](../../docs/harmless.md)).
 - `StoreError` and `EnrollError`: typed errors; no error quotes a secret or file content.
