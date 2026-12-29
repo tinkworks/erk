@@ -102,9 +102,10 @@ schema and versioning.
 Exit codes are the same for both: `0` when nothing was found, `1` when at least one secret was
 found (for `redact` the redacted output is still written), and `2` on error, with the message
 on stderr and nothing on stdout. When a store exists, `scan` and `redact` match its enrolled
-secrets; if `<state-dir>/known.json` exists without its `key` file, or either file is malformed,
-they exit `2` rather than silently skipping the known secrets, and scanning never creates the
-store directory, key or store file.
+secrets and leave out the [strings marked as harmless](#strings-that-are-harmless); if
+`<state-dir>/known.json` or `<state-dir>/harmless.json` exists without the `key` file, or any of the
+three is malformed, they exit `2` rather than silently skipping a list, and scanning never creates the
+store directory, key or store files.
 
 ### Report JSON
 

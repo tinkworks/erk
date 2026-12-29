@@ -1552,6 +1552,19 @@ fn scan_and_redact_help_document_exit_codes_and_the_best_effort_limit() {
     }
 }
 
+#[test]
+fn state_dir_help_names_every_file_that_can_stop_a_scan() {
+    for command in ["scan", "redact", "hook"] {
+        let (code, out, _) = run_erk(&[command, "--help"], b"");
+        assert_eq!(code, Some(0), "{command} --help");
+        let text = String::from_utf8_lossy(&out);
+        let state_dir = text.split("--state-dir <DIR>").nth(1).expect("--state-dir in the help");
+        for file in ["`known.json`", "`harmless.json`", "`key`"] {
+            assert!(state_dir.contains(file), "{command} --help doesn't name {file}: {text}");
+        }
+    }
+}
+
 /// A runtime-built value that looks nothing like a source literal, so `make eval` never sees it.
 fn known_secret(tag: &str) -> String {
     format!("{}{}", tag.repeat(8), "q7Z".repeat(4))
