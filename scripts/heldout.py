@@ -82,8 +82,9 @@ class Problem(Exception):
 
 
 def clean_env():
+    """No attributes of the machine: Apple's git has some that change the `@@` lines of a diff (`*.m diff=objc`)."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return env | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    return env | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_ATTR_NOSYSTEM": "1"}
 
 
 def git(repo, *args):
