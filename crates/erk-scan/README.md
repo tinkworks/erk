@@ -259,9 +259,12 @@ enough that it cannot hide a real secret:
   read like Rust between them. The type must be a primitive, `String`, `Uuid`, `Arc`, `Box`, `Option`,
   `Rc`, `Vec`, or a name in camel case of up to four words, letters only, with `key` or a secret word
   among them; up to three modules in lower case may come before it (`auth::Token`). Any other value
-  there is a hit (`token: hunter2`, `token: Hunter`), and so is a type in a `fn` written over several
-  lines, or on a line with no declaration above it, as in an edit of that line alone. A literal that is
-  itself such a name (`token: SecretHunter`, `token: hunter::Token`) is missed there.
+  there is a hit (`token: hunter2`, `token: Hunter`). On a line that holds only the field, with no
+  declaration above it, as in an edit of that line alone or in a `fn` written over several lines, only a
+  type that can't pass for a password is no hit: `String`, `Uuid` or another of the well-known names, one
+  after its modules (`token: auth::Token`), or a generic (`token: Option<Secret>`). A name alone
+  (`token: SecretToken`) is a hit there. A literal that is itself such a type is missed:
+  `token: SecretHunter` in a declaration, `token: hunter::Token` also on its own line.
 - **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions
   permission. `id-token=write`, any other value under `id-token`, and `write` under any other secret
   name are hits.

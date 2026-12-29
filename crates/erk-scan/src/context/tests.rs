@@ -2664,8 +2664,56 @@ fn issue_154_a_type_name_on_a_line_in_no_struct_is_a_hit() {
     let head = "struct Frame {\n";
     check(&format!("{head}- token: SecretToken"), &format!("{head}- token: [ERK:yaml-secret]"), &[YAML]);
     check(&format!("{head}let token: SecretToken"), &format!("{head}let token: [ERK:secret-assignment]"), &[ASSIGN]);
-    for bare in ["Uuid", "auth::Token"] {
-        check(&format!("token: {bare}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+}
+
+#[test]
+fn issue_154_a_plain_type_on_a_line_of_its_own_is_no_hit() {
+    for of in ["Uuid", "auth::Token", "String", "Option<Secret>", "Arc<crate::auth::Token>"] {
+        for (head, tail) in [
+            ("", ""),
+            ("", "\n"),
+            ("    ", ",\n"),
+            ("    pub ", ",\r\n"),
+            ("    pub(crate) ", ", // why\n"),
+            ("fn new(\n    a: u8,\n    ", ",\n) {}\n"),
+        ] {
+            clean(&format!("{head}token: {of}{tail}"));
+        }
+    }
+}
+
+#[test]
+fn issue_154_a_literal_on_a_line_of_its_own_is_a_hit() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    for value in [
+        "hunter2x",
+        "SecretToken",
+        "Uuid2",
+        "uuid",
+        "UUID",
+        "Uuid-hunter",
+        "Uuid,hunter2x",
+        "auth::Hunter",
+        "auth::hunter2x",
+        "auth::Token2",
+        "hunter2x::Token",
+        "auth::Token::hunter2x",
+        "a::b::c::d::Token",
+        "::Token",
+        "auth:Token",
+        "Option<hunter2x>",
+        "Option<Hunter>",
+        "Hunter<Uuid>",
+        "Option<Secret>hunter2x",
+    ] {
+        check(&format!("token: {value}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+        assert_eq!(scan(&format!("    pub token: {value},\n")).1, [ASSIGN], "{value}");
+    }
+    check(&format!("token: {key}\n"), "token: [ERK:github-pat]\n", &["github-pat"]);
+    check(&format!("token: {key},\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+    // Not a field alone on its line, or not after a `: `.
+    for text in ["token=Uuid\n", "token: \"Uuid\"\n", "- token: Uuid\n", "TOKEN=auth::Token\n"] {
+        assert_eq!(scan(text).1.len(), 1, "{text}");
     }
 }
 
