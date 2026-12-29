@@ -204,21 +204,27 @@ pub(crate) struct Candidate<'a> {
 }
 
 impl Entropy {
+    /// True if a person marked the candidate's bytes, padding included, as harmless.
+    fn marked(&self, candidate: &Candidate<'_>) -> bool {
+        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
+        self.harmless.as_deref().is_some_and(|harmless| harmless.contains(bytes))
+    }
+
     /// The last word on a [`Candidate`]: true to keep (report) the detector's hit.
     ///
-    /// A candidate whose bytes, padding included, a person marked as harmless is dropped first.
+    /// A candidate that a person marked as harmless ([`Self::marked`]) is dropped first.
     /// With no classifier attached every other candidate is kept, with no call and no allocation. With
     /// one, the candidate's hit range is passed with at most [`CONTEXT_BYTES`] bytes on each side
     /// to the classifier; only a valid, low-score, confident decision suppresses the hit. Errors,
     /// invalid decisions, invalid policies, low confidence and classifier panics all keep it.
     fn judge(&self, candidate: &Candidate<'_>) -> bool {
-        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
-        if self.harmless.as_deref().is_some_and(|harmless| harmless.contains(bytes)) {
+        if self.marked(candidate) {
             return false;
         }
         let Some(classifier) = self.classifier.as_deref() else {
             return true;
         };
+        let bytes = candidate.input.get(candidate.range.clone()).unwrap_or_default();
         let context = Context::around(candidate.input, candidate.range.clone(), HighEntropy::NAME, CONTEXT_BYTES);
         let Ok(outcome) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| classifier.classify(bytes, &context))) else {
             return true;
@@ -566,7 +572,7 @@ impl Entropy {
             let more = padded < part.end && input.get(padded).is_some_and(|&b| is_base64(b) || b == b'=');
             let end = if more { body_end } else { padded };
             match self.token(input, at..body_end, end, word, hits) {
-                Piece::Hit => {
+                Piece::Hit | Piece::Marked => {
                     if !claimed {
                         self.symbols(input, stretch..at, word, hits);
                     }
@@ -627,6 +633,9 @@ impl Entropy {
             return Piece::Miss;
         }
         let candidate = Candidate { input, range: body.start..end, word: word.clone(), charset };
+        if self.marked(&candidate) {
+            return Piece::Marked;
+        }
         if !is_excluded(&candidate) && self.judge(&candidate) {
             hits.push(candidate.range);
             return Piece::Hit;
@@ -649,6 +658,9 @@ impl Entropy {
 enum Piece {
     /// A secret, pushed.
     Hit,
+    /// A string marked as harmless. It ends the stretch as a hit does, so what stands beside it is
+    /// read as it was before the mark.
+    Marked,
     /// Random but no secret (an exclusion), or base64 of PEM text with no secret in it (a
     /// certificate, a public key): the stretch it is in is not read as a password, which would find
     /// the same shape again.

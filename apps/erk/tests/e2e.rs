@@ -1664,8 +1664,11 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
     let (code, out, err) = add(&format!("see {value} here"), &[]);
     assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
     assert!(err.contains("`known`"), "{err}");
+    // Nor inside a longer finding, which has a kind of its own.
+    let (code, out, err) = add(&format!("x7(!{value},2@pL,9v#Zm4"), &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
     let (_, out, _) = run_erk_env(&["harmless", "--state-dir", state, "list"], b"", &[]);
-    assert!(out.is_empty());
+    assert_eq!(String::from_utf8_lossy(&out), "");
 
     // A label is used once.
     let two = random_looking("gH6");
@@ -1677,7 +1680,7 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
     // Without its key the store matches nothing, so every command stops instead.
     std::fs::remove_file(dir.join("key")).expect("remove key");
     std::fs::remove_file(dir.join("known.json")).expect("remove known store");
-    for args in [&["harmless", "list"][..], &["harmless", "add"], &["scan"], &["redact"]] {
+    for args in [&["harmless", "list"][..], &["harmless", "add"], &["known", "list"], &["scan"], &["redact"]] {
         let (code, out, err) = run_erk_env(&[args, &["--state-dir", state]].concat(), two.as_bytes(), &[]);
         assert_eq!((code, out.len()), (Some(2), 0), "{args:?}");
         assert!(String::from_utf8_lossy(&err).contains("has no key file"), "{args:?}");

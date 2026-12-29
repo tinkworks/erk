@@ -1216,6 +1216,22 @@ mod tests {
             }
         }
 
+        /// A mark ended the reading of the word it is in, so a password beside it was no longer found.
+        #[test]
+        fn a_mark_does_not_hide_a_password_beside_it() {
+            let candidate = token(410, 24);
+            let password = ["x7$Kq!2@", "pL#9vZm4&"].concat();
+            let scanner = Scanner::new(builtin_with_harmless(marked(&[&candidate]).0, None));
+            for text in [format!("{password}:{candidate}"), format!("{candidate}:{password}"), format!("{password}:{candidate}:{password}")]
+            {
+                let before = Scanner::default().scan(text.as_bytes()).expect("scans");
+                let after = scanner.scan(text.as_bytes()).expect("scans");
+                assert!(!contains(&before.redacted, password.as_bytes()), "found unmarked");
+                assert!(!contains(&after.redacted, password.as_bytes()), "hidden by the mark");
+                assert!(contains(&after.redacted, candidate.as_bytes()));
+            }
+        }
+
         #[test]
         fn only_the_entropy_detector_heeds_a_mark() {
             let pat = format!("ghp_{}", token(403, 36));

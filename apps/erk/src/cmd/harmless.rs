@@ -6,13 +6,14 @@
 
 #![deny(clippy::arithmetic_side_effects)]
 
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use erk_scan::{Finding, MAX_SECRET_LEN};
 use erk_store::Store;
 
-use super::io::{HARMLESS_FILE, Lines, existing_store};
+use super::io::{HARMLESS_FILE, Lines, existing_store, open_store};
 
 /// The one kind of finding that can be marked.
 const MARKABLE: &str = "high-entropy";
@@ -121,7 +122,6 @@ fn run_inner(args: &Args) -> Result<u8, String> {
 
 fn mark(state_dir: &Path, add: &AddArgs) -> Result<(), String> {
     let (_, input) = super::io::read_input(add.file.as_deref())?;
-    // Fails if a store has no key, so the key made below is never a second one.
     let before = super::io::scan(&input, Some(state_dir))?;
     let (finding, place) = choose(before.report.findings(), &input, add.at)?;
     let range = finding.range();
@@ -129,31 +129,51 @@ fn mark(state_dir: &Path, add: &AddArgs) -> Result<(), String> {
         return Err(format!("erk: the string at {place} is longer than {MAX_SECRET_LEN} bytes and cannot be marked"));
     }
     let text = input.get(range.clone()).unwrap_or_default();
-    let mut store = Store::open(state_dir.join(HARMLESS_FILE), state_dir.join("key")).map_err(|err| format!("erk: {err}"))?;
+    let mut store = open_store(state_dir, HARMLESS_FILE)?;
     let label = add.label.clone().unwrap_or_else(|| free_label(&store.list()));
     store.add(&label, text).map_err(|err| match err {
         erk_store::StoreError::DuplicateLabel => format!("erk: label `{label}` already exists"),
         err => format!("erk: {err}"),
     })?;
-
-    // What still covers the string now that it is marked.
-    let after = super::io::scan(&input, Some(state_dir))?;
-    let left = after.report.findings().iter().find(|left| left.range().start < range.end && range.start < left.range().end);
-    match left {
-        Some(left) if left.kind().name() != MARKABLE || left.range() == range => {
-            store.remove(&label).map_err(|err| format!("erk: {err}"))?;
-            Err(format!("erk: the string at {place} is also found as `{}`, so it cannot be marked; nothing was added", left.kind()))
-        }
-        left => {
-            super::io::write_stdout(format!("marked {label}\n").as_bytes())?;
-            if let Some(left) = left {
-                let (line, column) = Lines::new(&input).line_col(left.range().start);
-                eprintln!(
-                    "erk: the string is still part of a longer one, reported at {line}:{column}; if all of that is harmless too, mark it as well"
-                );
-            }
+    // Said and kept, or neither.
+    let told = still_found(state_dir, &input, &range, &place).and_then(|left| {
+        super::io::write_stdout(format!("marked {label}\n").as_bytes())?;
+        Ok(left)
+    });
+    match told {
+        Ok(Some(longer)) => {
+            eprintln!(
+                "erk: the string is still part of a longer one, reported at {longer}; if all of that is harmless too, mark it as well"
+            );
             Ok(())
         }
+        Ok(None) => Ok(()),
+        Err(message) => match store.remove(&label) {
+            Ok(_) => Err(format!("{message}; nothing was marked")),
+            Err(err) => Err(format!("{message}; and the mark `{label}` could not be taken back: {err}")),
+        },
+    }
+}
+
+/// Now that the string at `range` is marked, where a longer one that holds it is reported, if one is.
+/// An error if another detector finds the string: the mark would have no effect on that.
+fn still_found(state_dir: &Path, input: &[u8], range: &Range<usize>, place: &str) -> Result<Option<String>, String> {
+    let scanner = super::io::scanner(Some(state_dir))?;
+    let scan = |text: &[u8]| scanner.scan(text).map_err(|err| format!("erk: {err}"));
+    let also = |found: &Finding| format!("erk: the string at {place} is also found as `{}`, so it cannot be marked", found.kind());
+    // On its own first: in the text, a longer finding around it may hide that a detector finds it.
+    let alone = scan(input.get(range.clone()).unwrap_or_default())?;
+    if let Some(found) = alone.report.findings().first() {
+        return Err(also(found));
+    }
+    let after = scan(input)?;
+    match after.report.findings().iter().find(|left| left.range().start < range.end && range.start < left.range().end) {
+        Some(left) if left.kind().name() != MARKABLE || left.range() == *range => Err(also(left)),
+        Some(left) => {
+            let (line, column) = Lines::new(input).line_col(left.range().start);
+            Ok(Some(format!("{line}:{column}")))
+        }
+        None => Ok(None),
     }
 }
 

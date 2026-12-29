@@ -64,27 +64,41 @@ fn builtin_scanner(classifier: Option<Box<dyn Classifier>>) -> Scanner {
     }
 }
 
+/// Refuses a state directory that has a store and no key file, naming the store: the key cannot be
+/// made again, so nothing in the store would match. We fail closed instead of skipping it silently,
+/// and never make a second key.
+pub(crate) fn check_key(state_dir: &Path) -> Result<(), String> {
+    let key_path = state_dir.join("key");
+    if path_exists(&key_path)? {
+        return Ok(());
+    }
+    for (file, name, unmatched) in [(KNOWN_FILE, "known", "known secrets"), (HARMLESS_FILE, "harmless", "strings marked as harmless")] {
+        let store_path = state_dir.join(file);
+        if path_exists(&store_path)? {
+            return Err(format!(
+                "erk: {name} store {} has no key file {}; {unmatched} cannot be matched (re-enroll or remove the store)",
+                store_path.display(),
+                key_path.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The store at `<state_dir>/<file>`, or `None` if there is neither that file nor a key; creates
 /// nothing. A key with no store file is still checked, and gives an empty store.
-///
-/// A store whose key file is missing is an error: the key cannot be made again, so nothing in the
-/// store would match, and we fail closed instead of skipping it silently.
 pub(crate) fn existing_store(state_dir: &Path, file: &str) -> Result<Option<Store>, String> {
-    let store_path = state_dir.join(file);
-    let key_path = state_dir.join("key");
-    let store_exists = path_exists(&store_path)?;
-    if !path_exists(&key_path)? {
-        if !store_exists {
-            return Ok(None);
-        }
-        let (name, unmatched) = if file == HARMLESS_FILE { ("harmless", "strings marked as harmless") } else { ("known", "known secrets") };
-        return Err(format!(
-            "erk: {name} store {} has no key file {}; {unmatched} cannot be matched (re-enroll or remove the store)",
-            store_path.display(),
-            key_path.display()
-        ));
+    check_key(state_dir)?;
+    if !path_exists(&state_dir.join("key"))? {
+        return Ok(None);
     }
-    Store::open(&store_path, &key_path).map(Some).map_err(|err| format!("erk: {err}"))
+    open_store(state_dir, file).map(Some)
+}
+
+/// Opens the store at `<state_dir>/<file>`, making the key if the directory has no store yet.
+pub(crate) fn open_store(state_dir: &Path, file: &str) -> Result<Store, String> {
+    check_key(state_dir)?;
+    Store::open(state_dir.join(file), state_dir.join("key")).map_err(|err| format!("erk: {err}"))
 }
 
 /// Builds the scanner for a run from `state_dir` without creating or changing anything.
