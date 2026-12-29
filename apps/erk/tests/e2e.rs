@@ -1672,9 +1672,9 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
 
     // A value that a URL encodes is read differently on its own, and can be marked in its URL.
     let url = format!("https://a.example/?q={}%2B{}", random_looking("kL8"), random_looking("mN9"));
-    assert_eq!(erk(&["scan", "--state-dir", state], url.as_bytes()).0, Some(1));
+    assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(1));
     assert_eq!(add(&url, &["--label", "query"]).1, "marked query\n");
-    assert_eq!(erk(&["scan", "--state-dir", state], url.as_bytes()).0, Some(0));
+    assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(0));
 
     // A label is used once.
     let two = random_looking("gH6");
