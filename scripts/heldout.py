@@ -82,8 +82,11 @@ class Problem(Exception):
 
 
 def clean_env():
+    """No attributes of the machine or the user: they change the `@@` lines of a diff. Apple's git has `*.m diff=objc`."""
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    return env | {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    env |= {"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_ATTR_NOSYSTEM": "1"}
+    # Git reads ~/.config/git/attributes even without a user config, unless this names another file.
+    return env | {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.attributesFile", "GIT_CONFIG_VALUE_0": os.devnull}
 
 
 def git(repo, *args):

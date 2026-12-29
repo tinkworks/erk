@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Tests for the license filters of heldout.py's `pick`, on a scratch repository and without a network.
+# Tests for heldout.py on a scratch repository and without a network: the license filters of `pick`, and
+# that a diff is the same on every machine.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 
@@ -157,6 +158,18 @@ class Filters(unittest.TestCase):
         self.assertEqual(heldout.copyright_of(self.repo, commit)[1], ["Copyright (c) 2011 A Name", "Copyright 2012 B", "Copyright C Name"])
         many = "".join(f"Copyright 2000 N{n}\n" for n in range(11))
         self.assertEqual(heldout.copyright_of(self.repo, self.commit(LICENSE=many))[1][-1], "and 3 more in its files")
+
+    def test_a_diff_does_not_depend_on_the_machines_or_the_users_attributes(self):
+        # Apple's git ships `*.m diff=objc`, and a user can set it: it would name the method after `@@`, not the line git takes by default.
+        lines = "- (void)method\nint line;\n" + "    code\n" * 9
+        self.commit(**{"a.m": lines})
+        commit = self.commit(**{"a.m": lines + "    more\n"})
+        home = self.repo.parent / "home"
+        (home / ".config" / "git").mkdir(parents=True)
+        (home / ".config" / "git" / "attributes").write_text("*.m diff=objc\n")
+        with mock.patch.dict(os.environ, HOME=str(home)):
+            os.environ.pop("XDG_CONFIG_HOME", None)  # patch.dict puts it back
+            self.assertIn(b"@@ int line;\n", heldout.document(self.repo, "diff", commit, "a.m"))
 
     def test_a_run_stopped_while_it_writes_an_answer_can_go_on(self):
         commit = self.commit(LICENSE=MIT)
