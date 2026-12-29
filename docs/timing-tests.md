@@ -100,6 +100,12 @@ installed, a shell fallback otherwise):
 2. **nextest** with `--test-threads=<4 × cores>`, for timing flakes.
 
 Each pass is bounded by `STRESS_TIMEOUT` (default 30 minutes). Set `STRESS_RUNS` to repeat, and
-`STRESS_FACTOR` / `NEXTEST_FACTOR` to change the oversubscription. The instrumented coverage job
-is also a load lane in practice: a test that fails only under coverage is a load flake until
-shown otherwise.
+`STRESS_FACTOR` / `NEXTEST_FACTOR` to change the oversubscription.
+
+A few tests in `erk-scan` have timing as their feature: a quadratic scan must fail. The lane sets
+`ERK_TEST_TIME_FACTOR` (default 10 there, 1 everywhere else), which multiplies their wall-clock caps
+(`crates/erk-scan/src/test_time.rs`), and runs nextest with its `stress` profile, which gives each
+test 10 minutes. A new wall-clock cap in `erk-scan` goes through `crate::test_time::cap`.
+
+The instrumented coverage job is also a load lane in practice: a test that fails only under coverage
+is a load flake until shown otherwise.

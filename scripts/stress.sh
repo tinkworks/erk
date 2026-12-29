@@ -8,6 +8,9 @@
 #         Fork-window flakes need other tests' threads forking in the same process.
 # Pass 2: nextest at NEXTEST_FACTOR x cores threads (default 4), for timing flakes.
 # Both run under a CPU + fork burner: stress-ng when installed, a shell fallback otherwise.
+# Neither pass stops at the first failure, so one run shows every flake.
+# ERK_TEST_TIME_FACTOR (default 10) multiplies the wall-clock caps of the linear-time tests, and
+# pass 2 uses nextest's `stress` profile: a slow host is the point here, not a failure.
 # STRESS_RUNS repeats both passes (default 1); STRESS_TIMEOUT bounds each pass (default 30m).
 set -euo pipefail
 
@@ -17,8 +20,9 @@ factor=${STRESS_FACTOR:-16}
 nfactor=${NEXTEST_FACTOR:-4}
 runs=${STRESS_RUNS:-1}
 limit=${STRESS_TIMEOUT:-30m}
-for v in "$factor" "$nfactor" "$runs"; do
-  case "$v" in '' | *[!0-9]* | 0) echo "stress: STRESS_FACTOR, NEXTEST_FACTOR and STRESS_RUNS are positive integers" >&2; exit 2 ;; esac
+export ERK_TEST_TIME_FACTOR=${ERK_TEST_TIME_FACTOR:-10}
+for v in "$factor" "$nfactor" "$runs" "$ERK_TEST_TIME_FACTOR"; do
+  case "$v" in '' | *[!0-9]* | 0) echo "stress: STRESS_FACTOR, NEXTEST_FACTOR, STRESS_RUNS and ERK_TEST_TIME_FACTOR are positive integers" >&2; exit 2 ;; esac
 done
 threads=$((cores * factor))
 nthreads=$((cores * nfactor))
@@ -59,10 +63,10 @@ status=0
 for ((run = 1; run <= runs; run++)); do
   start_burner
   echo "stress: run $run/$runs pass 1: cargo test, $threads threads on $cores cores"
-  timeout "$limit" cargo test --locked "$@" -- --test-threads="$threads" || status=1
+  timeout "$limit" cargo test --locked --no-fail-fast "$@" -- --test-threads="$threads" || status=1
   if ((have_nextest)); then
     echo "stress: run $run/$runs pass 2: nextest, $nthreads threads on $cores cores"
-    timeout "$limit" cargo nextest run --locked --no-fail-fast --test-threads="$nthreads" "$@" || status=1
+    timeout "$limit" cargo nextest run --locked --profile stress --no-fail-fast --test-threads="$nthreads" "$@" || status=1
   else
     echo "stress: cargo-nextest not installed; skipping pass 2 (make tools)"
   fi

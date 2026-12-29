@@ -526,7 +526,7 @@ mod tests {
         let hits = matcher.find(&input);
         let elapsed = started.elapsed();
         assert_eq!(hits.len(), size.checked_div(WINDOW_LEN).unwrap_or(0));
-        assert!(elapsed < std::time::Duration::from_secs(30), "{elapsed:?}");
+        assert!(elapsed < crate::test_time::cap(30), "{elapsed:?}");
     }
 
     mod props {

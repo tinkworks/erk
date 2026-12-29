@@ -832,7 +832,7 @@ fn scales_linearly(unit: &str) {
         assert!(scan.is_ok() || scan == Err(ScanError::TooManyHits { limit: Limits::DEFAULT_MAX_HITS }), "{unit:?}");
     }
     let total: std::time::Duration = took.iter().sum();
-    assert!(total < std::time::Duration::from_secs(60), "{unit:?} at 1, 2 and 4 MiB: {took:?}");
+    assert!(total < crate::test_time::cap(60), "{unit:?} at 1, 2 and 4 MiB: {took:?}");
 }
 
 // One test per input, so each stays well inside the per-test time limit in an unoptimized build.

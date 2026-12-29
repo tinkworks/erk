@@ -90,6 +90,8 @@ mod report;
 mod report_doc;
 mod scan;
 mod stream;
+#[cfg(test)]
+mod test_time;
 mod work;
 
 pub use blocks::Blocks;
