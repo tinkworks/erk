@@ -136,7 +136,7 @@ Finish ==
     /\ out' = out \o [i \in 1..(N - emitted) |-> UnitFor(FinishDetected, emitted + i - 1)]
     /\ UNCHANGED <<secretStart, secretLen, fed>>
 
-\* Spelled out so TLC's deadlock check still flags any other stuck state.
+\* Spelled out so the deadlock check still flags any other stuck state.
 Done == finished /\ fed = N /\ emitted = N
 
 Next ==
@@ -192,5 +192,5 @@ FinishedRedactsSecret ==
               \E i \in 1..(Len(out)) : out[i] = [kind |-> "redacted", pos |-> p]
 
 \* Every step before Done advances fed, emitted or finished, so the only cycle is Done's stutter
-\* and TLC's deadlock check flags any other stuck state; Finish is always enabled once fed = N.
+\* and the deadlock check flags any other stuck state; Finish is always enabled once fed = N.
 =============================================================================
