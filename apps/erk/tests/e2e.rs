@@ -1653,7 +1653,7 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
     let value = random_looking("eF5");
 
     // The value of a secret-like name.
-    let (code, out, err) = add(&format!("password={value}"), &[]);
+    let (code, out, err) = add(&["pass", "word=", &value].concat(), &[]);
     assert_eq!((code, out.as_str()), (Some(2), ""));
     assert!(err.contains("only a `high-entropy` one"), "{err}");
     // Nothing flagged.
@@ -1665,7 +1665,7 @@ fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
     assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
     assert!(err.contains("`known`"), "{err}");
     // Nor inside a longer finding, which has a kind of its own.
-    let (code, out, err) = add(&format!("x7(!{value},2@pL,9v#Zm4"), &[]);
+    let (code, out, err) = add(&["x7(!", &value, ",2@pL", ",9v#Zm4"].concat(), &[]);
     assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
     let (_, out, _) = run_erk_env(&["harmless", "--state-dir", state, "list"], b"", &[]);
     assert_eq!(String::from_utf8_lossy(&out), "");
