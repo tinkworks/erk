@@ -1579,6 +1579,121 @@ fn assert_store_has_no_secret(dir: &std::path::Path, secret: &str, context: &str
     assert_no_secret_in(&key, secret, &format!("{context} key file"));
 }
 
+/// A random-looking value made at run time, which `erk` flags as `high-entropy`.
+fn random_looking(tag: &str) -> String {
+    format!("Xk7{tag}Qw9Zt3Lm5Rv8Bn2Hj6")
+}
+
+#[test]
+fn a_string_marked_as_harmless_is_not_flagged_again_by_any_command() {
+    let dir = erk_testkit::Scratch::new("e2e-harmless");
+    let state = dir.join("state");
+    let state = state.to_str().expect("utf-8 path");
+    let (marked, other) = (random_looking("aB3"), random_looking("cD4"));
+    let file = dir.join("text.txt");
+    std::fs::write(&file, format!("first\nbuild {marked} and {other}\n")).expect("write text");
+    let file = file.to_str().expect("utf-8 path");
+    let erk = |args: &[&str], stdin: &[u8]| {
+        let (code, out, err) = run_erk_env(args, stdin, &[]);
+        assert_no_secret_in_output(b"", &err, &marked, "stderr");
+        (code, String::from_utf8(out).expect("utf-8"), String::from_utf8(err).expect("utf-8"))
+    };
+
+    // Reading makes no state, and a line with two findings needs a column.
+    assert_eq!(erk(&["harmless", "--state-dir", state, "list"], b""), (Some(0), String::new(), String::new()));
+    assert_eq!(erk(&["harmless", "--state-dir", state, "remove", "item-1"], b"").0, Some(1));
+    assert!(!std::path::Path::new(state).exists());
+    for at in [&["--at", "2"][..], &[]] {
+        let (code, out, err) = erk(&[&["harmless", "--state-dir", state, "add", file], at].concat(), b"");
+        assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+        assert!(err.contains("more than one"), "{err}");
+    }
+    let (code, _, err) = erk(&["harmless", "--state-dir", state, "add", file, "--at", "1"], b"");
+    assert_eq!(code, Some(2), "{err}");
+    assert!(!std::path::Path::new(state).exists());
+
+    assert_eq!(erk(&["harmless", "--state-dir", state, "add", file, "--at", "2:7"], b"").1, "marked item-1\n");
+    assert_eq!(erk(&["harmless", "list", "--state-dir", state], b"").1, "item-1\n");
+    for name in ["harmless.json", "key"] {
+        assert_no_secret_in(&std::fs::read(dir.join("state").join(name)).expect("read state"), &marked, name);
+    }
+
+    // Every way to scan heeds it, in other text too, and still finds the other string.
+    let diff = format!("--- a/x\n+++ b/x\n@@ -1 +1 @@\n-{marked}\n+see {marked}\n");
+    let line = format!("{{\"a\":\"see {marked}\"}}\n");
+    let hook = format!("{{\"hook_event_name\":\"PreToolUse\",\"tool_input\":{{\"command\":\"echo {marked}\"}}}}");
+    for (args, text) in [
+        (&["scan"][..], format!("elsewhere {marked}")),
+        (&["scan", "--log"], format!("elsewhere {marked}")),
+        (&["scan", "--diff"], diff.clone()),
+        (&["scan", "--transcript"], line.clone()),
+        (&["hook"], hook.clone()),
+    ] {
+        let run = |text: &str| erk(&[args, &["--state-dir", state]].concat(), text.as_bytes());
+        assert_eq!(run(&text), (Some(0), String::new(), String::new()), "{args:?}");
+        assert_ne!(run(&text.replace(&marked, &other)).1, "", "{args:?}");
+    }
+    let (code, out, _) = erk(&["redact", "--state-dir", state, file], b"");
+    assert_eq!(code, Some(1));
+    assert!(out.contains(&marked) && !out.contains(&other));
+
+    // Removed, it is flagged again.
+    assert_eq!(erk(&["harmless", "--state-dir", state, "remove", "item-1"], b"").1, "removed item-1\n");
+    assert_eq!(erk(&["scan", "--state-dir", state], format!("elsewhere {marked}").as_bytes()).0, Some(1));
+}
+
+#[test]
+fn only_what_the_entropy_detector_alone_finds_can_be_marked_as_harmless() {
+    let dir = erk_testkit::Scratch::new("e2e-harmless-refused");
+    let state = dir.to_str().expect("utf-8 path");
+    let add = |text: &str, extra: &[&str]| {
+        let (code, out, err) = run_erk_env(&[&["harmless", "--state-dir", state, "add"], extra].concat(), text.as_bytes(), &[]);
+        (code, String::from_utf8(out).expect("utf-8"), String::from_utf8(err).expect("utf-8"))
+    };
+    let value = random_looking("eF5");
+
+    // The value of a secret-like name.
+    let (code, out, err) = add(&["pass", "word=", &value].concat(), &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""));
+    assert!(err.contains("only a `high-entropy` one"), "{err}");
+    // Nothing flagged.
+    assert_eq!(add("plain text", &[]).0, Some(2));
+    // A known secret, which stays one: nothing is added.
+    let (code, _, err) = run_erk_env(&["known", "--state-dir", state, "add", "--from-env", "ERK_E2E_H"], b"", &[("ERK_E2E_H", &value)]);
+    assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&err));
+    let (code, out, err) = add(&format!("see {value} here"), &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("`known`"), "{err}");
+    // Nor inside a longer finding, which has a kind of its own.
+    let (code, out, err) = add(&["x7(!", &value, ",2@pL", ",9v#Zm4"].concat(), &[]);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    let (_, out, _) = run_erk_env(&["harmless", "--state-dir", state, "list"], b"", &[]);
+    assert_eq!(String::from_utf8_lossy(&out), "");
+
+    // A value that a URL encodes is read differently on its own, and can be marked in its URL.
+    let url = ["https://a.example/?q=", "Xk7kL8Qw9Z", "%2B", "tLm5Rv8Bn2H", "j6Pd4Ys1Gc0"].concat();
+    assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(1));
+    assert_eq!(add(&url, &["--label", "query"]).1, "marked query\n");
+    assert_eq!(run_erk_env(&["scan", "--state-dir", state], url.as_bytes(), &[]).0, Some(0));
+
+    // A label is used once.
+    let two = random_looking("gH6");
+    assert_eq!(add(&two, &["--label", "build id"]).1, "marked build id\n");
+    let (code, _, err) = add(&random_looking("iJ7"), &["--label", "build id"]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("already exists"), "{err}");
+
+    // Without its key the store matches nothing, so every command stops instead.
+    std::fs::remove_file(dir.join("key")).expect("remove key");
+    std::fs::remove_file(dir.join("known.json")).expect("remove known store");
+    for args in [&["harmless", "list"][..], &["harmless", "add"], &["known", "list"], &["scan"], &["redact"]] {
+        let (code, out, err) = run_erk_env(&[args, &["--state-dir", state]].concat(), two.as_bytes(), &[]);
+        assert_eq!((code, out.len()), (Some(2), 0), "{args:?}");
+        assert!(String::from_utf8_lossy(&err).contains("has no key file"), "{args:?}");
+    }
+    assert!(!dir.join("key").exists());
+}
+
 fn known_scratch(name: &str) -> erk_testkit::Scratch {
     erk_testkit::Scratch::new(&format!("e2e-known-{name}"))
 }
