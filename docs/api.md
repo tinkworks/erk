@@ -338,13 +338,14 @@ The `erk` binary is the command-line surface; its detailed contract is the
   and `hook` sections. `scan` and `redact` accept a file, `-` or stdin, `--state-dir`, `--json`,
   `--transcript`, `--diff` and `--log`; `known` manages the store; `harmless` marks
   strings that are not to be flagged; `hook` filters Claude Code hook input.
-- Optional classifier: when built with `--features tot-classifier`, `scan`, `redact` (all modes)
-  and `hook` load a pinned tot model when both `ERK_CLASSIFIER_MODEL` (model path) and
+- Optional classifier: when built with `--features tot-classifier`, `scan`, `redact` (all modes),
+  `hook` and `harmless add` load a pinned tot model when both `ERK_CLASSIFIER_MODEL` (model path) and
   `ERK_CLASSIFIER_PIN` (tot model id, `sha256:` plus 64 lowercase hex digits) are set; neither set
   leaves scanning unchanged. A partial, empty, malformed, unreadable or mismatched pair, or either
   variable set in a build without the feature, exits `2` with a static message and nothing on
-  stdout. Errors never quote model, candidate or context bytes. `known` does not scan and ignores
-  these variables. The provisional policy is `DecisionPolicy::DEFAULT` pending tot#13.
+  stdout. Errors never quote model, candidate or context bytes. `known`, `harmless list` and
+  `harmless remove` do not scan and ignore these variables. The provisional policy is
+  `DecisionPolicy::DEFAULT` pending tot#13.
 - Exit codes: `scan`, `redact`, `known` and `harmless` use `0` on success or no finding, `1` when a
   secret was found (or `known remove` or `harmless remove` names an absent label), and `2` on error with a safe message on
   stderr and nothing on stdout. `erk hook` prints nothing and exits `0` with no finding, prints

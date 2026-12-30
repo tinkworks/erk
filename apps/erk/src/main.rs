@@ -33,8 +33,9 @@ enum Command {
     /// valid JSON decision for the event and never the secret: block by default, or with
     /// `--redact` return redacted `updatedInput` (`PreToolUse`) or `updatedToolOutput`
     /// (`PostToolUse`) where Claude Code supports rewriting; other events block or warn with a
-    /// `systemMessage`. Also matches enrolled known secrets from `--state-dir` when a store
-    /// exists, and fails closed (exit 2) if its key is missing or it is malformed.
+    /// `systemMessage`. Also matches enrolled known secrets and leaves out strings marked as
+    /// harmless, each from its store in `--state-dir` when that exists, and fails closed (exit 2)
+    /// if a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 for any valid hook input (including a block decision), 2 on error (message on
     /// stderr, nothing on stdout).
@@ -66,8 +67,9 @@ enum Command {
     /// closed (exit 2, nothing on stdout). `--json` prints the summary instead of the redacted
     /// text.
     ///
-    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
-    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
+    /// Also matches enrolled known secrets and leaves out strings marked as harmless, each from
+    /// its store in the state directory (`--state-dir`) when that exists; fails closed (exit 2) if
+    /// a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found (the
     /// redacted output is still written), 2 on error (nothing on stdout).
@@ -86,8 +88,9 @@ enum Command {
     /// `line` and `column`. A malformed diff fails closed (exit 2, nothing on stdout, path and
     /// line only on stderr).
     ///
-    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
-    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
+    /// Also matches enrolled known secrets and leaves out strings marked as harmless, each from
+    /// its store in the state directory (`--state-dir`) when that exists; fails closed (exit 2) if
+    /// a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found,
     /// 2 on error (nothing on stdout).
