@@ -3,7 +3,8 @@
 //! or a field on a line of its own in a `struct`.
 //!
 //! A line that holds only a field, as in an edit of that line alone, needs no declaration when its type
-//! can be read as nothing else ([`is_plainly_a_type`]): `token: Uuid,` and `token: auth::Token,`.
+//! can be read as nothing else ([`is_plainly_a_type`]): `token: Uuid,`, `token: u32,` and
+//! `token: auth::Token,`.
 //! Otherwise two things must hold. The key is a field or a parameter of a `struct` or `fn` that starts its line,
 //! or a field on its own line below a `struct … {` with only fields, attributes and comments between
 //! ([`StructBodies`]). And the value is made of well-known types and names in camel case that say they
@@ -161,10 +162,10 @@ fn is_type(value: &[u8]) -> bool {
     }
 }
 
-/// Whether `of`, which [`is_type`], needs no declaration around it to be one: a well-known type, a path or a
-/// generic. A name alone (`SecretToken`) could be a literal.
+/// Whether `of`, which [`is_type`], needs no declaration around it to be one: a well-known type, a primitive,
+/// a path or a generic. A name alone (`SecretToken`) could be a literal.
 fn is_plainly_a_type(of: &[u8]) -> bool {
-    KNOWN_TYPES.contains(&of) || of.iter().any(|&b| b == b':' || b == b'<')
+    KNOWN_TYPES.contains(&of) || PRIMITIVES.contains(&of) || of.iter().any(|&b| b == b':' || b == b'<')
 }
 
 /// The name of a type, after the modules it is in or not: `Token`, `auth::Token`, `crate::auth::Token`.

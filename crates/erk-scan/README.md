@@ -261,8 +261,9 @@ enough that it cannot hide a real secret:
   among them; up to three modules in lower case may come before it (`auth::Token`). Any other value
   there is a hit (`token: hunter2`, `token: Hunter`). On a line that holds only the field, with no
   declaration above it, as in an edit of that line alone or in a `fn` written over several lines, only a
-  type that can't pass for a password is no hit: `String`, `Uuid` or another of the well-known names, one
-  after its modules (`token: auth::Token`), or a generic (`token: Option<Secret>`). A name alone
+  type that can't pass for a password is no hit: a primitive (`token: u32`), `String`, `Uuid` or another
+  of the well-known names, one after its modules (`token: auth::Token`), or a generic
+  (`token: Option<Secret>`). A name alone
   (`token: SecretToken`) is a hit there. A literal that is itself such a type is missed:
   `token: SecretHunter` in a declaration, `token: hunter::Token` also on its own line.
 - **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions
