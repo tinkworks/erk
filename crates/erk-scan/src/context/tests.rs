@@ -154,6 +154,27 @@ fn issue_112_a_placeholder_erk_could_not_have_written_is_a_value() {
 }
 
 #[test]
+fn a_password_written_against_its_colon_alone_on_a_line_is_redacted() {
+    let r = "[ERK:secret-assignment]";
+    let value = ["hunt", "er2x"].concat();
+    for (before, after) in [("token:", "\n"), ("  password:", ""), ("- secret:", "  \r\n")] {
+        check(&format!("{before}{value}{after}"), &format!("{before}{r}{after}"), &["secret-assignment"]);
+    }
+    // Every other byte such a password may hold is part of it, `&` too, which ends a generic value.
+    for b in "_-.+=!@#$%^&*~".chars() {
+        check(&format!("password:Tr0ub4dor{b}3x\n"), &format!("password:{r}\n"), &["secret-assignment"]);
+        check(&format!("password:Tr0ub4dor{b}\n"), &format!("password:{r}\n"), &["secret-assignment"]);
+    }
+    // A permission, a name, a URN, a type, a short version, and the same text inside a line.
+    for text in ["tokens:write\n", "secret:my-secret-name\n", "token:abc123:read\n", "token:u32,\n", "token:v2\n", "  token:/run/s3cret1\n"]
+    {
+        clean(text);
+    }
+    clean(&format!("see token:{value}\n"));
+    clean(&format!("token:{value} and more\n"));
+}
+
+#[test]
 fn keys_in_prose_are_no_hit() {
     for text in [
         "Enter your password: it is printed on the card.",
