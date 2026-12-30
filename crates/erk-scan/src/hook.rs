@@ -447,6 +447,7 @@ mod tests {
             ("fn new(token: ", "auth::Token", ") {}"),
             ("token: ", "Uuid", ""),
             ("    pub token: ", "auth::Token", ",\n"),
+            ("    pub token: ", "u64", ",\n"),
             ("GH_TOKEN=", "$(gh auth token)", " cmd"),
             ("cmd --token=", "$(gh auth token)", ""),
         ] {

@@ -2718,6 +2718,27 @@ fn issue_154_a_literal_on_a_line_of_its_own_is_a_hit() {
 }
 
 #[test]
+fn issue_212_a_primitive_on_a_line_of_its_own_is_no_hit() {
+    for of in super::PRIMITIVES {
+        let of = std::str::from_utf8(of).expect("a name");
+        for (head, tail) in
+            [("", ""), ("", ",\n"), ("    pub ", ",\r\n"), ("    pub(crate) ", ", // why\n"), ("fn new(\n    a: u8,\n    ", ",\n) {}\n")]
+        {
+            clean(&format!("{head}token: {of}{tail}"));
+        }
+    }
+    // Not such a type, though it looks like one.
+    for value in ["u33", "U32", "u32x", "u32-hunter", "u32,hunter2x", "int", "u32::hunter2x"] {
+        check(&format!("token: {value}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+        assert_eq!(scan(&format!("    pub token: {value},\n")).1, [ASSIGN], "{value}");
+    }
+    // Not a field alone on its line, or not after a `: `.
+    for text in ["token=u32\n", "token: \"u32\"\n", "- token: u32\n"] {
+        assert_eq!(scan(text).1.len(), 1, "{text}");
+    }
+}
+
+#[test]
 fn issue_154_a_struct_that_starts_too_far_above_is_not_read() {
     // The `struct` starts `far` bytes above the line; 8 KiB and more is too far. A field asked about
     // before, nearer to it, changes nothing.
