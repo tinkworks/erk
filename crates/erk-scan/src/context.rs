@@ -918,12 +918,28 @@ fn read_assignment(input: &[u8], key: Range<usize>, info: &KeyInfo, lines: &mut 
         let (value, resume) = properties_value(input, v, &info.field);
         return Some(Found::one(Syntax::Generic, value, resume));
     }
-    // `key:value` with nothing between is a URL, a URN or a `user:password` pair, not this.
+    // `key:value` with nothing between is a URL, a URN or a `user:password` pair, not this, unless it
+    // is a whole line that looks like a password.
     if sep == Sep::Colon && !get(input, after).is_some_and(|b| is_blank(b) || QUOTES.contains(&b)) {
-        return None;
+        let alone = p == end && matches!(lead, Lead::LineStart { .. } | Lead::ListItem { .. });
+        if !(alone && is_bare_password(input, after)) {
+            return None;
+        }
     }
     let (value, resume) = generic_value(input, v, sep, &info.field);
     Some(Found::one(Syntax::Generic, value, resume))
+}
+
+/// Whether the rest of the line at `at` is one word of 8 to 128 bytes with a letter and a digit, and
+/// none of `:`, `/`, a quote, a bracket or a separator: `token:hunter2x`, but not `tokens:write`,
+/// `secret:arn:…` or `token:u32,`.
+fn is_bare_password(input: &[u8], at: usize) -> bool {
+    let end = skip_bounded(input, at, 129, |b| b.is_ascii_alphanumeric() || b"_-.+=!@#$%^&*~".contains(&b));
+    let word = input.get(at..end).unwrap_or_default();
+    (8..=128).contains(&word.len())
+        && word.iter().any(u8::is_ascii_alphabetic)
+        && word.iter().any(u8::is_ascii_digit)
+        && get(input, skip_blank(input, end)).is_none_or(is_line_end)
 }
 
 /// An unquoted value after a quoted key whose opening quote is at `quote`. At the start of a line

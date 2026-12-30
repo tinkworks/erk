@@ -1,0 +1,1 @@
+- `erk` now redacts a password written against its colon when it is alone on a line (`token:…`).
