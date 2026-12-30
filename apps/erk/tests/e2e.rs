@@ -1565,6 +1565,20 @@ fn state_dir_help_names_every_file_that_can_stop_a_scan() {
     }
 }
 
+#[test]
+fn scan_redact_and_hook_descriptions_name_both_stores() {
+    for command in ["scan", "redact", "hook"] {
+        let (code, out, _) = run_erk(&[command, "--help"], b"");
+        assert_eq!(code, Some(0), "{command} --help");
+        let text = String::from_utf8_lossy(&out);
+        // The description, before the options; its line breaks depend on the terminal.
+        let description = text.split("Usage:").next().unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+        for part in ["enrolled known secrets", "strings marked as harmless", "either store is malformed"] {
+            assert!(description.contains(part), "{command} --help doesn't say {part:?}: {text}");
+        }
+    }
+}
+
 /// A runtime-built value that looks nothing like a source literal, so `make eval` never sees it.
 fn known_secret(tag: &str) -> String {
     format!("{}{}", tag.repeat(8), "q7Z".repeat(4))
@@ -2202,6 +2216,31 @@ fn classifier_env_absent_and_partial_are_safe() {
         assert!(out.is_empty(), "hook partial env wrote stdout: {:?}", String::from_utf8_lossy(&out));
         assert_no_secret_in_output(&out, &err, &candidate, "hook partial classifier env");
     }
+}
+
+#[test]
+fn only_harmless_add_reads_the_classifier_env() {
+    let candidate = entropy_token(403);
+    let input = format!("deploy with {candidate}\n");
+    let dir = scratch("classifier-harmless");
+    let state = dir.join("state");
+    let state = state.to_str().expect("utf-8 path");
+    let harmless = |args: &[&str], env: &[(&str, &str)]| {
+        let (code, out, err) = run_erk_env(&[&["harmless", "--state-dir", state], args].concat(), input.as_bytes(), env);
+        assert_no_secret_in_output(&out, &err, &candidate, "harmless classifier env");
+        (code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+    };
+    // Half a pair: an error with the feature and without it.
+    let bad = [("ERK_CLASSIFIER_MODEL", "model.json")];
+
+    let (code, out, err) = harmless(&["add"], &bad);
+    assert_eq!((code, out.as_str()), (Some(2), ""), "{err}");
+    assert!(err.contains("ERK_CLASSIFIER"), "{err}");
+    assert!(!std::path::Path::new(state).exists());
+
+    assert_eq!(harmless(&["add"], &[]).1, "marked item-1\n");
+    assert_eq!(harmless(&["list"], &bad), (Some(0), "item-1\n".to_owned(), String::new()));
+    assert_eq!(harmless(&["remove", "item-1"], &bad), (Some(0), "removed item-1\n".to_owned(), String::new()));
 }
 
 #[cfg(not(feature = "tot-classifier"))]
