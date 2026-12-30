@@ -272,7 +272,9 @@ enough that it cannot hide a real secret:
 - **Prose is no hit.** An unquoted value after `key:` with more words after it on its line (`Enter
   your password: it is on the card`); a YAML plain scalar with a blank inside; an `Authorization`
   value of two words or more whose first is no known scheme; an API key header value with a blank.
-  `key:value` with nothing after the colon is a URL or a `user:password` pair, not an assignment.
+  `key:value` with no blank after the colon is a URL or a `user:password` pair, not an assignment,
+  unless it is alone on its line or list item and the value looks like a password: one word of 8 to 128
+  bytes with a letter and a digit, of letters, digits and `_-.+=!@#$%^&*~` only (`token:hunter2x`).
 - **A URL with a user and no password is no hit** (`ssh://git@host`); a token used as the user
   (`https://<token>@host`) is found only if its format is known. A port with no `@` after it is
   no password (`https://host:8443/x`); with one (`https://host:8443/@me`), the digits may be a
@@ -312,10 +314,11 @@ placeholder without quotes, so the text is no longer JSON; `--transcript` and `h
 
 Not read yet: a password given as a separate argument (`-p hunter2`, `--password hunter2`), a
 Kubernetes `name:`/`value:` pair in YAML, a YAML plain scalar continued on the next line, a YAML flow
-collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
-scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
-(`password: correct horse battery staple`). Values over the 64 KiB cap (`MAX_QUOTED`) are no hit,
-which bounds the streaming carry buffer.
+collection (`password: [x]`), a value with no blank after the colon that is shorter than 8 bytes
+(`password:hunter2`), longer than 128, has no letter, no digit or any other byte than those listed
+above, or is inside a longer line, an `Authorization` scheme erk does not know (`Bot <token>`), and
+a YAML plain scalar with blanks (`password: correct horse battery staple`). Values over the 64 KiB cap
+(`MAX_QUOTED`) are no hit, which bounds the streaming carry buffer.
 
 ## Entropy
 
