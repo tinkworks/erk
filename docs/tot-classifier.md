@@ -204,9 +204,9 @@ optional feature for the corpus command below.
   and the linear one (`sha256:5c3eb4ea3c12b416f595ef0ae622ee001265e330a52f8d1e01b1ed55e5139e5a`).
 - **Absent both:** no classifier, unchanged scanning (`Scanner::default()`), no error.
 - **Explicitly configured:** `erk scan`, `erk redact` (including `--transcript`, `--diff` and
-  `--log`) and `erk hook` load the model once before scanning and use it with the provisional
+  `--log`), `erk hook` and `erk harmless add` load the model before scanning and use it with the provisional
   `DecisionPolicy::DEFAULT` (`keep_at_or_above = 0.10`, `min_suppress_confidence = 0.75`). `erk
-  known` does not scan and does not load a classifier.
+  known`, `erk harmless list` and `erk harmless remove` do not scan and do not load a classifier.
 - **Fail closed:** a partial pair (only one variable set), an empty value, a malformed pin, an
   unreadable file, a model tot refuses, a pin mismatch, or either variable set in a build without
   the `tot-classifier` feature exits 2 with a static message on stderr and nothing on stdout.
