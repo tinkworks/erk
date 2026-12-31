@@ -55,7 +55,7 @@ jobs:
       - id: setup
         if: runner.environment == 'github-hosted'
         continue-on-error: true
-        uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -88,7 +88,7 @@ jobs:
         shell: bash
         # Pinned in ci/tools.txt (one version for CI and `make tools`).
         run: echo "list=$(scripts/ci/tools.sh install-missing shellcheck typos zizmor cargo-deny cargo-shear)" >> "$GITHUB_OUTPUT"
-      - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+      - uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         if: runner.environment == 'github-hosted'
         with:
           tool: ${{ steps.tools.outputs.list }}
@@ -173,7 +173,7 @@ jobs:
       - id: setup
         if: runner.environment == 'github-hosted'
         continue-on-error: true
-        uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
@@ -187,7 +187,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: |
           scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
@@ -262,7 +262,7 @@ jobs:
       - id: setup
         if: runner.environment == 'github-hosted'
         continue-on-error: true
-        uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
@@ -278,7 +278,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -340,7 +340,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -356,7 +356,7 @@ jobs:
         if: steps.changes.outputs.rust == 'true'
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-hack)" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: ${{ steps.tools.outputs.list }}
       - if: steps.changes.outputs.rust == 'true'
@@ -406,7 +406,7 @@ jobs:
         # Pinned in ci/tools.txt (one version for CI and `make tools`).
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-semver-checks)" >> "$GITHUB_OUTPUT"
       - if: steps.label.outputs.check == 'true' && runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: ${{ steps.tools.outputs.list }}
       - name: Install release-plan
@@ -466,7 +466,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2 # the pull request merged into main, and that main
       # Docs-only PR: the steps below skip.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -485,7 +485,7 @@ jobs:
       - id: setup
         if: runner.environment == 'github-hosted'
         continue-on-error: true
-        uses: tinkworks/ci-setup@31ccb01ef1864eeaf21444e19c8086e9e8dfb1f9 # v0.3.10
+        uses: tinkworks/ci-setup@47f33f4cd833715c1a190d3557bb2b83438dd289 # v0.5.0
         with:
           sha: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
@@ -499,7 +499,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -525,7 +525,7 @@ jobs:
         # Pinned in ci/tools.txt (one version for CI and `make tools`).
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-nextest)" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.rust == 'true' && runner.environment == 'github-hosted'
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: ${{ steps.tools.outputs.list }}
       # Property and model tests (tear-pbt) run at a fixed seed here, so a PR's result is
@@ -599,7 +599,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -619,7 +619,7 @@ jobs:
         # Pinned in ci/tools.txt (one version for CI and `make tools`).
         run: echo "list=$(scripts/ci/tools.sh install-action cargo-llvm-cov cargo-nextest)" >> "$GITHUB_OUTPUT"
       - if: steps.changes.outputs.rust == 'true'
-        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        uses: taiki-e/install-action@b36b4e6350e00acc48a8ae693c5e5a637a0b4786 # v2.91.11
         with:
           tool: ${{ steps.tools.outputs.list }}
       - if: steps.changes.outputs.rust == 'true'
@@ -644,7 +644,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@5763f6ea87ca95227ecd6c1eaa8d433bb7a12425 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
