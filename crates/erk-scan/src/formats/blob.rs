@@ -259,7 +259,7 @@ impl Format {
             Some(Self::Png(Png { skip: 8, head: [0; 8], filled: 0, last: false }))
         } else if text.starts_with(b"/9j/") {
             Some(Self::Jpeg(Jpeg::Start(0)))
-        } else if text.starts_with(b"MI") && matches!(text.get(2), Some(b'G' | b'H' | b'I')) {
+        } else if text.starts_with(b"MI") && matches!(text.get(2), Some(b'G'..=b'I')) {
             Some(Self::Certificate(Certificate::default()))
         } else {
             None
