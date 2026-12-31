@@ -34,10 +34,11 @@ def crate_files():
         visibility = ["//visibility:public"],
     )
 
-def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_features = [], rustc_env = {}, test_data = []):
+def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_features = [], rustc_env = {}, test_data = [], test_size = "small"):
     """A library crate. `deps` and `dev_deps` are the workspace's own crates; the rest is in Cargo.toml.
 
-    `test_data` is what the unit tests read from outside the crate."""
+    `test_data` is what the unit tests read from outside the crate. `test_size` sets Bazel's time limit for them:
+    60 s for "small", 300 s for "medium"."""
     crate_files()
     rust_library(
         name = name,
@@ -54,7 +55,7 @@ def erk_library(name, deps = [], dev_deps = [], compile_data = [], crate_feature
     )
     rust_test(
         name = "unit",
-        size = "small",
+        size = test_size,
         aliases = aliases(normal_dev = True, proc_macro_dev = True),
         crate = ":" + name,
         data = [":repo_files", "//:Cargo.toml"] + test_data,

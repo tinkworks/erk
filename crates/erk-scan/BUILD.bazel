@@ -7,4 +7,7 @@ erk_library(
     compile_data = [
         "README.md",
     ] + glob(["report-examples/*.json"]),
+    # Unoptimized property tests: 28 to 38 s on a GitHub runner, where Dependabot's pull requests build
+    # (no grotz secrets), and over 60 s on a slow one.
+    test_size = "medium",
 )
