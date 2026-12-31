@@ -279,8 +279,9 @@ and restores the dependencies at the same time, where `actions/checkout`, the to
   it did before: `actions/checkout`, then `.github/actions/toolchain`. A dispatch at a branch or tag takes this
   way too, because ci-setup wants a full commit SHA.
 - **A VM of the pool** has its toolchain and build already, and only checks out the code.
-- **Updating it** is by hand, to the commit that pins the new release's binary. Dependabot would pick the
-  release's tag, which still runs the version before it.
+- **Updating it**: Dependabot bumps the action with the other actions. `ci/tools.txt` and `ci/tools.sha256`
+  pin the same release for `scripts/ci/ci-setup.sh`: change them by hand in that pull request, with the sums
+  from the action's `binary.json` at the pinned commit.
 
 `Reads` starts the same way, with the `test` job's dependencies. The jobs of `ci.yml` that only main runs,
 and the other workflows, still use `.github/actions/toolchain` and `Swatinem/rust-cache`.

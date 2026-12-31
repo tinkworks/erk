@@ -67,7 +67,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -187,7 +187,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: |
           scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
@@ -278,7 +278,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -340,7 +340,7 @@ jobs:
           persist-credentials: false
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -466,7 +466,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 2 # the pull request merged into main, and that main
       # Docs-only PR: the steps below skip.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -499,7 +499,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -599,7 +599,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
@@ -644,7 +644,7 @@ jobs:
           ref: ${{ inputs.ref || github.event.client_payload.ref }}
           fetch-depth: 2
       # Docs-only PR: the steps below skip and the check stays green.
-      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.4.3
+      - uses: tinkworks/ci-verdict@acc4a37efe3c4ff50c64029f98f70db58495bd69 # v0.5.1
       - id: changes
         run: scripts/ci/verdict.sh plan --check rust --check release --check tla --check loom
         env:
