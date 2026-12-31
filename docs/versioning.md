@@ -21,8 +21,8 @@ and how waaagh and mek should pin erk. The stable interface itself is in [api.md
   GitHub/Homebrew/container channels. Both library crates are opted in (they do not inherit
   `publish = false`), and `erk-scan` 0.1.0 and `erk-store` 0.1.0 are on crates.io; the other
   crates stay unpublished. See "crates.io publishing" below.
-- **Toolchain:** `rust-version = "1.100"` in `Cargo.toml` and `clippy.toml`, with
-  `rust-toolchain.toml` pinned to `1.100.1`; edition 2024; license `FSL-1.1-ALv2`. The MSRV
+- **Toolchain:** `rust-version = "1.101"` in `Cargo.toml` and `clippy.toml`, with
+  `rust-toolchain.toml` pinned to `1.101.0`; edition 2024; license `FSL-1.1-ALv2`. The MSRV
   follows the pinned toolchain (see [development.md](development.md#msrv)); a published library
   crate may declare an older `rust-version` only with a CI job that tests it.
 
@@ -209,8 +209,8 @@ so an upstream release cannot change behavior or break the build unexpectedly.
   called out in the changelog and comes with the crate version bump. New optional fields and kind
   names are additive within version 1, so consumers should ignore unknown optional fields and
   handle unknown kinds generically.
-- **Toolchain:** consumers need Rust `1.100` or newer (`rust-version` in `Cargo.toml`, edition
-  2024, resolver 3); the repository pins `1.100.1` in `rust-toolchain.toml`. Keep the consumer's
+- **Toolchain:** consumers need Rust `1.101` or newer (`rust-version` in `Cargo.toml`, edition
+  2024, resolver 3); the repository pins `1.101.0` in `rust-toolchain.toml`. Keep the consumer's
   lockfile and toolchain compatible with that MSRV.
 
 ## crates.io publishing: public library crates only
