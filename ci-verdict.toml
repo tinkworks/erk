@@ -14,7 +14,7 @@
 #   release  the e2e release-script tests (first publish, set-version, release, preflight, notes):
 #            the scripts, the manifests they copy, the tests and their support, the CI wiring that
 #            skips them. They build no workspace code, so a change to the crates alone skips them.
-#   tla      TLC on the TLA+ safety configs (docs/verification.md)
+#   tla      tlala on the TLA+ safety configs (docs/verification.md)
 #   loom     the loom model tests (paths or contents naming `cfg(loom)`)
 #   kani     the crates' Kani harnesses: every harness crate when the tool or runner changed,
 #            one crate's when a source file under its `src/` changed
@@ -131,13 +131,15 @@ paths = [
     "scripts/release/**",
 ]
 
-# TLC on the TLA+ safety configs.
+# tlala on the TLA+ safety configs.
 [check.tla]
 paths = [
     ".github/workflows/ci.yml",
     "ci/tools.sha256",
     "ci/tools.txt",
     "docs/verification/**",
+    "scripts/ci/pinned-binary.sh",
+    "scripts/ci/tools.sh",
     "scripts/verify.sh",
 ]
 

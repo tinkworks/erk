@@ -921,7 +921,7 @@ mod tests {
             assert_eq!(redacted, text);
         }
         // The quadratic scan took over a minute here; linear takes milliseconds.
-        assert!(started.elapsed() < std::time::Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_time::cap(20), "{:?}", started.elapsed());
     }
 
     #[test]

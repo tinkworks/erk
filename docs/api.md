@@ -14,9 +14,9 @@ match text that is not a secret. Read what a report says before relying on it.
 | Surface | Stable contract |
 | --- | --- |
 | [`erk-scan`](../crates/erk-scan/README.md) crate root, and its `known` and `hook` modules | The scanner, redaction, report, detector, known-secret matcher, classifier seam and hook-JSON filter. Pure and synchronous: no file, network or thread I/O and no async runtime. |
-| [`erk-store`](../crates/erk-store/README.md) crate root | The local known-secret store: add, remove, list, entries and matcher, plus its store and key file formats. Synchronous file I/O only, no async runtime. |
+| [`erk-store`](../crates/erk-store/README.md) crate root | The local known-secret store: add, remove, list, entries, matcher and the harmless set, plus its store and key file formats. Synchronous file I/O only, no async runtime. |
 | Report JSON schema, [report.schema.json](report.schema.json) | The `--json` summary shape and `Report::to_json`, integer version 1. |
-| CLI `erk` | Commands, flags, output and exit codes documented in the [README](../README.md), [claude-code-hook.md](claude-code-hook.md), [diffs-logs.md](diffs-logs.md) and [known-secrets.md](known-secrets.md). |
+| CLI `erk` | Commands, flags, output and exit codes documented in the [README](../README.md), [claude-code-hook.md](claude-code-hook.md), [diffs-logs.md](diffs-logs.md), [harmless.md](harmless.md) and [known-secrets.md](known-secrets.md). |
 | Detector kind names | The `kind` strings in reports and placeholders, listed in the [erk-scan README](../crates/erk-scan/README.md). |
 
 Everything else in the repository is not part of the public contract and may change without a
@@ -78,7 +78,7 @@ Re-exported from the crate root:
   the digest is eight lowercase hex digits of a keyed digest of the secret under this scanner's
   key. Every placeholder of a kind is the same length whatever the secret's length. Only this
   crate constructs one.
-- **`Detector`, `Hits`, `builtin`, `builtin_with_classifier`**: a `Detector` is `Send + Sync`,
+- **`Detector`, `Hits`, `builtin`, `builtin_with_classifier`, `builtin_with_harmless`**: a `Detector` is `Send + Sync`,
   with `kind() -> Kind` and `detect(&self, input: &[u8], hits: &mut Hits)`. It records each
   secret's non-empty, in-bounds byte range with `hits.push(range)` and must not panic on any
   input. The provided method `shortest_text() -> usize` is the length of the shortest text the
@@ -91,7 +91,10 @@ Re-exported from the crate root:
   context detectors, then the entropy detector. `builtin_with_classifier(classifier, policy)`
   returns the same list with `classifier` attached to the entropy detector only; pass it to
   `Scanner::new` to add other detectors (such as a known-secret matcher) alongside the classifier.
-  No classifier is attached by default.
+  No classifier is attached by default. `builtin_with_harmless(harmless, classifier)` returns the
+  list with an entropy detector that drops the strings in `harmless` (a `Harmless`, below);
+  `classifier` is an `Option<(Box<dyn Classifier>, DecisionPolicy)>` asked about the others. What a
+  provider-format, context or known-secret detector finds is reported even if it is marked.
 - **`Limits`**: `max_input_bytes` (default `Limits::DEFAULT_MAX_INPUT_BYTES`, 64 MiB) and
   `max_hits` (default `Limits::DEFAULT_MAX_HITS`, 100,000). `Default` gives those defaults.
 - **`ScanError`** (`#[non_exhaustive]`; match with a wildcard arm):
@@ -191,6 +194,11 @@ parameters and limits are in [known-secrets.md](known-secrets.md).
   `Scanner::new(builtin() + Box::new(matcher))`; a hit gets placeholder `[ERK:known:<digest>]`
   and the entry's label in `Finding::label()`. Matching is byte-exact: a transformed, escaped,
   wrapped, encoded, unenrolled or out-of-range secret is missed unless another detector finds it.
+- **`Harmless`**: the strings a person marked as harmless, by keyed hashes only
+  ([harmless.md](harmless.md)), for `builtin_with_harmless`. `Harmless::new(&key, &entries)` takes
+  entries that `enroll` made with the same key; with another key nothing matches. `is_empty()` is
+  true if no string is marked, and `contains(text: &[u8]) -> bool` if `text`, whole, is a marked
+  string. Its `Debug` prints only how many there are.
 
 ### Classifier seam (tot)
 
@@ -306,6 +314,9 @@ I/O only, with no async runtime. The design and threat model are in
   labels, lengths, keyed tags and filter values.
 - **`Store::matcher(&self) -> Result<Matcher, StoreError>`**: a matcher for this store's entries
   keyed with the store's key.
+- **`Store::harmless(&self) -> Harmless`**: this store's entries as strings marked as harmless, for
+  `erk_scan::builtin_with_harmless`. Use it on a store that holds those, in a file of its own
+  (the CLI's is `harmless.json`), never on the one of known secrets.
 - **`StoreError`**: `Io(io::Error)`, `RandomUnavailable`, `KeyWrongLength { len }`,
   `KeyPermissionsTooOpen { mode }`, `MalformedJson { line, column }`, `MalformedStore`,
   `UnsupportedVersion { version }`, `DuplicateLabel`, `InvalidRecord(RecordError)`,
@@ -323,19 +334,20 @@ Labels are clear text, so do not put a secret in a label.
 The `erk` binary is the command-line surface; its detailed contract is the
 [README](../README.md):
 
-- Commands and flags: the README command table and the `scan`, `redact`, `known` and `hook`
-  sections. `scan` and `redact` accept a file, `-` or stdin, `--state-dir`, `--json`,
-  `--transcript`, `--diff` and `--log`; `known` manages the store; `hook` filters Claude Code hook
-  input.
-- Optional classifier: when built with `--features tot-classifier`, `scan`, `redact` (all modes)
-  and `hook` load a pinned tot model when both `ERK_CLASSIFIER_MODEL` (model path) and
+- Commands and flags: the README command table and the `scan`, `redact`, `known`, `harmless`
+  and `hook` sections. `scan` and `redact` accept a file, `-` or stdin, `--state-dir`, `--json`,
+  `--transcript`, `--diff` and `--log`; `known` manages the store; `harmless` marks
+  strings that are not to be flagged; `hook` filters Claude Code hook input.
+- Optional classifier: when built with `--features tot-classifier`, `scan`, `redact` (all modes),
+  `hook` and `harmless add` load a pinned tot model when both `ERK_CLASSIFIER_MODEL` (model path) and
   `ERK_CLASSIFIER_PIN` (tot model id, `sha256:` plus 64 lowercase hex digits) are set; neither set
   leaves scanning unchanged. A partial, empty, malformed, unreadable or mismatched pair, or either
   variable set in a build without the feature, exits `2` with a static message and nothing on
-  stdout. Errors never quote model, candidate or context bytes. `known` does not scan and ignores
-  these variables. The provisional policy is `DecisionPolicy::DEFAULT` pending tot#13.
-- Exit codes: `scan`, `redact` and `known` use `0` on success or no finding, `1` when a secret
-  was found (or `known remove` names an absent label), and `2` on error with a safe message on
+  stdout. Errors never quote model, candidate or context bytes. `known`, `harmless list` and
+  `harmless remove` do not scan and ignore these variables. The provisional policy is
+  `DecisionPolicy::DEFAULT` pending tot#13.
+- Exit codes: `scan`, `redact`, `known` and `harmless` use `0` on success or no finding, `1` when a
+  secret was found (or `known remove` or `harmless remove` names an absent label), and `2` on error with a safe message on
   stderr and nothing on stdout. `erk hook` prints nothing and exits `0` with no finding, prints
   one safe JSON decision and exits `0` with a finding, and exits `2` on invalid input or a
   malformed or keyless store.

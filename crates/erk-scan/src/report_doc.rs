@@ -930,7 +930,7 @@ mod tests {
         #[test]
         fn no_report_holds_a_planted_secret() {
             let surrounding = gens::bytes_len(0..=24);
-            property(
+            let prop = property(
                 (gens::bytes_len(40..=64), surrounding.clone(), surrounding),
                 |cx, (mut body, prefix, suffix): (Vec<u8>, Vec<u8>, Vec<u8>)| {
                     for (i, byte) in body.iter_mut().enumerate() {
@@ -977,8 +977,14 @@ mod tests {
                     prop_assert!(ReportDoc::parse(json.as_bytes()).is_ok());
                 },
             )
-            .cover("planted secret found", 99.0)
-            .check();
+            .cover("planted secret found", 99.0);
+            // The coverage check runs past the 100 runs that tear's 30 s budget is sized for. Only a
+            // stress run sets a budget: a fixed one would not grow with `PBT_MAX_RUNS`.
+            let prop = match crate::test_time::factor() {
+                Some(_) => prop.total_generation_timeout_ms(u64::try_from(crate::test_time::cap(30).as_millis()).ok()),
+                None => prop,
+            };
+            prop.check();
         }
     }
 }

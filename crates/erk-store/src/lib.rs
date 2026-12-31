@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use erk_scan::{EnrollError, Entry, KEY_LEN, Key, Matcher, MatcherError, Record, RecordError, enroll};
+use erk_scan::{EnrollError, Entry, Harmless, KEY_LEN, Key, Matcher, MatcherError, Record, RecordError, enroll};
 use ring::rand::SecureRandom;
 use serde::{Deserialize, Serialize};
 
@@ -218,6 +218,13 @@ impl Store {
     /// secret bytes exist in the store. Errors name the rule and quote no record or secret.
     pub fn matcher(&self) -> Result<Matcher, StoreError> {
         Matcher::new(&self.key, &self.entries).map_err(StoreError::Matcher)
+    }
+
+    /// The stored strings as ones a person marked as harmless, for a store that holds those (its own
+    /// file, never the one of known secrets). The key is not exposed.
+    #[must_use]
+    pub fn harmless(&self) -> Harmless {
+        Harmless::new(&self.key, &self.entries)
     }
 
     /// Waits for the store's lock, then reads the entries again: another process may have changed the

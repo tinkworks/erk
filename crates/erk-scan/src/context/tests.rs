@@ -154,6 +154,27 @@ fn issue_112_a_placeholder_erk_could_not_have_written_is_a_value() {
 }
 
 #[test]
+fn a_password_written_against_its_colon_alone_on_a_line_is_redacted() {
+    let r = "[ERK:secret-assignment]";
+    let value = ["hunt", "er2x"].concat();
+    for (before, after) in [("token:", "\n"), ("  password:", ""), ("- secret:", "  \r\n")] {
+        check(&format!("{before}{value}{after}"), &format!("{before}{r}{after}"), &["secret-assignment"]);
+    }
+    // Every other byte such a password may hold is part of it, `&` too, which ends a generic value.
+    for b in "_-.+=!@#$%^&*~".chars() {
+        check(&format!("password:Tr0ub4dor{b}3x\n"), &format!("password:{r}\n"), &["secret-assignment"]);
+        check(&format!("password:Tr0ub4dor{b}\n"), &format!("password:{r}\n"), &["secret-assignment"]);
+    }
+    // A permission, a name, a URN, a type, a short version, and the same text inside a line.
+    for text in ["tokens:write\n", "secret:my-secret-name\n", "token:abc123:read\n", "token:u32,\n", "token:v2\n", "  token:/run/s3cret1\n"]
+    {
+        clean(text);
+    }
+    clean(&format!("see token:{value}\n"));
+    clean(&format!("token:{value} and more\n"));
+}
+
+#[test]
 fn keys_in_prose_are_no_hit() {
     for text in [
         "Enter your password: it is printed on the card.",
@@ -1158,7 +1179,7 @@ fn scans_in_linear_time(units: &[&str]) {
         let started = std::time::Instant::now();
         let scan = Scanner::default().scan(text.as_bytes());
         assert!(scan.is_ok() || scan == Err(ScanError::TooManyHits { limit: Limits::DEFAULT_MAX_HITS }), "{unit:?}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{unit:?}: {:?}", started.elapsed());
+        assert!(started.elapsed() < crate::test_time::cap(60), "{unit:?}: {:?}", started.elapsed());
     }
 }
 
@@ -1264,7 +1285,7 @@ fn scans_chain_in_linear_time(heads: &[&str], unit: &str) {
         let text = format!("{head}{}", unit.repeat((1_usize << 20).checked_div(unit.len()).unwrap_or(0)));
         assert!(Scanner::default().scan(text.as_bytes()).is_ok(), "{head:?}");
     }
-    assert!(started.elapsed() < std::time::Duration::from_secs(60), "{:?}", started.elapsed());
+    assert!(started.elapsed() < crate::test_time::cap(60), "{:?}", started.elapsed());
 }
 
 #[test]
@@ -2664,8 +2685,77 @@ fn issue_154_a_type_name_on_a_line_in_no_struct_is_a_hit() {
     let head = "struct Frame {\n";
     check(&format!("{head}- token: SecretToken"), &format!("{head}- token: [ERK:yaml-secret]"), &[YAML]);
     check(&format!("{head}let token: SecretToken"), &format!("{head}let token: [ERK:secret-assignment]"), &[ASSIGN]);
-    for bare in ["Uuid", "auth::Token"] {
-        check(&format!("token: {bare}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+}
+
+#[test]
+fn issue_154_a_plain_type_on_a_line_of_its_own_is_no_hit() {
+    for of in ["Uuid", "auth::Token", "String", "Option<Secret>", "Arc<crate::auth::Token>"] {
+        for (head, tail) in [
+            ("", ""),
+            ("", "\n"),
+            ("    ", ",\n"),
+            ("    pub ", ",\r\n"),
+            ("    pub(crate) ", ", // why\n"),
+            ("fn new(\n    a: u8,\n    ", ",\n) {}\n"),
+        ] {
+            clean(&format!("{head}token: {of}{tail}"));
+        }
+    }
+}
+
+#[test]
+fn issue_154_a_literal_on_a_line_of_its_own_is_a_hit() {
+    let key = format!("ghp_{}", "aB3".repeat(12));
+    for value in [
+        "hunter2x",
+        "SecretToken",
+        "Uuid2",
+        "uuid",
+        "UUID",
+        "Uuid-hunter",
+        "Uuid,hunter2x",
+        "auth::Hunter",
+        "auth::hunter2x",
+        "auth::Token2",
+        "hunter2x::Token",
+        "auth::Token::hunter2x",
+        "a::b::c::d::Token",
+        "::Token",
+        "auth:Token",
+        "Option<hunter2x>",
+        "Option<Hunter>",
+        "Hunter<Uuid>",
+        "Option<Secret>hunter2x",
+    ] {
+        check(&format!("token: {value}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+        assert_eq!(scan(&format!("    pub token: {value},\n")).1, [ASSIGN], "{value}");
+    }
+    check(&format!("token: {key}\n"), "token: [ERK:github-pat]\n", &["github-pat"]);
+    check(&format!("token: {key},\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+    // Not a field alone on its line, or not after a `: `.
+    for text in ["token=Uuid\n", "token: \"Uuid\"\n", "- token: Uuid\n", "TOKEN=auth::Token\n"] {
+        assert_eq!(scan(text).1.len(), 1, "{text}");
+    }
+}
+
+#[test]
+fn issue_212_a_primitive_on_a_line_of_its_own_is_no_hit() {
+    for of in super::PRIMITIVES {
+        let of = std::str::from_utf8(of).expect("a name");
+        for (head, tail) in
+            [("", ""), ("", ",\n"), ("    pub ", ",\r\n"), ("    pub(crate) ", ", // why\n"), ("fn new(\n    a: u8,\n    ", ",\n) {}\n")]
+        {
+            clean(&format!("{head}token: {of}{tail}"));
+        }
+    }
+    // Not such a type, though it looks like one.
+    for value in ["u33", "U32", "u32x", "u32-hunter", "u32,hunter2x", "int", "u32::hunter2x"] {
+        check(&format!("token: {value}\n"), "token: [ERK:yaml-secret]\n", &[YAML]);
+        assert_eq!(scan(&format!("    pub token: {value},\n")).1, [ASSIGN], "{value}");
+    }
+    // Not a field alone on its line, or not after a `: `.
+    for text in ["token=u32\n", "token: \"u32\"\n", "- token: u32\n"] {
+        assert_eq!(scan(text).1.len(), 1, "{text}");
     }
 }
 

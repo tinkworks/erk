@@ -259,16 +259,22 @@ enough that it cannot hide a real secret:
   read like Rust between them. The type must be a primitive, `String`, `Uuid`, `Arc`, `Box`, `Option`,
   `Rc`, `Vec`, or a name in camel case of up to four words, letters only, with `key` or a secret word
   among them; up to three modules in lower case may come before it (`auth::Token`). Any other value
-  there is a hit (`token: hunter2`, `token: Hunter`), and so is a type in a `fn` written over several
-  lines, or on a line with no declaration above it, as in an edit of that line alone. A literal that is
-  itself such a name (`token: SecretHunter`, `token: hunter::Token`) is missed there.
+  there is a hit (`token: hunter2`, `token: Hunter`). On a line that holds only the field, with no
+  declaration above it, as in an edit of that line alone or in a `fn` written over several lines, only a
+  type that can't pass for a password is no hit: a primitive (`token: u32`), `String`, `Uuid` or another
+  of the well-known names, one after its modules (`token: auth::Token`), or a generic
+  (`token: Option<Secret>`). A name alone
+  (`token: SecretToken`) is a hit there. A literal that is itself such a type is missed:
+  `token: SecretHunter` in a declaration, `token: hunter::Token` also on its own line.
 - **`id-token: write` is no hit**, nor `read` or `none`: it is a GitHub Actions
   permission. `id-token=write`, any other value under `id-token`, and `write` under any other secret
   name are hits.
 - **Prose is no hit.** An unquoted value after `key:` with more words after it on its line (`Enter
   your password: it is on the card`); a YAML plain scalar with a blank inside; an `Authorization`
   value of two words or more whose first is no known scheme; an API key header value with a blank.
-  `key:value` with nothing after the colon is a URL or a `user:password` pair, not an assignment.
+  `key:value` with no blank after the colon is a URL or a `user:password` pair, not an assignment,
+  unless it is alone on its line or list item and the value looks like a password: one word of 8 to 128
+  bytes with a letter and a digit, of letters, digits and `_-.+=!@#$%^&*~` only (`token:hunter2x`).
 - **A URL with a user and no password is no hit** (`ssh://git@host`); a token used as the user
   (`https://<token>@host`) is found only if its format is known. A port with no `@` after it is
   no password (`https://host:8443/x`); with one (`https://host:8443/@me`), the digits may be a
@@ -308,10 +314,11 @@ placeholder without quotes, so the text is no longer JSON; `--transcript` and `h
 
 Not read yet: a password given as a separate argument (`-p hunter2`, `--password hunter2`), a
 Kubernetes `name:`/`value:` pair in YAML, a YAML plain scalar continued on the next line, a YAML flow
-collection (`password: [x]`), `password:hunter2` with no blank after the colon, an `Authorization`
-scheme erk does not know (`Bot <token>`), and a YAML plain scalar with blanks
-(`password: correct horse battery staple`). Values over the 64 KiB cap (`MAX_QUOTED`) are no hit,
-which bounds the streaming carry buffer.
+collection (`password: [x]`), a value with no blank after the colon that is shorter than 8 bytes
+(`password:hunter2`), longer than 128, has no letter, no digit or any other byte than those listed
+above, or is inside a longer line, an `Authorization` scheme erk does not know (`Bot <token>`), and
+a YAML plain scalar with blanks (`password: correct horse battery staple`). Values over the 64 KiB cap
+(`MAX_QUOTED`) are no hit, which bounds the streaming carry buffer.
 
 ## Entropy
 

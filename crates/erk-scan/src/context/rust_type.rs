@@ -2,7 +2,10 @@
 //! `pub struct Frame { node: u32, token: TokenIndex }`, `pub fn new(token: Option<Secret>) -> Self {`,
 //! or a field on a line of its own in a `struct`.
 //!
-//! Two things must hold. The key is a field or a parameter of a `struct` or `fn` that starts its line,
+//! A line that holds only a field, as in an edit of that line alone, needs no declaration when its type
+//! can be read as nothing else ([`is_plainly_a_type`]): `token: Uuid,`, `token: u32,` and
+//! `token: auth::Token,`.
+//! Otherwise two things must hold. The key is a field or a parameter of a `struct` or `fn` that starts its line,
 //! or a field on its own line below a `struct … {` with only fields, attributes and comments between
 //! ([`StructBodies`]). And the value is made of well-known types and names in camel case that say they
 //! are about a secret, after a path of modules or not (`auth::Token`). Any other value in the same place
@@ -34,17 +37,19 @@ const TYPE_KEYWORDS: &[&[u8]] = &[b"const", b"dyn", b"impl", b"mut"];
 /// Whether `value` is the type of the field or parameter at `key` of a Rust declaration.
 pub(super) fn is_declared(input: &[u8], key: Range<usize>, value: &Range<usize>, bodies: &mut StructBodies) -> bool {
     let bytes = |range: Range<usize>| input.get(range).unwrap_or_default();
+    let of = bytes(value.clone());
+    // A value read to its line end has the `,` after the field.
+    let of = of.strip_suffix(b",").unwrap_or(of);
     // Cheapest first; what comes before the key is read only for a value that is a type.
     bytes(key.end..value.start) == b": "
         && is_name(bytes(key.clone()), false)
         && value.len() <= MAX_TYPE
-        // A value read to its line end has the `,` after the field.
-        && is_type(bytes(value.clone()).strip_suffix(b",").unwrap_or(bytes(value.clone())))
+        && is_type(of)
         && before_key(input, key.start).is_some_and(|head| {
             (ends_a_field(input, value.end) && is_open_declaration(head))
                 || (after_visibility(head.trim_ascii_start()).is_empty()
                     && ends_a_line(input, value)
-                    && bodies.hold(input, key.start.saturating_sub(head.len())))
+                    && (is_plainly_a_type(of) || bodies.hold(input, key.start.saturating_sub(head.len()))))
         })
 }
 
@@ -155,6 +160,12 @@ fn is_type(value: &[u8]) -> bool {
             is_type_path(name) && rest.strip_prefix(b"<").and_then(|r| r.strip_suffix(b">")).is_some_and(is_type)
         }
     }
+}
+
+/// Whether `of`, which [`is_type`], needs no declaration around it to be one: a well-known type, a primitive,
+/// a path or a generic. A name alone (`SecretToken`) could be a literal.
+fn is_plainly_a_type(of: &[u8]) -> bool {
+    KNOWN_TYPES.contains(&of) || PRIMITIVES.contains(&of) || of.iter().any(|&b| b == b':' || b == b'<')
 }
 
 /// The name of a type, after the modules it is in or not: `Token`, `auth::Token`, `crate::auth::Token`.

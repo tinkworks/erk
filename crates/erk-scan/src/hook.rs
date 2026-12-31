@@ -445,6 +445,9 @@ mod tests {
             ("pub struct Frame {\n    pub token: ", "Uuid", ",\n}\n"),
             ("struct Frame { token: ", "Uuid", " }"),
             ("fn new(token: ", "auth::Token", ") {}"),
+            ("token: ", "Uuid", ""),
+            ("    pub token: ", "auth::Token", ",\n"),
+            ("    pub token: ", "u64", ",\n"),
             ("GH_TOKEN=", "$(gh auth token)", " cmd"),
             ("cmd --token=", "$(gh auth token)", ""),
         ] {

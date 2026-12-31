@@ -15,6 +15,17 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Mark a string as harmless once, so it is not flagged again; list and remove such marks.
+    ///
+    /// Only a `high-entropy` finding can be marked: a string that looks random, with nothing else
+    /// that says it is a secret. The string is kept as a keyed hash, never in clear, and is
+    /// recognized only whole.
+    ///
+    /// Exit codes: 0 on success, 1 when `remove` names an absent label, 2 on error (message on
+    /// stderr, nothing on stdout).
+    ///
+    /// erk takes your word for it: mark a real secret and erk lets it through.
+    Harmless(cmd::harmless::Args),
     /// Filter a Claude Code hook's JSON input from stdin: block or redact secrets.
     ///
     /// Reads one JSON object with a string `hook_event_name` and scans every string value and
@@ -22,8 +33,9 @@ enum Command {
     /// valid JSON decision for the event and never the secret: block by default, or with
     /// `--redact` return redacted `updatedInput` (`PreToolUse`) or `updatedToolOutput`
     /// (`PostToolUse`) where Claude Code supports rewriting; other events block or warn with a
-    /// `systemMessage`. Also matches enrolled known secrets from `--state-dir` when a store
-    /// exists, and fails closed (exit 2) if its key is missing or it is malformed.
+    /// `systemMessage`. Also matches enrolled known secrets and leaves out strings marked as
+    /// harmless, each from its store in `--state-dir` when that exists, and fails closed (exit 2)
+    /// if a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 for any valid hook input (including a block decision), 2 on error (message on
     /// stderr, nothing on stdout).
@@ -55,8 +67,9 @@ enum Command {
     /// closed (exit 2, nothing on stdout). `--json` prints the summary instead of the redacted
     /// text.
     ///
-    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
-    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
+    /// Also matches enrolled known secrets and leaves out strings marked as harmless, each from
+    /// its store in the state directory (`--state-dir`) when that exists; fails closed (exit 2) if
+    /// a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found (the
     /// redacted output is still written), 2 on error (nothing on stdout).
@@ -75,8 +88,9 @@ enum Command {
     /// `line` and `column`. A malformed diff fails closed (exit 2, nothing on stdout, path and
     /// line only on stderr).
     ///
-    /// Also matches enrolled known secrets from the state directory (`--state-dir`), when a
-    /// store exists; fail closed (exit 2) if its key is missing or it is malformed.
+    /// Also matches enrolled known secrets and leaves out strings marked as harmless, each from
+    /// its store in the state directory (`--state-dir`) when that exists; fails closed (exit 2) if
+    /// a store's key is missing or either store is malformed.
     ///
     /// Exit codes: 0 when nothing was found, 1 when at least one secret was found,
     /// 2 on error (nothing on stdout).
@@ -101,6 +115,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Command::Harmless(args) => ExitCode::from(cmd::harmless::run(args)),
         Command::Hook(args) => ExitCode::from(cmd::hook::run(args)),
         Command::Known(args) => ExitCode::from(cmd::known::run(args)),
         Command::Redact(args) => ExitCode::from(cmd::redact::run(args)),

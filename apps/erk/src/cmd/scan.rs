@@ -34,11 +34,12 @@ pub(crate) struct Args {
     /// `--json`, findings carry `path: null`, `line` and `column`.
     #[arg(long, conflicts_with_all = ["diff", "transcript"])]
     pub(crate) log: bool,
-    /// Directory holding the known-secret store (`known.json`) and its key (`key`).
+    /// Directory holding the known secrets (`known.json`), the strings marked as harmless
+    /// (`harmless.json`) and their key (`key`).
     ///
     /// Defaults to `$XDG_DATA_HOME/erk`, else `$HOME/.local/share/erk` on Unix or
-    /// `%APPDATA%\erk` on Windows. A missing store is fine; a store whose key is missing is an
-    /// error (exit 2), so known secrets are never silently skipped.
+    /// `%APPDATA%\erk` on Windows. Either file may be missing; one that is there without the key, or
+    /// is malformed, is an error (exit 2), so neither list is ever silently skipped.
     #[arg(long, value_name = "DIR")]
     pub(crate) state_dir: Option<PathBuf>,
 }
