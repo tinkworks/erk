@@ -43,6 +43,10 @@
 //! that text has one, so a certificate or public key in it is skipped and a block of any other label
 //! is read line by line. Text that comes of decoding is not decoded again.
 //!
+//! Base64 that a writer wrapped into lines is a token a line, and its last line is often too short to be
+//! one. So when a base64 hit fills a line of [`WRAP_MIN`] characters or more, the shorter line after it is
+//! a hit too, one of its own, if it looks like the rest ([`wrapped_tail`], [`ends_base64`]).
+//!
 //! Issue #28 lowers false positives further with tot's classifier: [`judge`] passes each token the
 //! rules here call secret to an optional [`Classifier`](crate::Classifier) with bounded context
 //! (see `src/classifier.rs` and `docs/tot-classifier.md`). With no classifier attached the detector
@@ -51,7 +55,8 @@
 //! Scanning is linear: every byte is in at most one word and one run, or in a skipped block; a word
 //! shorter than the smallest minimum is skipped, a longer one is searched once for URLs, read once in
 //! pieces and at most once as a whole; a run is read at most once; and each test of a token is one
-//! pass over it or over a bounded prefix.
+//! pass over it or over a bounded prefix. The look past a hit for the last line of wrapped base64 reads
+//! fewer bytes than the hit has, and at most [`WRAP_PREFIX`] before it.
 //! Tokens longer than [`MAX_TOKEN`] are skipped before any test, but for base64 of PEM text, of
 //! which at most [`BASE64_PEM_SCAN`] characters are decoded, and fewer when they decode to no text.
 //! The decoded text is scanned once, by a detector that decodes nothing, so it costs one more pass
@@ -76,6 +81,17 @@ impl KindName for HighEntropy {
 /// The longest token the detector reads. Longer runs are blobs (images, encoded files, minified
 /// data), not credentials, and are skipped; base64 of a PEM private key is the one exception.
 pub(crate) const MAX_TOKEN: usize = 512;
+
+/// The shortest line that counts as wrapped. Writers of base64 wrap at 64 characters (PEM, `openssl`), 70
+/// (Python's `textwrap`) or 76 (MIME, GNU `base64`).
+const WRAP_MIN: usize = 64;
+
+/// How far back from a token its line may start for [`wrapped_tail`] to read what stands before it.
+const WRAP_PREFIX: usize = 128;
+
+/// The shortest last line of wrapped base64 that is taken with no `=` to say that it is one: fewer random
+/// characters look too much like a name (`iOS17`, `v2Rc1`).
+const BARE_TAIL_MIN: usize = 8;
 
 /// The characters a token is made of, which bound how much entropy it can have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -621,6 +637,7 @@ impl Entropy {
             };
             if hit {
                 hits.push(body.start..end);
+                self.tail(input, &body, end, hits);
                 return Piece::Hit;
             }
             return Piece::Claimed;
@@ -644,7 +661,33 @@ impl Entropy {
             return Piece::Dropped;
         }
         hits.push(candidate.range);
+        if charset == Charset::Base64 {
+            self.tail(input, &body, end, hits);
+        }
         Piece::Hit
+    }
+
+    /// Pushes the last line of wrapped base64 whose line before it is the hit `body`, which ends at `end`
+    /// with its padding. It is a hit of its own, so the line break stays and a mark on `body` is for the
+    /// same bytes as ever. The classifier isn't asked: what it said of `body` holds for the rest of it.
+    fn tail(&self, input: &[u8], body: &Range<usize>, end: usize, hits: &mut Hits) {
+        // Padding ends the base64.
+        if end != body.end || !(WRAP_MIN..=MAX_TOKEN).contains(&body.len()) {
+            return;
+        }
+        let Some((tail, tail_end)) = wrapped_tail(input, body) else { return };
+        let bytes = input.get(tail.clone()).unwrap_or_default();
+        // One that is a token is read as one, with the exclusions and the classifier.
+        if self.random(bytes, Charset::Base64)
+            || !ends_base64(bytes, tail_end.saturating_sub(tail.end), body.len())
+            || hits.public_until(tail.start).is_some()
+        {
+            return;
+        }
+        let range = tail.start..tail_end;
+        if !self.marked(&Candidate { input, range: range.clone(), word: range.clone(), charset: Charset::Base64 }) {
+            hits.push(range);
+        }
     }
 
     /// True if `bytes` is long enough, mixed enough and of high enough entropy for `charset`.
@@ -671,6 +714,85 @@ enum Piece {
     Claimed,
     /// Not random.
     Miss,
+}
+
+/// The line after the one that ends with the token `full`, and where its padding ends, if that line is
+/// shorter than `full` and holds only base64 after what `full` has before it on its line (an indent, the
+/// marker of a diff, a comment mark), or after the same indent when that is other text.
+///
+/// A line ends at a real line break, at one escaped in a string, at the end of the input or, for the last
+/// one, at the quote that closes the string.
+fn wrapped_tail(input: &[u8], full: &Range<usize>) -> Option<(Range<usize>, usize)> {
+    let mut next = line_break_end(input, full.end)?;
+    let escaped = input.get(full.end) == Some(&b'\\');
+    if input.get(full.end..next) == Some(br"\r") && input.get(next..)?.starts_with(br"\n") {
+        next = next.saturating_add(2);
+    }
+    let from = full.start.saturating_sub(WRAP_PREFIX);
+    let before = input.get(from..full.start)?;
+    // Where the line of `full` starts: in a string with escaped line breaks, maybe where the string does.
+    let starts = |i: usize| match before.get(i) {
+        Some(b'\n' | b'\r') => true,
+        Some(b'n' | b'r') => escaped && i.checked_sub(1).and_then(|i| before.get(i)) == Some(&b'\\'),
+        Some(b'"' | b'\'' | b'`') => escaped,
+        _ => false,
+    };
+    let start = match (0..before.len()).rev().find(|&i| starts(i)) {
+        Some(i) => i.saturating_add(1),
+        None if from == 0 => 0,
+        None => return None,
+    };
+    let prefix = before.get(start..)?;
+    let rest = input.get(next..)?;
+    let indent = prefix.iter().take_while(|&&b| b == b' ' || b == b'\t').count();
+    let skipped = if rest.starts_with(prefix) { prefix.len() } else { indent };
+    if !rest.starts_with(prefix.get(..skipped)?) {
+        return None;
+    }
+    let line = rest.get(skipped..)?;
+    let len = line.iter().take(full.len()).take_while(|&&b| is_base64(b)).count();
+    let pad = line.get(len..)?.iter().take(2).take_while(|&&b| b == b'=').count();
+    let total = len.saturating_add(pad);
+    if len == 0 || total >= full.len() {
+        return None;
+    }
+    let at = next.saturating_add(skipped);
+    let end = at.saturating_add(total);
+    let ends = input.get(end).is_none_or(|b| matches!(b, b'"' | b'\'' | b'`')) || line_break_end(input, end).is_some();
+    ends.then(|| (at..at.saturating_add(len), end))
+}
+
+/// True if `body` with `pad` characters of padding looks like the last line of base64 in lines of `width`
+/// characters, and not like a word that comes next. Most of the evidence is in how base64 ends: in a whole
+/// group of four characters, with no bit set that holds no data.
+fn ends_base64(body: &[u8], pad: usize, width: usize) -> bool {
+    // How many characters the lines before it leave open in a group: none for 64 and 76, 0 or 2 for 70.
+    let unit = match width % 4 {
+        0 => 4,
+        2 => 2,
+        _ => 1,
+    };
+    if !body.len().saturating_add(pad).is_multiple_of(unit) {
+        return false;
+    }
+    let unused = match pad {
+        0 => 0,
+        1 => 0b11,
+        _ => 0b1111,
+    };
+    if body.last().and_then(|&b| base64_value(b)).is_none_or(|last| last & unused != 0) {
+        return false;
+    }
+    if pad == 2 {
+        return body.len() >= 2;
+    }
+    if is_name_part(body) || excluded_body(body, Charset::Base64) {
+        return false;
+    }
+    // `=` ends an assignment to nothing too, but of a name. With none, it has to be as mixed as a token is,
+    // and its runs of one case or of digits no longer than 2.25 characters on average.
+    pad == 1
+        || (body.len() >= BARE_TAIL_MIN && mixed(body, Charset::Base64) && runs(body).saturating_mul(9) >= alnum(body).saturating_mul(4))
 }
 
 /// Bytes that end a word: blanks, quotes, brackets, `,`, `;`, `|`, `\`, and anything that is not
@@ -1003,14 +1125,7 @@ fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> (Vec<u8>, bool
     let mut out = Vec::new();
     let (mut acc, mut bits) = (0u32, 0u32);
     for &b in bytes.iter().take(max) {
-        let v = match b {
-            b'A'..=b'Z' => b.wrapping_sub(b'A'),
-            b'a'..=b'z' => b.wrapping_sub(b'a').wrapping_add(26),
-            b'0'..=b'9' => b.wrapping_sub(b'0').wrapping_add(52),
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return (out, false),
-        };
+        let Some(v) = base64_value(b) else { return (out, false) };
         acc = acc.wrapping_shl(6) | u32::from(v);
         bits = bits.wrapping_add(6);
         if bits >= 8 {
@@ -1024,6 +1139,18 @@ fn base64_decode(bytes: &[u8], max: usize, ok: fn(u8) -> bool) -> (Vec<u8>, bool
         }
     }
     (out, bytes.len() <= max)
+}
+
+/// The six bits a character of base64 (standard or url-safe) stands for.
+fn base64_value(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b.wrapping_sub(b'A')),
+        b'a'..=b'z' => Some(b.wrapping_sub(b'a').wrapping_add(26)),
+        b'0'..=b'9' => Some(b.wrapping_sub(b'0').wrapping_add(52)),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
 }
 
 /// What base64 of PEM text holds.

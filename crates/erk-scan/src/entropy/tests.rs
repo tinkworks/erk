@@ -888,6 +888,13 @@ fn certificate_headers_in_armor_headers_scan_in_linear_time() {
 }
 
 #[test]
+fn wrapped_base64_scans_in_linear_time() {
+    let full = full_line(111, 64);
+    scales_linearly(&format!("{full}\n"));
+    scales_linearly(&format!("{full}\nabcdEFG=\n"));
+}
+
+#[test]
 fn placeholders_scan_in_linear_time() {
     scales_linearly("[ERK:high-entropy]");
     scales_linearly("x://a?k=[ERK:x]&");
@@ -924,6 +931,186 @@ fn words_cut_by_brackets_scan_in_linear_time() {
 #[test]
 fn low_entropy_words_scan_in_linear_time() {
     scales_linearly("bdbdbdbdbdbdbdbdbdbdbdbdbdBD12 ");
+}
+
+// --- wrapped base64 --------------------------------------------------------------------------------
+
+/// True if `line` is a hit on its own: about one random line of 64 characters in a hundred is not.
+fn is_hit(line: &str) -> bool {
+    Entropy::default().random(line.as_bytes(), Charset::Base64) && !excluded_body(line.as_bytes(), Charset::Base64)
+}
+
+/// Base64 of `len` random bytes in lines of `width` characters, each but the last a hit on its own.
+fn wrapped(seed: u64, len: usize, width: usize) -> Vec<String> {
+    (0..1000u64)
+        .map(|i| base64(&random_bytes(seed.wrapping_mul(1000).wrapping_add(i), len)))
+        .map(|text| text.as_bytes().chunks(width).map(|l| String::from_utf8_lossy(l).into_owned()).collect::<Vec<_>>())
+        .find(|lines| lines.iter().rev().skip(1).all(|line| is_hit(line)))
+        .expect("lines that are hits")
+}
+
+/// A random line of `len` characters of base64 that is a hit on its own.
+fn full_line(seed: u64, len: usize) -> String {
+    loop_token(seed, BASE64, len, is_hit)
+}
+
+/// `lines` with `before` in front of each and `end` between them, and what is left once each is redacted.
+fn joined(lines: &[String], before: &str, end: &str) -> (String, String) {
+    let all = |line: &dyn Fn(&String) -> String| lines.iter().map(|l| format!("{before}{}", line(l))).collect::<Vec<_>>().join(end);
+    (all(&String::clone), all(&|_| R.to_owned()))
+}
+
+#[test]
+fn the_last_line_of_wrapped_base64_is_redacted_with_the_others() {
+    // One line of 64 characters, then `==` after 10 characters; and the same for 70 and 76.
+    for (len, width) in [(55, 64), (151, 64), (55, 70), (58, 76), (172, 76)] {
+        for seed in 1000..1040 {
+            let lines = wrapped(seed, len, width);
+            assert!(lines.last().is_some_and(|last| last.len() < 20), "{lines:?}");
+            let kinds = vec!["high-entropy"; lines.len()];
+            for end in ["\n", "\r\n", "\r", "\\n", "\\r\\n"] {
+                let (text, want) = joined(&lines, "", end);
+                for (before, after) in [("", ""), ("note:", "more"), ("two words", "")] {
+                    check(&format!("{before}{end}{text}{end}{after}"), &format!("{before}{end}{want}{end}{after}"), &kinds);
+                }
+                check(&text, &want, &kinds);
+                check(&format!("{{\"log\": \"{text}\"}}"), &format!("{{\"log\": \"{want}\"}}"), &kinds);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_last_line_is_found_behind_what_the_line_before_it_has() {
+    for seed in 1100..1110 {
+        let lines = wrapped(seed, 103, 64);
+        for before in ["  ", "\t", "# ", "// ", "> ", " * ", "+    ", "-  "] {
+            let (text, want) = joined(&lines, before, "\n");
+            check(&format!("x\n{text}\ny\n"), &format!("x\n{want}\ny\n"), &["high-entropy"; 3]);
+        }
+        // Other text before the first line: the next one has the indent of that.
+        let [first, .., last] = lines.as_slice() else { panic!("{lines:?}") };
+        check(&format!("  got {first}\n  {last}\n"), &format!("  got {R}\n  {R}\n"), &["high-entropy"; 2]);
+        // The marker of a diff is part of the token, and so of its last line.
+        let (text, _) = joined(&lines, "+", "\n");
+        check(&format!("x\n{text}\n"), &format!("x\n{R}\n{R}\n{R}\n"), &["high-entropy"; 3]);
+    }
+}
+
+/// How many of 1000 random values lose their last line, by its length and padding.
+#[test]
+fn most_last_lines_are_taken_and_the_shortest_with_no_padding_are_not() {
+    for (len, tail, floor) in
+        [(49, 4, 1000), (50, 4, 400), (51, 4, 0), (53, 8, 820), (54, 8, 610), (56, 12, 920), (57, 12, 720), (60, 16, 760), (63, 20, 850)]
+    {
+        let scanner = entropy_only();
+        let taken = (0..1000u64)
+            .filter(|&seed| {
+                let lines = wrapped(seed.wrapping_add(2000), len, 64);
+                assert_eq!(lines.last().map(String::len), Some(tail));
+                scan_with(&scanner, &lines.join("\n")).0 == format!("{R}\n{R}")
+            })
+            .count();
+        assert!(taken >= floor && (floor > 0 || taken == 0), "{len} bytes: {taken} of 1000");
+    }
+}
+
+/// `text` with the line of `full` in it loses only that.
+#[track_caller]
+fn only_the_full_line(full: &str, text: &str) {
+    check(text, &text.replace(full, R), &["high-entropy"]);
+}
+
+#[test]
+fn a_word_after_a_line_of_base64_is_kept() {
+    let words = "done Done DONE OK ok end EOF END y N 42 2027 done1 README Makefile README.md main.rs src/main.rs src/Main2 \
+        foo= Foo= FOO= fooBar= apiKey8= MY_VAR2= x86_64 utf8 UTF8 sha256 SHA256 iOS17 iPhone15 v2Rc1 macOS15 OAuth2 Build42B \
+        getUserById2 HttpClient2 Ed25519Key 20270101T120000Z a1b2c3d 0a1b2c3d4e5f PR123 ABC-1234 -- - == = --- -----END \
+        ABCDabcd1234 name=value Done. Done! done, deployed";
+    for seed in 1200..1205 {
+        for width in [64, 70, 76] {
+            let full = full_line(seed, width);
+            for word in words.split_whitespace() {
+                for end in ["\n", "\r\n", "\\n"] {
+                    only_the_full_line(&full, &format!("{full}{end}{word}{end}"));
+                    only_the_full_line(&full, &format!("  {full}{end}  {word}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_line_that_is_not_the_end_of_the_one_before_it_is_kept() {
+    for seed in 1300..1320 {
+        let lines = wrapped(seed, 55, 64);
+        let [full, last] = lines.as_slice() else { panic!("{lines:?}") };
+        // Not the next line, not the same indent, or not alone on its line.
+        for text in [
+            format!("{full}\n\n{last}\n"),
+            format!("{full} {last}\n"),
+            format!("{full} \n{last}\n"),
+            format!("{full}\n  {last}\n"),
+            format!("  {full}\n{last}\n"),
+            format!("# {full}\n{last} # x\n"),
+            format!("{full}\n{last} and more\n"),
+            format!("{full}\n{last}.\n"),
+            format!("{full}\nx {last}\n"),
+            format!("\"{full}\",\n\"{last}\"\n"),
+            format!("{full}\\\\n{last}\n"),
+            format!("{} {full}\n{last}\n", "a b".repeat(50)),
+        ] {
+            only_the_full_line(full, &text);
+        }
+        // Base64 that is whole, or too short a line to be a wrapped one.
+        let whole = (0..100u64).map(|i| base64(&random_bytes(seed.wrapping_mul(100).wrapping_add(i), 52)));
+        let whole = whole.into_iter().find(|whole| is_hit(whole.trim_end_matches('='))).expect("a hit");
+        only_the_full_line(&whole, &format!("{whole}\n{last}\n"));
+        let short = full_line(seed, 60);
+        only_the_full_line(&short, &format!("{short}\n{last}\n"));
+        // A last line that can't be: no whole group, or bits set that hold no data.
+        let body = last.trim_end_matches('=');
+        for end in [format!("{body}="), body.to_owned(), format!("{}B==", &body[..9])] {
+            only_the_full_line(full, &format!("{full}\n{end}\n"));
+        }
+    }
+}
+
+#[test]
+fn hex_in_lines_is_read_as_before() {
+    for seed in 1400..1410 {
+        let digest = token(seed, HEX, 64);
+        clean(&format!("{digest}\n{}\n", token(seed, HEX, 12)));
+        let other = loop_token(seed, HEX, 70, |t| Entropy::default().random(t.as_bytes(), Charset::Hex));
+        only_the_full_line(&other, &format!("{other}\n{}\n", token(seed, HEX, 12)));
+        // Nor does it end base64.
+        let full = full_line(seed, 64);
+        only_the_full_line(&full, &format!("{full}\n{}\n", token(seed, HEX, 12)));
+    }
+}
+
+#[test]
+fn the_last_line_goes_with_the_line_before_it() {
+    use crate::known::{KEY_LEN, Key, enroll};
+    let key = Key::from_bytes([7; KEY_LEN]);
+    let marking = |text: &str| {
+        let harmless = Harmless::new(&key, &[enroll(&key, "x", text.as_bytes()).expect("enrolls")]);
+        Scanner::new(detectors_with_harmless(harmless, None))
+    };
+    // 16 characters in the last line, so that can be marked too.
+    let lines = (1500..1600).map(|seed| wrapped(seed, 58, 64)).find(|l| scan_with(&entropy_only(), &l.join("\n")).1.len() == 2);
+    let lines = lines.expect("a last line that is taken");
+    let [full, last] = lines.as_slice() else { panic!("{lines:?}") };
+    let text = format!("{full}\n{last}\n");
+    assert_eq!(scan_with(&marking(full), &text).0, text);
+    assert_eq!(scan_with(&marking(last), &text).0, format!("{R}\n{last}\n"));
+    assert_eq!(scan_with(&marking("a string of its own"), &text).0, format!("{R}\n{R}\n"));
+    // The classifier is asked about the full line, and its answer is for both.
+    for (score, want) in [(0.99, format!("{R}\n{R}\n")), (0.01, text.clone())] {
+        let (scanner, calls) = classified_scanner(Outcome::Decision(decision(score, 0.99)), DecisionPolicy::default());
+        assert_eq!(scan_with(&scanner, &text).0, want);
+        assert!(calls.snapshot().iter().all(|call| call.candidate == full.as_bytes()));
+    }
 }
 
 // --- tot classifier seam ---------------------------------------------------------------------------
@@ -1271,6 +1458,44 @@ mod props {
             let twice = entropy_only().scan(&once.redacted).expect("scans");
             prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
         })
+        .check();
+    }
+
+    /// Lines of wrapped base64, words and what may stand around them, in any order: redacting the output
+    /// again changes nothing, and a stream gives the same bytes wherever its chunks end.
+    #[test]
+    fn wrapped_base64_redacts_once_and_streams_like_a_whole_scan() {
+        let mut parts: Vec<String> =
+            ["\n", "\n", "\n", "\r\n", "\\n", "\\r\\n", "  ", "+", "# ", "\"", "'", ",", "=", "done", "secret=", "é"]
+                .iter()
+                .map(|&part| part.to_owned())
+                .collect();
+        for (seed, len, width) in [(160, 55, 64), (161, 56, 64), (162, 57, 64), (163, 55, 70), (164, 124, 76), (165, 49, 64)] {
+            let lines = wrapped(seed, len, width);
+            parts.push(lines.join("\n"));
+            parts.extend(lines);
+        }
+        parts.push("[ERK:high-entropy:0a1b2c3d]".to_owned());
+        let picks = gens::vec(gens::usize_range(0..=parts.len().saturating_sub(1)), 0..=24);
+        property((picks, gens::usize_range(1..=90)), |cx, (picks, chunk): (Vec<usize>, usize)| {
+            let input: String = picks.iter().filter_map(|&i| parts.get(i)).map(String::as_str).collect();
+            for scanner in [entropy_only(), Scanner::default()] {
+                let once = scanner.scan(input.as_bytes()).expect("scans");
+                if once.report.findings().iter().any(|f| f.range().len() < 16) {
+                    cx.collect("a last line");
+                }
+                let twice = scanner.scan(&once.redacted).expect("scans");
+                prop_assert_eq!(String::from_utf8_lossy(&twice.redacted), String::from_utf8_lossy(&once.redacted));
+                let mut stream = scanner.stream();
+                let mut out = Vec::new();
+                for piece in input.as_bytes().chunks(chunk) {
+                    out.extend(stream.feed(piece).expect("feeds"));
+                }
+                out.extend(stream.finish().expect("finishes"));
+                prop_assert_eq!(String::from_utf8_lossy(&out), String::from_utf8_lossy(&once.redacted));
+            }
+        })
+        .cover("a last line", 5.0)
         .check();
     }
 

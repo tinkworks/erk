@@ -616,6 +616,40 @@ fn carry_boundary_catches_entropy() {
     carry_round(&scanner, sample);
 }
 
+/// A line of wrapped base64 and its last one, which is a secret only after the other: at every split, and
+/// around the boundaries of the carry.
+#[test]
+fn the_last_line_of_wrapped_base64_streams_like_a_whole_scan() {
+    let scanner = Scanner::default();
+    // Random characters, then a group that ends like base64 does.
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    let mut line = |len: usize| (0..len).map(|_| char::from(rng.byte(ALNUM))).collect::<String>();
+    let unit = format!("words\n{}\n{}A==\n", line(64), line(9));
+    let len = unit.len();
+    let whole = scanner.scan(unit.as_bytes()).expect("scans").redacted;
+    assert_eq!(without_digests(&whole), "words\n[ERK:high-entropy]\n[ERK:high-entropy]\n");
+    for cut in 0..=len {
+        assert_eq!(stream_sizes(&scanner, unit.as_bytes(), &[cut, len.saturating_sub(cut)]), whole, "cut {cut}");
+    }
+    assert_eq!(stream_sizes(&scanner, unit.as_bytes(), &fixed_chunks(len, 1)), whole);
+
+    let total = STREAM_CARRY_BYTES.saturating_add(65_536);
+    let emitted = STREAM_CARRY_BYTES.saturating_sub(WINDOW_TRAIL_BYTES);
+    for shift in [0, 7, 40, 70, 71, 76, 82] {
+        let mut input = filler(total);
+        for boundary in [emitted.saturating_sub(WINDOW_LEAD_BYTES), emitted, STREAM_CARRY_BYTES] {
+            let start = boundary.saturating_sub(len.saturating_mul(2)).saturating_sub(shift);
+            let copies = unit.repeat(4);
+            input[start.saturating_sub(1)] = b'\n';
+            input[start..start.saturating_add(copies.len())].copy_from_slice(copies.as_bytes());
+        }
+        let whole = scanner.scan(&input).expect("scans");
+        assert_eq!(whole.report.findings().len(), 24, "shift {shift}");
+        assert!(stream_sizes(&scanner, &input, &[total]) == whole.redacted, "shift {shift}");
+        assert!(stream_sizes(&scanner, &input, &fixed_chunks(total, 4093)) == whole.redacted, "shift {shift}, in chunks");
+    }
+}
+
 #[test]
 fn carry_boundary_catches_known_matcher() {
     let secret = known_secret(24);
