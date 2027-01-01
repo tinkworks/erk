@@ -31,6 +31,9 @@ Sometimes erk reads a stretch of text as one password only when nothing inside i
 string inside can then make erk report the longer stretch. `add` says so and where; look at all of it
 before you mark that as well.
 
+The last line of base64 that is wrapped into lines can be flagged because of the line before it, however
+short it is. One under 16 bytes can't be marked. Mark the line before it: then neither is flagged.
+
 ## Where it is kept
 
 In `<state-dir>/harmless.json`, with the format and the key of the known-secret store

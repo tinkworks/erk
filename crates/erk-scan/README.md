@@ -446,8 +446,45 @@ holds two of `!#$%&*?@^~` and no code marks: reading more runs flags code (`f.ru
 the hundred in a typical repository. A password with no symbol is a base64 token, read from 20
 characters.
 
-Not handled yet: base64 data wrapped over several lines (each line is a token of its own) and base64
-of JSON that is no JWT (`eyJ…` with no dots), both flagged. The tot classifier seam is in
+**Base64 wrapped over several lines** is a token a line, so each gets a placeholder of its own and the
+line breaks stay. The last line is often too short to be a token. It is redacted too when the line before
+it is a base64 hit of 64 characters or more with no padding (writers wrap at 64, 70 or 76) that ends its
+line, and it
+
+- is the next line, has the same before it (an indent, a `+`, `-`, `#` or `//`; after other text, the
+  same indent), and is shorter;
+- holds only base64, with its padding, up to a line break (`\n`, `\r\n`, or either escaped in a string), the
+  end of the input or a closing quote;
+- ends like base64: in a whole group of four characters, as far as the width of the line before tells, and
+  with no bit set that holds no data;
+- is no name by the rules above. With `==` the group is enough. With no padding it is 8 characters or
+  more, has a digit, a lower and an upper case letter, and changes between them every 2.25 characters or
+  less on average.
+
+So `done`, `README`, `foo=` and `iPhone15` on the next line stay. Of 1000 random values for each length, in
+lines of 64 characters, this share of the last lines was taken (2027-01-01, `erk redact`; only values whose
+line before it was a hit, which about 1 random line of 64 in 100 is not):
+
+| Last line, padding included | `==` | `=` | no padding |
+| --- | --- | --- | --- |
+| 4 characters | 100% | 45% | 0% |
+| 8 characters | not measured | 87% | 64% |
+| 12 characters | 100% | 93% | 74% |
+| 16 characters | not measured | not measured | 79% |
+
+What is still missed:
+
+- the rest of those, a last line after one that is no hit itself, and most last lines with their padding
+  cut off;
+- lines under 64 characters, blanks at a line's end, a comma or quotes around each line, `\n` escaped twice,
+  and a first line with more than 128 bytes before it;
+- `erk scan --diff` and `--log`, and a list of lines in a transcript: they read each line on its own;
+- hex, which is read as before.
+
+A last line goes with the line before it: when that one is marked as harmless (`erk harmless`) or dropped by
+the classifier, the last line stays too.
+
+Not handled yet: base64 of JSON that is no JWT (`eyJ…` with no dots), which is flagged. The tot classifier seam is in
 `src/classifier.rs` (design in `docs/tot-classifier.md`); issue #28 adds the public
 `Scanner::with_classifier` / `builtin_with_classifier` wiring, the optional `crates/erk-tot`
 adapter and the CLI environment configuration. Base64 PEM tokens over 64 KiB are skipped as blobs,
