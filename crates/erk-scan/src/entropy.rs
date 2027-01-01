@@ -679,8 +679,7 @@ impl Entropy {
         let bytes = input.get(tail.clone()).unwrap_or_default();
         // One that is a token is read as one, with the exclusions and the classifier.
         if self.random(bytes, Charset::Base64)
-            || !ends_base64(bytes, tail_end.saturating_sub(tail.end), body.len())
-            || hits.public_until(tail.start).is_some()
+            || !ends_base64(bytes, tail_end.saturating_sub(tail.end), input.get(body.clone()).unwrap_or_default())
         {
             return;
         }
@@ -762,10 +761,25 @@ fn wrapped_tail(input: &[u8], full: &Range<usize>) -> Option<(Range<usize>, usiz
     ends.then(|| (at..at.saturating_add(len), end))
 }
 
-/// True if `body` with `pad` characters of padding looks like the last line of base64 in lines of `width`
-/// characters, and not like a word that comes next. Most of the evidence is in how base64 ends: in a whole
-/// group of four characters, with no bit set that holds no data.
-fn ends_base64(body: &[u8], pad: usize, width: usize) -> bool {
+/// The marker of a diff that the line `full` of wrapped base64 starts with, as `+` and `-` are base64 too.
+/// Writers wrap at an even width, so a line of 64, 70 or 76 that starts with one is all data, and one of 65,
+/// 71 or 77 has a marker.
+fn diff_marker(full: &[u8]) -> Option<u8> {
+    full.first().copied().filter(|b| matches!(b, b'+' | b'-') && !full.len().is_multiple_of(2))
+}
+
+/// True if `body` with `pad` characters of padding looks like the last line of the base64 that the line
+/// `full` is of, and not like a word that comes next. Most of the evidence is in how base64 ends: in a whole
+/// group of four characters, with no bit set that holds no data. The marker of a diff counts on neither line,
+/// and if `full` has one, `body` must have the same.
+fn ends_base64(body: &[u8], pad: usize, full: &[u8]) -> bool {
+    let marker = diff_marker(full);
+    let body = match marker {
+        Some(marker) => body.strip_prefix(&[marker]),
+        None => Some(body),
+    };
+    let Some(body) = body else { return false };
+    let width = full.len().saturating_sub(usize::from(marker.is_some()));
     // How many characters the lines before it leave open in a group: none for 64 and 76, 0 or 2 for 70.
     let unit = match width % 4 {
         0 => 4,
