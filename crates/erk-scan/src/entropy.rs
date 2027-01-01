@@ -680,6 +680,9 @@ impl Entropy {
         // One that is a token is read as one, with the exclusions and the classifier.
         if self.random(bytes, Charset::Base64)
             || !ends_base64(bytes, tail_end.saturating_sub(tail.end), input.get(body.clone()).unwrap_or_default())
+            // The first line of a public block the scan was told of. The line before it can become a hit only once
+            // the block that holds it is read for a hit in another part: see `Parts::blocks`.
+            || hits.public_until(tail.start).is_some()
         {
             return;
         }
