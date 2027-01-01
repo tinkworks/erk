@@ -478,6 +478,7 @@ What is still missed:
 
 - the rest of those, a last line after one that is no hit itself, and most last lines with their padding
   cut off;
+- lines wrapped at an odd width whose last full line starts with `+` or `-`: that is taken for a diff's marker;
 - lines under 64 characters, blanks at a line's end, a comma or quotes around each line, `\n` escaped twice,
   and a first line with more than 128 bytes before it;
 - `erk scan --diff` and `--log`, and a list of lines in a transcript: they read each line on its own;
