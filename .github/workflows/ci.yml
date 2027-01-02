@@ -101,8 +101,11 @@ jobs:
         run: ci-verdict workflows --outside ci.yml:attest --outside ci.yml:cache-prune --outside ci.yml:perf
       # clippy's lints without compiling, for what the change adds. A finding fails the job, and so does no answer: no
       # binary, a crash, the timeout, or something nagz couldn't check. A wrong finding is a bug of nagz: open an issue at
-      # tinkworks/nagz, and name it in the reason of the exception.
+      # tinkworks/nagz, and name it in the reason of the exception. clippy doesn't fire there, so an `expect` would be
+      # unfulfilled, and `allow_attributes` refuses a plain `allow`. This form passes both:
+      #   #[allow(clippy::allow_attributes, clippy::<lint>, reason = "tinkworks/nagz#<issue>: ...")]
       - name: nagz
+        id: nagz
         if: github.event_name == 'pull_request'
         timeout-minutes: 2
         run: |
@@ -124,7 +127,9 @@ jobs:
             *) echo "::error title=nagz::exit $code: it couldn't check everything; this step's log says what" ;;
           esac
           exit "$code"
+      # Also after a nagz failure, so one push shows everything that is wrong. Not after a failed setup step.
       - name: Checks
+        if: success() || (failure() && steps.nagz.outcome == 'failure')
         env:
           TLA: ${{ steps.changes.outputs.tla }}
         run: |
