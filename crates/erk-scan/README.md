@@ -456,8 +456,10 @@ line, and it
 - holds only base64, with its padding, up to a line break (`\n`, `\r\n`, or either escaped in a string), the
   end of the input or a closing quote;
 - ends like base64: in a whole group of four characters, as far as the width of the line before tells, and
-  with no bit set that holds no data;
-- is no name by the rules above. With `==` the group is enough. With no padding it is 8 characters or
+  with no bit set that holds no data. The `+` or `-` of a diff read as plain text is base64 too: it counts as a
+  marker, which both lines must have, when the line before has an odd width;
+- is no name by the rules above, which a few real names alone on that line still pass (`B8G8R8A8Typeless`,
+  `ToASCII=`). With `==` the group is enough. With no padding it is 8 characters or
   more, has a digit, a lower and an upper case letter, and changes between them every 2.25 characters or
   less on average.
 
@@ -476,6 +478,7 @@ What is still missed:
 
 - the rest of those, a last line after one that is no hit itself, and most last lines with their padding
   cut off;
+- lines wrapped at an odd width whose last full line starts with `+` or `-`: that is taken for a diff's marker;
 - lines under 64 characters, blanks at a line's end, a comma or quotes around each line, `\n` escaped twice,
   and a first line with more than 128 bytes before it;
 - `erk scan --diff` and `--log`, and a list of lines in a transcript: they read each line on its own;

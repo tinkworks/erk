@@ -288,6 +288,38 @@ fn a_certificate_after_a_name_on_each_line_is_public() {
     }
 }
 
+/// A PKCS7 block is read, as a password stands on its BEGIN line. So the letters after its END line are a hit,
+/// with the digit of `PKCS7`, which they were not when each block was looked at. The next line, after an escaped
+/// break, is the short first one of a wrapped certificate and looks like the last one of wrapped base64.
+/// Redacted, it would leave a certificate that is not whole the second time. The `_` is no character of the
+/// certificate's base64, which has to start there.
+#[test]
+fn pr_225_the_first_line_of_a_public_block_is_no_last_line_of_base64() {
+    let mut rng = Rng(0x0225_0BAD_5EED_0225);
+    let scanner = Scanner::default();
+    let all = crate::formats::blob::tests::blocks();
+    let mut reached = 0;
+    for round in 0..200 {
+        let block = all[rng.below(all.len())].as_str();
+        let (first, rest) = block.split_at(16 + rng.below(4));
+        let mut lines = vec![first.to_owned()];
+        lines.extend(rest.as_bytes().chunks(64).map(|line| String::from_utf8_lossy(line).into_owned()));
+        let len = 54 + rng.below(50);
+        let (body, letters) = (rng.text(BASE64, 64), rng.text(&BASE64[..52], len) + "_" + &rng.text(&BASE64[..52], 2));
+        let certificate = lines.join("\n");
+        let text = format!("password=hunter2x -----BEGIN PKCS7-----\n{body}\n  -----END PKCS7-----{letters}\\n  {certificate}");
+        for (name, redact) in
+            [("log", &(|text: &str| by_line(&scanner, text, 0)) as &dyn Fn(&str) -> String), ("list", &|text| as_list(&scanner, text))]
+        {
+            let out = redact(&text);
+            assert_eq!(redact(&out), out, "{round} {name}: redacting twice\n{text}");
+            // The letters are a hit, and the certificate is public.
+            reached += usize::from(out.contains("-----END [ERK:") && out.ends_with(&certificate));
+        }
+    }
+    assert!(reached > 200, "{reached} of 400");
+}
+
 /// The same for wrapped images and certificates with no BEGIN line: a token that is a hit when its line is
 /// scanned alone is one here too, and redacting again changes nothing.
 #[test]

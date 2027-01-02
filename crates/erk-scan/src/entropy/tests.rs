@@ -1113,6 +1113,108 @@ fn the_last_line_goes_with_the_line_before_it() {
     }
 }
 
+#[test]
+fn the_marker_of_a_diff_is_no_part_of_the_base64() {
+    for seed in 1600..1610 {
+        for width in [64, 70, 76] {
+            let lines = wrapped(seed, 55 + (width - 64) / 2, width);
+            let [full, last] = lines.as_slice() else { panic!("{lines:?}") };
+            for marker in ["+", "-"] {
+                let line = loop_token(seed, BASE64, width, |t| is_hit(&format!("{marker}{t}")));
+                let text = |next: &str| format!("x\n{marker}{line}\n{next}\n");
+                let (kept, taken) = (format!("x\n{R}\n"), format!("x\n{R}\n{R}\n"));
+                check(&text(&format!("{marker}{last}")), &taken, &["high-entropy"; 2]);
+                // Two of these would be a group with the marker counted, and two would be without.
+                for word in ["vU256Mod9", "kCGL6Bi", "toUInt3", "0xD800ULx", "Ab=", "aB3dE6g=="] {
+                    check(&text(&format!("{marker}{word}")), &format!("{kept}{marker}{word}\n"), &["high-entropy"]);
+                }
+                // A line with no marker, or the other one, is of another side.
+                let other = if marker == "+" { "-" } else { "+" };
+                for next in [last.clone(), format!("{other}{last}")] {
+                    check(&text(&next), &format!("{kept}{next}\n"), &["high-entropy"]);
+                }
+                // A line of the width itself that starts with the character is all data.
+                let data = loop_token(seed, BASE64, width - 1, |t| is_hit(&format!("{marker}{t}")));
+                check(&format!("{marker}{data}\n{last}\n"), &format!("{R}\n{R}\n"), &["high-entropy"; 2]);
+                only_the_full_line(&format!("{marker}{data}"), &format!("{marker}{data}\n{marker}{last}\n"));
+            }
+            check(&format!("{full}\n{last}\n"), &format!("{R}\n{R}\n"), &["high-entropy"; 2]);
+        }
+    }
+}
+
+#[test]
+fn a_line_of_70_characters_leaves_no_group_or_half_of_one_open() {
+    for seed in 1700..1710 {
+        let full = full_line(seed, 70);
+        for len in [9, 11, 13, 15] {
+            let word = loop_token(seed, ALNUM, len, |t| ends_base64(t.as_bytes(), 0, &[b'a'; 65]));
+            only_the_full_line(&full, &format!("{full}\n{word}\n"));
+        }
+        for len in [10, 12] {
+            let last = loop_token(seed, ALNUM, len, |t| ends_base64(t.as_bytes(), 0, &[b'a'; 65]));
+            check(&format!("{full}\n{last}\n"), &format!("{R}\n{R}\n"), &["high-entropy"; 2]);
+        }
+    }
+}
+
+#[test]
+fn hex_has_no_last_line_of_base64() {
+    for seed in 1750..1760 {
+        let full = loop_token(seed, HEX, 72, |t| Entropy::default().random(t.as_bytes(), Charset::Hex));
+        let lines = wrapped(seed, 55, 64);
+        only_the_full_line(&full, &format!("{full}\n{}\n", lines[1]));
+    }
+}
+
+#[test]
+fn the_last_line_after_base64_of_a_pem_private_key_is_redacted() {
+    for seed in 1800..1810 {
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}", token(seed, BASE64, 64));
+        // Cut so that one line holds the header and the next is short.
+        for (len, width) in [(55, 64), (64, 76), (91, 112)] {
+            let text = base64(&key.as_bytes()[..len]);
+            let (full, last) = text.split_at(width);
+            assert!(full.starts_with("LS0tLS1CRUdJTi") && (1..20).contains(&last.len()), "{text}");
+            check(&format!("x\n{full}\n{last}\n"), &format!("x\n{R}\n{R}\n"), &["high-entropy"; 2]);
+        }
+    }
+}
+
+/// Keeps one candidate and drops every other.
+struct KeepsOnly {
+    id: &'static str,
+    version: &'static str,
+    kept: String,
+}
+
+impl Classifier for KeepsOnly {
+    fn model_id(&self) -> &str {
+        self.id
+    }
+
+    fn model_version(&self) -> &str {
+        self.version
+    }
+
+    fn classify(&self, candidate: &[u8], _context: &Context<'_>) -> Result<Decision, ClassifyError> {
+        Ok(decision(if candidate == self.kept.as_bytes() { 0.99 } else { 0.01 }, 0.99))
+    }
+}
+
+#[test]
+fn a_last_line_that_is_a_token_is_judged_as_one() {
+    for seed in 1850..1860 {
+        let full = full_line(seed, 64);
+        let last = loop_token(seed, ALNUM, 24, |t| is_hit(t) && ends_base64(t.as_bytes(), 0, full.as_bytes()));
+        let text = format!("{full}\n{last}\n");
+        check(&text, &format!("{R}\n{R}\n"), &["high-entropy"; 2]);
+        let classifier = Box::new(KeepsOnly { id: "keeps-only", version: "test", kept: full.clone() });
+        let scanner = Scanner::new(detectors_with_classifier(classifier, DecisionPolicy::DEFAULT));
+        assert_eq!(scan_with(&scanner, &text).0, format!("{R}\n{last}\n"));
+    }
+}
+
 // --- tot classifier seam ---------------------------------------------------------------------------
 
 /// One call a fake classifier saw: the candidate and the context it was given.
@@ -1473,6 +1575,7 @@ mod props {
         for (seed, len, width) in [(160, 55, 64), (161, 56, 64), (162, 57, 64), (163, 55, 70), (164, 124, 76), (165, 49, 64)] {
             let lines = wrapped(seed, len, width);
             parts.push(lines.join("\n"));
+            parts.push(format!("\n+{}\n", lines.join("\n+")));
             parts.extend(lines);
         }
         parts.push("[ERK:high-entropy:0a1b2c3d]".to_owned());
