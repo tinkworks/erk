@@ -43,33 +43,50 @@ impl Parts<'_> {
 
     /// The blocks of the text. A public one with a hit in a part that it is in is left out, so its lines are
     /// read: once the hit is redacted it is no whole block, and redacting twice must change nothing.
+    ///
+    /// That can make a hit of what stands in a part with the next block or the one before, so that one is
+    /// judged again there, and so on. A part has at most two blocks that go on outside it, the one that ends
+    /// in it and the one that starts in it, so it is scanned at most twice here.
     fn blocks(&self, scanner: &Scanner, keys: Vec<Range<usize>>, public: Vec<Public>) -> Blocks {
         // One that is in a single part is found there.
-        let public: Vec<(Range<usize>, Vec<Range<usize>>)> =
-            public.into_iter().map(|(block, lines)| (self.with(&block), lines)).filter(|(parts, _)| parts.len() > 1).collect();
-        let all = Blocks { keys, public: public.iter().flat_map(|(_, lines)| lines.iter().cloned()).collect() };
-        let mut clean = Vec::with_capacity(public.len());
+        let (parts, lines): (Vec<Range<usize>>, Vec<Vec<Range<usize>>>) =
+            public.into_iter().map(|(block, lines)| (self.with(&block), lines)).filter(|(parts, _)| parts.len() > 1).unzip();
+        let all = Blocks { keys, public: lines.iter().flatten().cloned().collect() };
+        let mut clean = Vec::with_capacity(parts.len());
         let mut last: Option<(usize, bool)> = None;
-        for (parts, lines) in public {
+        for parts in &parts {
             let mut hit = false;
-            for index in parts {
+            for index in parts.clone() {
                 let known = last.filter(|&(part, _)| part == index).map(|(_, hit)| hit);
-                let here = known.unwrap_or_else(|| self.has_hit(scanner, index, &all));
+                let here = known.unwrap_or_else(|| self.has_hit(scanner, index, &all.keys, &all.public));
                 last = Some((index, here));
                 hit |= here;
             }
-            if !hit {
-                clean.extend(lines);
+            clean.push(!hit);
+        }
+        let mut dropped: Vec<usize> = clean.iter().enumerate().filter(|&(_, clean)| !clean).map(|(block, _)| block).collect();
+        while let Some(block) = dropped.pop() {
+            for next in [block.checked_sub(1), block.checked_add(1)].into_iter().flatten() {
+                let (Some(of_block), Some(of_next), Some(lines)) = (parts.get(block), parts.get(next), lines.get(next)) else { continue };
+                let shared = of_block.start.max(of_next.start)..of_block.end.min(of_next.end);
+                if let Some(clean) = clean.get_mut(next).filter(|clean| **clean)
+                    && shared.into_iter().any(|index| self.has_hit(scanner, index, &all.keys, lines))
+                {
+                    *clean = false;
+                    dropped.push(next);
+                }
             }
         }
-        Blocks { public: clean, ..all }
+        let public = lines.into_iter().zip(clean).filter(|(_, clean)| *clean).flat_map(|(lines, _)| lines).collect();
+        Blocks { public, ..all }
     }
 
-    fn has_hit(&self, scanner: &Scanner, index: usize, blocks: &Blocks) -> bool {
+    /// Whether the part at `index` has a hit when it is scanned with these `keys` and `public` blocks.
+    fn has_hit(&self, scanner: &Scanner, index: usize, keys: &[Range<usize>], public: &[Range<usize>]) -> bool {
         let Some((span, part)) = self.spans.get(index).and_then(|span| Some((span, self.text.get(span.clone())?))) else { return true };
+        let blocks = Blocks { keys: cut(keys, span), public: cut(public, span) };
         // A scan that fails here fails again when the caller scans the part.
-        scanner.scan_part(self.field, part, &blocks.within(span.clone())).map_or(true, |scan| !scan.report.findings().is_empty())
-            || (self.finds_more)(index)
+        scanner.scan_part(self.field, part, &blocks).map_or(true, |scan| !scan.report.findings().is_empty()) || (self.finds_more)(index)
     }
 }
 
@@ -104,8 +121,8 @@ fn find(text: &[u8]) -> (Vec<Range<usize>>, Vec<Public>) {
 
 /// Where a block may start next: at the PEM `header`, or at base64 before it.
 fn next_start(text: &[u8], at: usize, header: Option<usize>) -> Option<usize> {
-    let before = text.get(at..header.unwrap_or(text.len())).unwrap_or_default();
-    blob::find(before).map(|i| at.saturating_add(i)).or(header)
+    let before = text.get(..header.unwrap_or(text.len())).unwrap_or_default();
+    blob::find(before, at).or(header)
 }
 
 impl Scanner {
@@ -162,20 +179,22 @@ impl Blocks {
     /// What of these is in `part` of the text, as ranges of that part.
     #[must_use]
     pub fn within(&self, part: Range<usize>) -> Self {
-        let cut = |ranges: &[Range<usize>]| {
-            let first = ranges.partition_point(|range| range.end <= part.start);
-            let rest = ranges.get(first..).unwrap_or_default();
-            rest.iter()
-                .take_while(|range| range.start < part.end)
-                .map(|range| range.start.max(part.start).saturating_sub(part.start)..range.end.min(part.end).saturating_sub(part.start))
-                .collect()
-        };
-        Self { keys: cut(&self.keys), public: cut(&self.public) }
+        Self { keys: cut(&self.keys, &part), public: cut(&self.public, &part) }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty() && self.public.is_empty()
     }
+}
+
+/// What of `ranges`, sorted and disjoint, is in `part`, as ranges of that part.
+fn cut(ranges: &[Range<usize>], part: &Range<usize>) -> Vec<Range<usize>> {
+    let first = ranges.partition_point(|range| range.end <= part.start);
+    let rest = ranges.get(first..).unwrap_or_default();
+    rest.iter()
+        .take_while(|range| range.start < part.end)
+        .map(|range| range.start.max(part.start).saturating_sub(part.start)..range.end.min(part.end).saturating_sub(part.start))
+        .collect()
 }
 
 #[cfg(test)]
