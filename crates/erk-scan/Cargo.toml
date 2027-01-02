@@ -27,6 +27,7 @@ test = true
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 
 [dev-dependencies]
 tear-pbt.workspace = true

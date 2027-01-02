@@ -33,7 +33,10 @@ allow = [
     "Unicode-3.0",
     "Zlib",
 ]
-exceptions = []
+exceptions = [
+    # Constant-time comparison of known-secret tags, in place of a deprecated call of ring.
+    { crate = "subtle", allow = ["BSD-3-Clause"] },
+]
 
 # Unpublished workspace crates (publish = false) are skipped here; every dependency and the
 # published library crates are still checked against `allow`.
