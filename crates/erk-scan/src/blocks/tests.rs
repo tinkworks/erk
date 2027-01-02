@@ -288,36 +288,31 @@ fn a_certificate_after_a_name_on_each_line_is_public() {
     }
 }
 
-/// A PKCS7 block is read, as a password stands on its BEGIN line. So the letters after its END line are a hit,
-/// with the digit of `PKCS7`, which they were not when each block was looked at. The next line, after an escaped
-/// break, is the short first one of a wrapped certificate and looks like the last one of wrapped base64.
-/// Redacted, it would leave a certificate that is not whole the second time. The `_` is no character of the
-/// certificate's base64, which has to start there.
+/// A part that the scan was told is public is not redacted as the last line of wrapped base64, though the line
+/// before it, after an escaped break, is a hit. It is the short first line of a wrapped certificate. A line of 66
+/// characters leaves two open in a group of four, so 18 characters can end its base64.
 #[test]
 fn pr_225_the_first_line_of_a_public_block_is_no_last_line_of_base64() {
     let mut rng = Rng(0x0225_0BAD_5EED_0225);
     let scanner = Scanner::default();
     let all = crate::formats::blob::tests::blocks();
-    let mut reached = 0;
-    for round in 0..200 {
-        let block = all[rng.below(all.len())].as_str();
-        let (first, rest) = block.split_at(16 + rng.below(4));
-        let mut lines = vec![first.to_owned()];
-        lines.extend(rest.as_bytes().chunks(64).map(|line| String::from_utf8_lossy(line).into_owned()));
-        let len = 54 + rng.below(50);
-        let (body, letters) = (rng.text(BASE64, 64), rng.text(&BASE64[..52], len) + "_" + &rng.text(&BASE64[..52], 2));
-        let certificate = lines.join("\n");
-        let text = format!("password=hunter2x -----BEGIN PKCS7-----\n{body}\n  -----END PKCS7-----{letters}\\n  {certificate}");
-        for (name, redact) in
-            [("log", &(|text: &str| by_line(&scanner, text, 0)) as &dyn Fn(&str) -> String), ("list", &|text| as_list(&scanner, text))]
-        {
-            let out = redact(&text);
-            assert_eq!(redact(&out), out, "{round} {name}: redacting twice\n{text}");
-            // The letters are a hit, and the certificate is public.
-            reached += usize::from(out.contains("-----END [ERK:") && out.ends_with(&certificate));
+    let (mut reached, mut redacted) = (0, 0);
+    for block in all.iter().cycle().take(200) {
+        for cut in 16..20 {
+            let letters = rng.text(&BASE64[..62], 66);
+            let text = format!("  {letters}\\n  {}", &block[..cut]);
+            let blocks = Blocks { keys: Vec::new(), public: std::iter::once(text.len() - cut..text.len()).collect() };
+            let scan = |blocks| {
+                let scan = scanner.scan_part(Field::NONE, text.as_bytes(), blocks).expect("scans");
+                String::from_utf8(scan.redacted).expect("UTF-8")
+            };
+            let out = scan(&blocks);
+            assert!(out.ends_with(&block[..cut]), "{text}\n{out}");
+            reached += usize::from(!out.contains(&letters));
+            redacted += usize::from(!scan(&Blocks::default()).ends_with(&block[..cut]));
         }
     }
-    assert!(reached > 200, "{reached} of 400");
+    assert!(reached > 700 && redacted > 20, "{reached} {redacted} of 800");
 }
 
 /// The same for wrapped images and certificates with no BEGIN line: a token that is a hit when its line is
@@ -385,4 +380,130 @@ fn what_stands_around_a_wrapped_image_is_read_and_redacting_twice_changes_nothin
         }
     }
     assert!(skipped > 100 && read > 500, "{skipped} {read}");
+}
+
+/// A public block as lines: one with a BEGIN line, or an image or certificate with none.
+fn public_block(rng: &mut Rng, wrapped: &[String]) -> Vec<String> {
+    if rng.below(2) == 0 {
+        let label = rng.one(&["CERTIFICATE", "PKCS7", "PUBLIC KEY", "PGP SIGNATURE"]);
+        return certificate(rng).iter().map(|line| line.replace("CERTIFICATE", label)).collect();
+    }
+    let block = &wrapped[rng.below(wrapped.len())];
+    let width = rng.one(&[60, 64, 76]);
+    let first = if rng.below(3) == 0 {
+        18
+    } else if rng.below(2) == 0 {
+        16 + rng.below(40)
+    } else {
+        width
+    };
+    let rest = block.as_bytes()[first..].chunks(width).map(|line| String::from_utf8_lossy(line).into_owned());
+    std::iter::once(block[..first].to_owned()).chain(rest).collect()
+}
+
+/// Public blocks that each start on the line that the one before ends on, most with a hit on a line, and often on the first.
+fn neighbours(rng: &mut Rng, wrapped: &[String]) -> String {
+    let mut lines = vec![String::new()];
+    for _ in 0..2 + rng.below(3) {
+        let between = rng.one(&["", "", "", "", "", "_", ":", "-", "=", "+", "", " ", "\\n", "\\n  ", "\"", ",", " x "]);
+        let mut block = public_block(rng, wrapped).into_iter();
+        let last = lines.last_mut().expect("never empty");
+        last.push_str(between);
+        last.push_str(&block.next().expect("a block has lines"));
+        lines.extend(block);
+    }
+    for _ in 0..rng.below(3) {
+        let at = if rng.below(2) == 0 { 0 } else { rng.below(lines.len()) };
+        let len = 20 + rng.below(90);
+        let alphabet = rng.one(&[BASE64, &BASE64[..52], SYMBOLS]);
+        let token = rng.text(alphabet, len);
+        match rng.below(7) {
+            4 => lines[at].insert_str(0, &token),
+            5 => lines[at].push_str(&token),
+            6 => lines[at].push_str(&format!("{token}_\\n  ")),
+            0 => lines[at].insert_str(0, "password=hunter2x "),
+            1 => lines[at].push_str(" password=hunter2x"),
+            2 => lines[at].push_str(&format!(" {token}")),
+            _ => lines[at].insert_str(0, &format!("{token} ")),
+        }
+    }
+    lines.join("\n")
+}
+
+/// A hit in one public block makes its lines read, which can make a hit on the line that it shares with the next
+/// block or the one before, and so on.
+#[test]
+fn issue_226_redacting_twice_changes_nothing_for_public_blocks_that_share_a_line() {
+    let mut rng = Rng(0x0226_0BAD_5EED_0226);
+    let scanner = Scanner::default();
+    let wrapped = crate::formats::blob::tests::blocks();
+    for round in 0..1000 {
+        let text = neighbours(&mut rng, &wrapped);
+        for (name, redact) in [
+            ("log", &(|text: &str| by_line(&scanner, text, 0)) as &dyn Fn(&str) -> String),
+            ("diff", &|text| by_line(&scanner, text, 1)),
+            ("list", &|text| as_list(&scanner, text)),
+            ("whole", &|text| whole(&scanner, text)),
+        ] {
+            let text = if name == "diff" { format!("+{}", text.replace('\n', "\n+")) } else { text.clone() };
+            let out = redact(&text);
+            assert_eq!(redact(&out), out, "{round} {name}: redacting twice\n{text}");
+        }
+    }
+}
+
+/// The text of the issue: the password makes the first block read, so its body is a hit on the line where the
+/// second one starts.
+#[test]
+fn issue_226_a_block_after_one_with_a_password_is_read_at_once() {
+    let mut rng = Rng(0x0226_5EED_0BAD_0226);
+    let scanner = Scanner::default();
+    let (begin, end) = ("-----BEGIN CERTIFICATE-----", "-----END CERTIFICATE-----");
+    for _ in 0..100 {
+        let [a, b, c] = [(); 3].map(|()| rng.text(&BASE64[..62], 64));
+        for shared in [format!("{a}{end}{begin}{b}"), format!("{a}\\n{end}\\n{begin}\\n{b}")] {
+            let text = format!("password=hunter2x {begin}\n{shared}\n{c}{end}\n");
+            for redact in [(|scanner, text| by_line(scanner, text, 0)) as fn(&Scanner, &str) -> String, as_list] {
+                let out = redact(&scanner, &text);
+                assert_eq!(redact(&scanner, &out), out, "{text}");
+            }
+        }
+    }
+}
+
+/// Whether an image with no BEGIN line starts a block depends on the text alone, and not on whether the block
+/// before it is a whole one.
+#[test]
+fn issue_226_a_wrapped_image_starts_a_block_whatever_ends_before_it() {
+    let all = crate::formats::blob::tests::blocks();
+    for block in &all {
+        let image = block.as_bytes().chunks(64).map(String::from_utf8_lossy).collect::<Vec<_>>().join("\n");
+        for (before, public) in [("-----END PKCS7-----", true), ("k18=-", false), ("k18-", false)] {
+            let text = format!("{before}{image}\n");
+            let at = before.len();
+            assert_eq!(blob::find(text.as_bytes(), 0) == Some(at), public, "{text}");
+            assert_eq!(blob::find(text.as_bytes(), at) == Some(at), public, "{text}");
+        }
+    }
+}
+
+/// Each block makes the next one, or the one before, be judged again: still no line is scanned more than a few times.
+#[test]
+fn issue_226_a_chain_of_blocks_is_judged_in_linear_time() {
+    let scanner = Scanner::default();
+    let chain = |blocks: usize, last: bool| {
+        // The same lines in each, or a random one that is no hit would end the chain.
+        let mut rng = Rng(0x0226_0226_0BAD_5EED);
+        let [a, b] = [(); 2].map(|()| rng.text(&BASE64[..62], 64));
+        let body = format!("-----BEGIN CERTIFICATE-----{a}\n{b}-----END CERTIFICATE-----").repeat(blocks);
+        if last { format!("{body} password=hunter2x") } else { format!("password=hunter2x {body}") }
+    };
+    for last in [false, true] {
+        let work = |blocks: usize| {
+            let text = chain(blocks, last);
+            crate::work::of(|| assert_eq!(scanner.blocks_of(text.as_bytes(), 0), Blocks::default(), "a hit in each block"))
+        };
+        let (small, large) = (work(100), work(800));
+        assert!(large < small * 9, "{small} {large}");
+    }
 }

@@ -18,12 +18,13 @@ const MAX_GAP: usize = 128;
 /// How far back the marker of the first line of a diff is looked for.
 const BEFORE: usize = 128;
 
-/// Where the first block of `text` may start: at base64 that starts like one.
-pub(crate) fn find(text: &[u8]) -> Option<usize> {
+/// Where the first block of `text` at or after `from` may start: at base64 that starts like one. What stands
+/// before `from` counts too, so the answer for a place does not depend on where the search starts.
+pub(crate) fn find(text: &[u8], from: usize) -> Option<usize> {
     // The first two characters of each format, tested for a whole piece at once.
     // Zero for such a pair. No branch, so many are tested at once.
     let pair = |(&a, &b): (&u8, &u8)| ((a ^ b'i') | (b ^ b'V')).min((a ^ b'/') | (b ^ b'9')).min((a ^ b'M') | (b ^ b'I'));
-    let mut at = 0;
+    let mut at = from;
     while let Some(rest) = text.get(at..).filter(|rest| rest.len() > 1) {
         let piece = rest.get(..PIECE).unwrap_or(rest);
         let pairs = || piece.iter().zip(rest.get(1..).unwrap_or_default());
@@ -39,11 +40,13 @@ pub(crate) fn find(text: &[u8]) -> Option<usize> {
 }
 
 /// Whether the base64 at `at` starts like a block, and nothing before it on its line belongs to it but the
-/// marker of a diff.
+/// marker of a diff. The dashes of an END line may stand right before it.
 fn starts(input: &[u8], at: usize) -> bool {
     let alone = match at.checked_sub(1).and_then(|before| input.get(before)) {
         None => true,
-        Some(b'+' | b'-') => at < 2 || input.get(at.saturating_sub(2)) == Some(&b'\n'),
+        Some(b'+' | b'-') => {
+            at < 2 || input.get(at.saturating_sub(2)) == Some(&b'\n') || input.get(..at).is_some_and(|before| before.ends_with(b"-----"))
+        }
         Some(&b) => !is_base64(b),
     };
     alone && input.get(at..).is_some_and(|text| Format::of(text).is_some())
