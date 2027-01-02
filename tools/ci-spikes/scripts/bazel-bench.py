@@ -68,16 +68,15 @@ class Group:
         self.path.mkdir()
 
     def run(self, args: list[str], target: Path | None = None) -> None:
-        def enter() -> None:
-            (self.path / "cgroup.procs").write_text(str(os.getpid()))
-            os.setgid(GID)
-            os.setuid(UID)
-
+        # The shell joins the cgroup as root, then becomes the command as the calling user. Not a
+        # `preexec_fn`: Python code between fork and exec can deadlock, as the sampler thread runs.
+        enter = 'echo $$ > "$0" && exec setpriv --reuid "$1" --regid "$2" --keep-groups -- "${@:3}"'
+        entered = ["bash", "-c", enter, str(self.path / "cgroup.procs"), str(UID), str(GID), *args]
         env = os.environ | {"CARGO_INCREMENTAL": "0", "CARGO_TERM_COLOR": "never"}
         if target:
             env["CARGO_TARGET_DIR"] = str(target)
         with tempfile.TemporaryFile("w+") as log:
-            code = subprocess.Popen(args, env=env, stdout=log, stderr=log, preexec_fn=enter).wait()  # noqa: PLW1509
+            code = subprocess.run(entered, env=env, stdout=log, stderr=log).returncode
             if code:
                 log.seek(0)
                 raise SystemExit(f"{' '.join(args)} failed ({code}):\n{log.read()[-3000:]}")
