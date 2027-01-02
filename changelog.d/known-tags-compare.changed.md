@@ -1,0 +1,1 @@
+- Known-secret matching compares tags with the `subtle` crate, in place of a deprecated call of `ring`.

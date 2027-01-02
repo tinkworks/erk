@@ -4,7 +4,7 @@
 //! filter in constant time per byte. The filter is only a prefilter: a filter hit computes the
 //! window tag in constant time and compares it with the stored tags, and only a window-tag match
 //! computes the whole-secret tag and verifies the exact span. Both tag comparisons go through
-//! `ring::constant_time`, so timing does not short-circuit them.
+//! `subtle`'s `ct_eq`, so timing does not short-circuit them.
 //!
 //! The matcher owns an immutable table built from the key and entries; it is reusable for many
 //! `find` calls and allocates nothing per input byte. Overlapping hits are all returned; merging
@@ -16,6 +16,7 @@ use std::fmt;
 use std::ops::Range;
 
 use ring::hmac;
+use subtle::ConstantTimeEq as _;
 
 use super::{
     Entry, FIELD_PRIME, Key, MAX_SECRET_LEN, MIN_SECRET_LEN, WINDOW_LEN, add_mod_field, filter_base, filter_offset, filter_polynomial,
@@ -251,16 +252,11 @@ fn mix(mut value: u64) -> u64 {
     value ^ (value >> 31)
 }
 
-#[expect(
-    deprecated,
-    reason = "ring 0.17's constant-time slice compare is deprecated but still the ring primitive; no replacement takes 16-byte truncated tags"
-)]
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    ring::constant_time::verify_slices_are_equal(left, right).is_ok()
-}
-
+/// Whether two tags are the same, compared in constant time; tags of different lengths are not.
+/// Not inlined: `find`'s loop over every byte stays small.
+#[inline(never)]
 fn tags_equal(left: &[u8], right: &[u8]) -> bool {
-    constant_time_eq(left, right)
+    left.ct_eq(right).into()
 }
 
 #[cfg(test)]
@@ -284,6 +280,22 @@ mod tests {
         match result {
             Err(error) => error,
             Ok(_) => panic!("expected Matcher::new to reject the entries"),
+        }
+    }
+
+    #[test]
+    fn tags_are_equal_only_in_every_byte_and_in_length() {
+        let tag: [u8; 16] = std::array::from_fn(|at| u8::try_from(at).expect("small"));
+        assert!(tags_equal(&tag, &tag.clone()));
+        assert!(tags_equal(&[], &[]));
+        for at in 0..tag.len() {
+            for bit in 0..8 {
+                let mut other = tag;
+                other[at] ^= 1 << bit;
+                assert!(!tags_equal(&tag, &other), "byte {at}, bit {bit}");
+            }
+            assert!(!tags_equal(&tag, &tag[..at]), "the first {at} bytes");
+            assert!(!tags_equal(&tag[..at], &tag), "the first {at} bytes");
         }
     }
 
