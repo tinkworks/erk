@@ -38,7 +38,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 sys.dont_write_bytecode = True  # nothing is left beside the scripts
-import corpus  # noqa: E402
+import corpus  # noqa: E402 - after the line above, or this import writes __pycache__
 
 ROOT = corpus.ROOT
 SPECS = ROOT / "corpus" / "heldout.jsonl"

@@ -251,7 +251,10 @@ mod tests {
     /// The tot commit erk pins has no `fresh.tsv`: the other lists are compared, and the output says so.
     #[test]
     #[cfg(unix)]
-    #[expect(clippy::disallowed_methods, reason = "the check is a script")]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the test is of heldout.py itself: what it prints and its exit status need a run per check"
+    )]
     fn the_held_out_set_is_compared_with_a_tot_checkout_that_lacks_the_newest_list() {
         let script =
             std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("run by cargo")).join("../../scripts/heldout.py");

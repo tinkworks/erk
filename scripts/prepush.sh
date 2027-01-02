@@ -12,7 +12,7 @@
 # step's output and a one-line `rerun:` command. Installed as the pre-push hook by
 # scripts/install-hooks.sh; skip it once with `git push --no-verify`.
 # Left to CI: the tests of tot's adapter (feature `model`), coverage, per-feature builds, cross-target clippy, semver,
-# the formal checks (scripts/verify.sh) and the jobs of the other workflows.
+# nagz (it can fail `static`), the formal checks (scripts/verify.sh) and the jobs of the other workflows.
 # Portable to macOS's bash 3.2: no associative arrays, no mapfile.
 set -euo pipefail
 
