@@ -402,7 +402,7 @@ fn public_block(rng: &mut Rng, wrapped: &[String]) -> Vec<String> {
 }
 
 /// Public blocks that each start on the line that the one before ends on, most with a hit on a line, and often on the first.
-fn neighbours(rng: &mut Rng, wrapped: &[String]) -> String {
+fn neighbors(rng: &mut Rng, wrapped: &[String]) -> String {
     let mut lines = vec![String::new()];
     for _ in 0..2 + rng.below(3) {
         let between = rng.one(&["", "", "", "", "", "_", ":", "-", "=", "+", "", " ", "\\n", "\\n  ", "\"", ",", " x "]);
@@ -438,7 +438,7 @@ fn issue_226_redacting_twice_changes_nothing_for_public_blocks_that_share_a_line
     let scanner = Scanner::default();
     let wrapped = crate::formats::blob::tests::blocks();
     for round in 0..1000 {
-        let text = neighbours(&mut rng, &wrapped);
+        let text = neighbors(&mut rng, &wrapped);
         for (name, redact) in [
             ("log", &(|text: &str| by_line(&scanner, text, 0)) as &dyn Fn(&str) -> String),
             ("diff", &|text| by_line(&scanner, text, 1)),
